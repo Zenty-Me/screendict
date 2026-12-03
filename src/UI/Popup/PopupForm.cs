@@ -73,6 +73,8 @@ namespace ScreenDict.UI.Popup
         private bool _closePosted;
         private int _hoverButton = -1;
 
+        private const int AnchorGapPx = 8;
+
         private Rectangle _contentRect;
         private Rectangle _footerRect;
         private Rectangle _starRect;
@@ -94,6 +96,8 @@ namespace ScreenDict.UI.Popup
         private PopupNative.LowLevelProc _kbProc;
         private PopupNative.LowLevelProc _mouseProc;
         private PopupNative.WinEventProc _winEventProc;
+        private bool _swallowingEsc;
+        private Timer _escTimer;
 
         public PopupForm()
         {
@@ -138,7 +142,7 @@ namespace ScreenDict.UI.Popup
         }
 
         public void ShowWord(WordEntry entry, string rawContext, Rectangle anchorPhysicalRect, bool alreadySaved,
-            string sourceBadge = "")
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
         {
             _mode = Mode.Word;
             _word = entry;
@@ -148,11 +152,11 @@ namespace ScreenDict.UI.Popup
             _status = "";
             _expanded = false;
             _scroll = 0;
-            ShowInternal(anchorPhysicalRect);
+            ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
         public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
-            string sourceBadge = "")
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
         {
             _mode = Mode.Sentence;
             _word = null;
@@ -162,10 +166,11 @@ namespace ScreenDict.UI.Popup
             _status = "";
             _expanded = false;
             _scroll = 0;
-            ShowInternal(anchorPhysicalRect);
+            ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
-        public void ShowError(ErrorCode error, string message, string originalText, Rectangle anchorPhysicalRect)
+        public void ShowError(ErrorCode error, string message, string originalText, Rectangle anchorPhysicalRect,
+            IntPtr sourceWindow = default(IntPtr))
         {
             _mode = Mode.Error;
             _word = null;
@@ -176,7 +181,7 @@ namespace ScreenDict.UI.Popup
             _status = "";
             _expanded = false;
             _scroll = 0;
-            ShowInternal(anchorPhysicalRect);
+            ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
         public void SetSavedState(bool saved)
@@ -234,8 +239,10 @@ namespace ScreenDict.UI.Popup
             return format;
         }
 
-        private void ShowInternal(Rectangle anchor)
+        private void ShowInternal(Rectangle anchor, IntPtr sourceWindow)
         {
+            StopEscSwallow(false);
+
             _anchor = anchor;
             if (_anchor.Width <= 0 && _anchor.Height <= 0)
             {
@@ -246,8 +253,19 @@ namespace ScreenDict.UI.Popup
             _closePosted = false;
             EnsureMeasure();
 
-            IntPtr foreground = PopupNative.GetForegroundWindow();
-            if (foreground == Handle) foreground = IntPtr.Zero;
+            // Results arrive after OCR/network waits. If the user moved to another window meanwhile,
+            // a popup here would cover that window and steal its keys, so the result is dropped.
+            IntPtr currentFg = PopupNative.GetForegroundWindow();
+            bool explicitSource = sourceWindow != IntPtr.Zero && sourceWindow != Handle;
+            if (explicitSource && currentFg != IntPtr.Zero && currentFg != Handle && currentFg != sourceWindow)
+            {
+                HideInternal(false);
+                return;
+            }
+
+            IntPtr boundSource = explicitSource
+                ? sourceWindow
+                : (currentFg == Handle ? IntPtr.Zero : currentFg);
 
             if (!IsHandleCreated)
             {
@@ -273,7 +291,7 @@ namespace ScreenDict.UI.Popup
             PlaceWindow(true);
             PopupNative.ExcludeFromCapture(Handle);
             UpdateRegion();
-            InstallHooks(foreground);
+            InstallHooks(boundSource);
             Invalidate();
         }
 
@@ -339,11 +357,11 @@ namespace ScreenDict.UI.Popup
             if (!IsHandleCreated) return;
             Rectangle work = _workArea;
             int x = _anchor.Left + (_anchor.Width - _clientWidth) / 2;
-            int y = _anchor.Bottom + S(8);
+            int y = _anchor.Bottom + AnchorGapPx;
 
             if (y + _totalHeight > work.Bottom)
             {
-                int above = _anchor.Top - _totalHeight - S(8);
+                int above = _anchor.Top - _totalHeight - AnchorGapPx;
                 y = above >= work.Top ? above : work.Bottom - _totalHeight;
             }
             if (y < work.Top) y = work.Top;
@@ -1126,7 +1144,9 @@ namespace ScreenDict.UI.Popup
 
         private void HideInternal(bool userInitiated)
         {
-            UninstallHooks();
+            // While the rest of an Esc press is still being swallowed, only the leftover
+            // VK_ESCAPE messages need the keyboard hook; everything else is torn down.
+            UninstallHooks(_swallowingEsc);
             bool wasVisible = Visible;
             _pendingFirstPaint = false;
             _closePosted = false;
@@ -1153,12 +1173,16 @@ namespace ScreenDict.UI.Popup
                 PopupNative.WINEVENT_OUTOFCONTEXT);
         }
 
-        private void UninstallHooks()
+        private void UninstallHooks(bool keepKeyboardHook = false)
         {
-            if (_kbHook != IntPtr.Zero)
+            if (!keepKeyboardHook)
             {
-                PopupNative.UnhookWindowsHookEx(_kbHook);
-                _kbHook = IntPtr.Zero;
+                if (_kbHook != IntPtr.Zero)
+                {
+                    PopupNative.UnhookWindowsHookEx(_kbHook);
+                    _kbHook = IntPtr.Zero;
+                }
+                _kbProc = null;
             }
             if (_mouseHook != IntPtr.Zero)
             {
@@ -1170,7 +1194,6 @@ namespace ScreenDict.UI.Popup
                 PopupNative.UnhookWinEvent(_winEventHook);
                 _winEventHook = IntPtr.Zero;
             }
-            _kbProc = null;
             _mouseProc = null;
             _winEventProc = null;
             _consumedKeys.Clear();
@@ -1178,44 +1201,111 @@ namespace ScreenDict.UI.Popup
 
         private IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && Visible)
+            if (nCode < 0) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+
+            int message = wParam.ToInt32();
+            bool down = message == PopupNative.WM_KEYDOWN || message == PopupNative.WM_SYSKEYDOWN;
+            bool up = message == PopupNative.WM_KEYUP || message == PopupNative.WM_SYSKEYUP;
+            if (!down && !up) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+
+            var info = (PopupNative.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam,
+                typeof(PopupNative.KBDLLHOOKSTRUCT));
+            int key = info.vkCode;
+
+            if (_swallowingEsc)
             {
-                int message = wParam.ToInt32();
-                bool down = message == PopupNative.WM_KEYDOWN || message == PopupNative.WM_SYSKEYDOWN;
-                bool up = message == PopupNative.WM_KEYUP || message == PopupNative.WM_SYSKEYUP;
-
-                if (down || up)
+                // The popup is hidden already, but the rest of this Esc press must not reach the
+                // background app: swallow VK_ESCAPE until it comes up, or the safety timer fires.
+                if (key != PopupNative.VK_ESCAPE)
                 {
-                    var info = (PopupNative.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam,
-                        typeof(PopupNative.KBDLLHOOKSTRUCT));
-                    int key = info.vkCode;
+                    return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+                }
+                if (up) PostStopEscSwallow();
+                return (IntPtr)1;
+            }
 
-                    if (up)
+            if (!Visible) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+
+            if (up)
+            {
+                if (_consumedKeys.Remove(key)) return (IntPtr)1;
+            }
+            else
+            {
+                IntPtr foreground = PopupNative.GetForegroundWindow();
+                bool ours = foreground == _sourceForeground || foreground == Handle;
+                if (ours && !HasModifier())
+                {
+                    if (key == PopupNative.VK_ESCAPE)
                     {
-                        if (_consumedKeys.Remove(key)) return (IntPtr)1;
+                        // Hide from the posted action, but keep the keyboard hook installed so key
+                        // repeat and the matching key up of this press are swallowed as well.
+                        BeginEscSwallow();
+                        PostKeyAction(key);
+                        return (IntPtr)1;
                     }
-                    else
+
+                    bool repeat = _consumedKeys.Contains(key);
+                    if (repeat && key != PopupNative.VK_UP && key != PopupNative.VK_DOWN)
                     {
-                        IntPtr foreground = PopupNative.GetForegroundWindow();
-                        bool ours = foreground == _sourceForeground || foreground == Handle;
-                        if (ours && !HasModifier())
-                        {
-                            bool repeat = _consumedKeys.Contains(key);
-                            if (repeat && key != PopupNative.VK_UP && key != PopupNative.VK_DOWN)
-                            {
-                                return (IntPtr)1;
-                            }
-                            if (ShouldHandleKey(key))
-                            {
-                                _consumedKeys.Add(key);
-                                PostKeyAction(key);
-                                return (IntPtr)1;
-                            }
-                        }
+                        return (IntPtr)1;
+                    }
+                    if (ShouldHandleKey(key))
+                    {
+                        _consumedKeys.Add(key);
+                        PostKeyAction(key);
+                        return (IntPtr)1;
                     }
                 }
             }
             return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+        }
+
+        private void BeginEscSwallow()
+        {
+            _swallowingEsc = true;
+            if (_escTimer == null)
+            {
+                _escTimer = new Timer();
+                _escTimer.Tick += OnEscSwallowTimeout;
+            }
+            _escTimer.Interval = 800;
+            _escTimer.Stop();
+            _escTimer.Start();
+        }
+
+        /// <summary>Clears the Esc-swallow state; unhooks the keyboard hook unless a reinstall follows.</summary>
+        private void StopEscSwallow(bool unhookKeyboard)
+        {
+            _swallowingEsc = false;
+            if (_escTimer != null) _escTimer.Stop();
+            if (!unhookKeyboard || _kbHook == IntPtr.Zero) return;
+
+            PopupNative.UnhookWindowsHookEx(_kbHook);
+            _kbHook = IntPtr.Zero;
+            _kbProc = null;
+        }
+
+        private void OnEscSwallowTimeout(object sender, EventArgs e)
+        {
+            StopEscSwallow(true);
+        }
+
+        private void PostStopEscSwallow()
+        {
+            if (!IsHandleCreated || IsDisposed)
+            {
+                StopEscSwallow(true);
+                return;
+            }
+            try
+            {
+                BeginInvoke(new Action(delegate { StopEscSwallow(true); }));
+            }
+            catch (InvalidOperationException)
+            {
+                StopEscSwallow(true);
+            }
         }
 
         private bool ShouldHandleKey(int key)
@@ -1279,6 +1369,7 @@ namespace ScreenDict.UI.Popup
         private static bool HasModifier()
         {
             return IsDown(PopupNative.VK_CONTROL) || IsDown(PopupNative.VK_MENU) ||
+                   IsDown(PopupNative.VK_SHIFT) ||
                    IsDown(PopupNative.VK_LWIN) || IsDown(PopupNative.VK_RWIN);
         }
 
@@ -1336,6 +1427,14 @@ namespace ScreenDict.UI.Popup
         {
             if (disposing)
             {
+                StopEscSwallow(true);
+                if (_escTimer != null)
+                {
+                    _escTimer.Stop();
+                    _escTimer.Tick -= OnEscSwallowTimeout;
+                    _escTimer.Dispose();
+                    _escTimer = null;
+                }
                 UninstallHooks();
                 if (_fonts != null)
                 {

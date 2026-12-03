@@ -46,6 +46,7 @@ namespace ScreenDict.UI.Selection
         private const int WM_MOUSEMOVE = 0x0200;
         private const int WM_LBUTTONDOWN = 0x0201;
         private const int WM_LBUTTONUP = 0x0202;
+        private const int WM_LBUTTONDBLCLK = 0x0203;
         private const int WM_RBUTTONDOWN = 0x0204;
         private const int WM_RBUTTONUP = 0x0205;
         private const int WM_KEYDOWN = 0x0100;
@@ -90,6 +91,7 @@ namespace ScreenDict.UI.Selection
 
         private Point _lastClickPoint;
         private long _lastClickTimestamp;
+        private bool _swallowNextButtonUp;
 
         private IntPtr _keyboardHook;
         private LowLevelKeyboardProc _keyboardProc; // Held so the GC cannot collect the callback.
@@ -148,6 +150,7 @@ namespace ScreenDict.UI.Selection
             _dragStart = Point.Empty;
             _dragCurrent = Point.Empty;
             _lastClickTimestamp = 0;
+            _swallowNextButtonUp = false;
             _escapeDown = false;
             _active = true;
 
@@ -272,11 +275,22 @@ namespace ScreenDict.UI.Selection
                     if (_active && !_dragging) BeginDrag();
                     return;
 
+                case WM_LBUTTONDBLCLK:
+                    // The window class has CS_DBLCLKS, so a fast second press arrives as this message
+                    // instead of WM_LBUTTONDOWN and WM_LBUTTONUP then follows without a matching down.
+                    if (_active) HandleNativeDoubleClick();
+                    return;
+
                 case WM_MOUSEMOVE:
                     if (_active && _dragging) UpdateDrag();
                     return;
 
                 case WM_LBUTTONUP:
+                    if (_swallowNextButtonUp)
+                    {
+                        _swallowNextButtonUp = false;
+                        return;
+                    }
                     if (_active && _dragging) EndDrag();
                     return;
 
@@ -374,21 +388,7 @@ namespace ScreenDict.UI.Selection
                 _lastClickTimestamp = 0;
                 _clickTimer.Stop();
 
-                Rectangle windowRect = Rectangle.Empty;
-                Func<Point, Rectangle> hitTest = _doubleClickWindowHitTest;
-                if (hitTest != null)
-                {
-                    try
-                    {
-                        windowRect = hitTest(point);
-                    }
-                    catch
-                    {
-                        windowRect = Rectangle.Empty;
-                    }
-                }
-
-                Rectangle clipped = Rectangle.Intersect(windowRect, _virtualBounds);
+                Rectangle clipped = IntersectWindowAt(point);
                 if (clipped.Width > 0 && clipped.Height > 0) Complete(clipped, true, timestamp);
                 else CancelSelection();
                 return;
@@ -400,6 +400,42 @@ namespace ScreenDict.UI.Selection
             _clickTimer.Stop();
             _clickTimer.Interval = Math.Max(1, SystemInformation.DoubleClickTime);
             _clickTimer.Start();
+        }
+
+        private void HandleNativeDoubleClick()
+        {
+            Point point;
+            if (!GetCursorPosition(out point)) return;
+
+            _clickTimer.Stop();
+            _lastClickTimestamp = 0;
+            _swallowNextButtonUp = true;
+            _dragging = false;
+            Capture = false;
+
+            long timestamp = Stopwatch.GetTimestamp();
+            Rectangle clipped = IntersectWindowAt(point);
+            if (clipped.Width > 0 && clipped.Height > 0) Complete(clipped, true, timestamp);
+            else CancelSelection();
+        }
+
+        private Rectangle IntersectWindowAt(Point point)
+        {
+            Rectangle windowRect = Rectangle.Empty;
+            Func<Point, Rectangle> hitTest = _doubleClickWindowHitTest;
+            if (hitTest != null)
+            {
+                try
+                {
+                    windowRect = hitTest(point);
+                }
+                catch
+                {
+                    windowRect = Rectangle.Empty;
+                }
+            }
+
+            return Rectangle.Intersect(windowRect, _virtualBounds);
         }
 
         private void OnClickTimerTick(object sender, EventArgs e)
@@ -432,6 +468,7 @@ namespace ScreenDict.UI.Selection
             Capture = false;
             _clickTimer.Stop();
             _lastClickTimestamp = 0;
+            _swallowNextButtonUp = false;
 
             UninstallKeyboardHook();
 
