@@ -1,0 +1,152 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace ScreenDict.App
+{
+    internal static class Program
+    {
+        private const string MutexName = "Local\\ScreenDict";
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            AppOptions options = AppOptions.Parse(args);
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += OnThreadException;
+            AppDomain.CurrentDomain.UnhandledException += OnDomainException;
+
+            bool createdNew;
+            using (var mutex = new Mutex(true, MutexName, out createdNew))
+            {
+                if (!createdNew) return 0; // another instance already owns the tray
+
+                EventWaitHandle ready = OpenEvent(options.ReadyEventName);
+                EventWaitHandle exit = OpenEvent(options.ExitEventName);
+                TrayContext context = null;
+                EventHandler onIdle = null;
+                try
+                {
+                    context = new TrayContext(options);
+
+                    TrayContext owner = context;
+                    bool announced = false;
+                    onIdle = delegate
+                    {
+                        if (announced) return;
+                        announced = true;
+                        owner.NotifyReady(ready);
+                    };
+                    Application.Idle += onIdle;
+                    if (exit != null) context.WatchExit(exit);
+                    Application.Run(context);
+                }
+                catch (Exception ex)
+                {
+                    CrashLog.Write(options.DataDir, ex);
+                }
+                finally
+                {
+                    if (onIdle != null) Application.Idle -= onIdle;
+                    if (context != null) context.Shutdown();
+                    if (ready != null) ready.Dispose();
+                    if (exit != null) exit.Dispose();
+                    try { mutex.ReleaseMutex(); }
+                    catch (ApplicationException) { /* not owned anymore */ }
+                }
+            }
+
+            return 0;
+        }
+
+        private static EventWaitHandle OpenEvent(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            try { return new EventWaitHandle(false, EventResetMode.ManualReset, name); }
+            catch (Exception) { return null; }
+        }
+
+        private static void OnThreadException(object sender, ThreadExceptionEventArgs e)
+        {
+            CrashLog.Write(null, e.Exception);
+        }
+
+        private static void OnDomainException(object sender, UnhandledExceptionEventArgs e)
+        {
+            CrashLog.Write(null, e.ExceptionObject as Exception);
+        }
+    }
+
+    internal sealed class AppOptions
+    {
+        public string DataDir { get; private set; }
+        public string ReadyEventName { get; private set; }
+        public string ExitEventName { get; private set; }
+
+        public static AppOptions Parse(string[] args)
+        {
+            var options = new AppOptions
+            {
+                DataDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "screendict")
+            };
+
+            for (int i = 0; args != null && i < args.Length; i++)
+            {
+                string arg = args[i] ?? "";
+                switch (arg.ToLowerInvariant())
+                {
+                    case "--data-dir":
+                        string dir = NextValue(args, ref i);
+                        if (!string.IsNullOrEmpty(dir)) options.DataDir = dir;
+                        break;
+                    case "--ready-event":
+                        options.ReadyEventName = NextValue(args, ref i);
+                        break;
+                    case "--exit-event":
+                        options.ExitEventName = NextValue(args, ref i);
+                        break;
+                }
+            }
+
+            try { options.DataDir = Path.GetFullPath(options.DataDir); }
+            catch (Exception) { /* keep the raw value */ }
+            return options;
+        }
+
+        private static string NextValue(string[] args, ref int index)
+        {
+            if (index + 1 >= args.Length) return null;
+            return args[++index];
+        }
+    }
+
+    internal static class CrashLog
+    {
+        private const long MaxBytes = 200000;
+
+        public static void Write(string dataDir, Exception ex)
+        {
+            if (ex == null) return;
+            try
+            {
+                string dir = dataDir;
+                if (string.IsNullOrEmpty(dir))
+                    dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "screendict");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, "crash.log");
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > MaxBytes) return;
+                File.AppendAllText(path, DateTime.UtcNow.ToString("o") + " " + ex + Environment.NewLine);
+            }
+            catch (Exception)
+            {
+                // logging must never take the app down
+            }
+        }
+    }
+}

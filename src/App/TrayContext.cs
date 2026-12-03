@@ -1,0 +1,1003 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using ScreenDict.Capture;
+using ScreenDict.Core;
+using ScreenDict.Net;
+using ScreenDict.Ocr;
+using ScreenDict.UI.Popup;
+using ScreenDict.UI.Selection;
+
+namespace ScreenDict.App
+{
+    /// <summary>
+    /// Tray master control: hotkeys, capture -> select -> OCR -> lookup -> popup pipeline,
+    /// timing records, vocab persistence queue and the review window.
+    /// </summary>
+    internal sealed class TrayContext : ApplicationContext
+    {
+        private const int HotkeyMainId = 1;
+        private const int HotkeyForceSentenceId = 2;
+
+        private readonly object _lazyGate = new object();
+        private readonly string _dataDir;
+        private readonly AppSettings _settings;
+        private readonly SettingsFile _settingsFile;
+        private readonly JsonStore _store;
+        private readonly TimingLog _timing;
+        private readonly StorageQueue _storage;
+        private readonly HotkeyWindow _hotkey;
+        private readonly MciAudioPlayer _mci;
+        private readonly NotifyIcon _tray;
+        private ToolStripMenuItem _dueItem;
+        private ToolStripMenuItem _hotkeyItem;
+
+        private SelectionForm _selection;
+        private PopupForm _popup;
+        private ReviewForm _review;
+        private LookupCoordinator _coordinator;
+        private IOcrService _ocr;
+        private IHttpTransport _transport;
+        private YoudaoAudioProvider _audioProvider;
+
+        private ScreenFrame _frame;
+        private CancellationTokenSource _activeCts;
+        private CancellationTokenSource _audioCts;
+        private PendingPaint _pending;
+        private bool _menuBuilt;
+        private string _currentRawContext = "";
+
+        private bool _vocabReadOnly;
+        private bool _settingsReadOnly;
+        private bool _ocrUnavailableNotified;
+        private bool _shuttingDown;
+        private int _generation;
+
+        public TrayContext(AppOptions options)
+        {
+            _dataDir = options.DataDir;
+            try { Directory.CreateDirectory(_dataDir); }
+            catch (Exception) { }
+
+            _settingsFile = new SettingsFile(Path.Combine(_dataDir, "settings.json"));
+            AppSettings settings;
+            try { settings = _settingsFile.Load(); }
+            catch (Exception) { settings = new AppSettings(); _settingsReadOnly = true; }
+            _settings = settings ?? new AppSettings();
+
+            _store = new JsonStore(Path.Combine(_dataDir, "vocab.json"), _settings.DailyNewLimit, _settings.DailyReviewLimit);
+            try { _store.Load(); }
+            catch (Exception) { _vocabReadOnly = true; }
+
+            _timing = new TimingLog(Path.Combine(_dataDir, "timing.jsonl"));
+            _storage = new StorageQueue();
+            _hotkey = new HotkeyWindow();
+            _hotkey.HotkeyPressed += OnHotkeyPressed;
+            _hotkey.CancelRequested += OnCancelRequested;
+            _hotkey.MciDone += OnMciNotify;
+            _mci = new MciAudioPlayer(_hotkey.Handle);
+
+            _tray = BuildTray();
+            RegisterHotkeys();
+        }
+
+        // ---------------------------------------------------------------- lifecycle
+
+        public void WatchExit(EventWaitHandle exitEvent)
+        {
+            if (exitEvent == null) return;
+            var thread = new Thread(delegate()
+            {
+                try { exitEvent.WaitOne(); }
+                catch (Exception) { return; }
+                if (_shuttingDown) return;
+                _hotkey.Post(Shutdown);
+            });
+            thread.IsBackground = true;
+            thread.Name = "ScreenDict.ExitWatch";
+            thread.Start();
+        }
+
+        public void NotifyReady(EventWaitHandle readyEvent)
+        {
+            if (_shuttingDown) return;
+            if (readyEvent != null)
+            {
+                try { readyEvent.Set(); }
+                catch (Exception) { }
+            }
+
+            if (_vocabReadOnly) ShowBalloon("词库文件已损坏，原文件已保留；本次以只读模式运行。");
+            if (_settingsReadOnly) ShowBalloon("设置文件已损坏，已改用默认设置；原文件已保留。");
+
+            // Building the tray menu costs ~45ms of GDI/menu work: keep it off the ready path.
+            _hotkey.Post(BuildMenu);
+            _hotkey.Post(WarmUp);
+        }
+
+        /// <summary>Creates the heavy components only after the app is announced ready.</summary>
+        private void WarmUp()
+        {
+            if (_shuttingDown) return;
+            try
+            {
+                EnsureSelectionForm();
+                EnsurePopupForm();
+                EnsureReviewForm();
+            }
+            catch (Exception) { }
+
+            Task.Run(delegate
+            {
+                try { EnsureOcr(); }
+                catch (Exception) { }
+            });
+        }
+
+        public void Shutdown()
+        {
+            if (_shuttingDown) return;
+            _shuttingDown = true;
+            _generation++;
+
+            CancelActiveLookup();
+            try { if (_selection != null && _selection.IsSelecting) _selection.CancelSelection(); }
+            catch (Exception) { }
+            ReleaseFrame();
+            try { if (_popup != null) _popup.Dismiss(); }
+            catch (Exception) { }
+            try { if (_coordinator != null) _coordinator.CancelAll(); }
+            catch (Exception) { }
+            try { if (_audioCts != null) _audioCts.Cancel(); }
+            catch (Exception) { }
+            try { if (_mci != null) _mci.Dispose(); }
+            catch (Exception) { }
+
+            _hotkey.UnregisterAll();
+
+            if (_review != null) { try { _review.Dispose(); } catch (Exception) { } _review = null; }
+            if (_popup != null) { try { _popup.Dispose(); } catch (Exception) { } _popup = null; }
+            if (_selection != null) { try { _selection.Dispose(); } catch (Exception) { } _selection = null; }
+
+            // drains every write already posted, then stops the writer thread
+            if (_storage != null) _storage.Dispose();
+            if (_transport != null) { try { _transport.Dispose(); } catch (Exception) { } _transport = null; }
+
+            if (_tray != null)
+            {
+                try { _tray.Visible = false; } catch (Exception) { }
+                ContextMenuStrip menu = _tray.ContextMenuStrip;
+                if (menu != null)
+                {
+                    try { _tray.ContextMenuStrip = null; } catch (Exception) { }
+                    try { Font font = menu.Font; menu.Dispose(); if (font != null) font.Dispose(); } catch (Exception) { }
+                }
+                try { _tray.Dispose(); } catch (Exception) { }
+            }
+            try { _hotkey.Dispose(); } catch (Exception) { }
+
+            try { ExitThread(); } catch (Exception) { }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            try { Shutdown(); }
+            finally { base.Dispose(disposing); }
+        }
+
+        // ---------------------------------------------------------------- tray + hotkeys
+
+        private NotifyIcon BuildTray()
+        {
+            var tray = new NotifyIcon();
+            tray.Icon = SystemIcons.Application;
+            tray.Text = "ScreenDict";
+            tray.Visible = true;
+            tray.DoubleClick += delegate { ShowReview(); };
+            return tray;
+        }
+
+        private void BuildMenu()
+        {
+            if (_shuttingDown || _tray == null || _menuBuilt) return;
+            _menuBuilt = true;
+
+            var menu = new ContextMenuStrip();
+            menu.Font = new Font("Segoe UI", 9f);
+
+            var lookup = new ToolStripMenuItem("查词");
+            lookup.Click += delegate { BeginSelection(false); };
+            menu.Items.Add(lookup);
+
+            _dueItem = new ToolStripMenuItem("今日到期: 0") { Enabled = false };
+            menu.Items.Add(_dueItem);
+            menu.Items.Add(new ToolStripSeparator());
+
+            var review = new ToolStripMenuItem("开始复习");
+            review.Click += delegate { ShowReview(); };
+            menu.Items.Add(review);
+
+            _hotkeyItem = new ToolStripMenuItem("修改快捷键…");
+            _hotkeyItem.Click += delegate { EditHotkey(); };
+            menu.Items.Add(_hotkeyItem);
+            menu.Items.Add(new ToolStripSeparator());
+
+            var openDir = new ToolStripMenuItem("打开数据目录");
+            openDir.Click += delegate
+            {
+                try { Process.Start(_dataDir); }
+                catch (Exception) { }
+            };
+            menu.Items.Add(openDir);
+
+            var quit = new ToolStripMenuItem("退出");
+            quit.Click += delegate { Shutdown(); };
+            menu.Items.Add(quit);
+
+            _tray.ContextMenuStrip = menu;
+            UpdateHotkeyCaption();
+            RefreshDue();
+        }
+
+        private void UpdateHotkeyCaption()
+        {
+            if (_hotkeyItem != null) _hotkeyItem.Text = "修改快捷键…  (" + DescribeHotkey(_settings.HotkeyModifiers, _settings.HotkeyVk) + ")";
+        }
+
+        private void RegisterHotkeys()
+        {
+            _hotkey.UnregisterAll();
+
+            int modifiers = _settings.HotkeyModifiers;
+            int virtualKey = _settings.HotkeyVk;
+
+            if (!_hotkey.TryRegister(HotkeyMainId, modifiers, virtualKey))
+            {
+                int error = _hotkey.LastError;
+                if (error == HotkeyWindow.ErrorHotkeyTaken)
+                    ShowBalloon("热键已被占用，请在托盘菜单中更换快捷键。");
+                else
+                    ShowBalloon("热键注册失败（错误码 " + error.ToString(CultureInfo.InvariantCulture) + "）。");
+            }
+
+            // Secondary chord = main chord + Shift, used as "force sentence translation".
+            if ((modifiers & HotkeyWindow.ModShift) == 0)
+                _hotkey.TryRegister(HotkeyForceSentenceId, modifiers | HotkeyWindow.ModShift, virtualKey);
+        }
+
+        private void EditHotkey()
+        {
+            using (var dialog = new HotkeyDialog(_settings.HotkeyModifiers, _settings.HotkeyVk))
+            {
+                if (dialog.ShowDialog() != DialogResult.OK) return;
+                ApplyHotkey(dialog.Modifiers, dialog.VirtualKey);
+            }
+        }
+
+        private void ApplyHotkey(int modifiers, int virtualKey)
+        {
+            if (modifiers == 0 || virtualKey == 0) return;
+            if (modifiers == _settings.HotkeyModifiers && virtualKey == _settings.HotkeyVk) return;
+
+            int oldModifiers = _settings.HotkeyModifiers;
+            int oldVirtualKey = _settings.HotkeyVk;
+
+            _hotkey.UnregisterAll();
+            _settings.HotkeyModifiers = modifiers;
+            _settings.HotkeyVk = virtualKey;
+
+            if (!_hotkey.TryRegister(HotkeyMainId, modifiers, virtualKey))
+            {
+                int error = _hotkey.LastError;
+                _hotkey.UnregisterAll();
+                _settings.HotkeyModifiers = oldModifiers;
+                _settings.HotkeyVk = oldVirtualKey;
+                RegisterHotkeys();
+                ShowBalloon(error == HotkeyWindow.ErrorHotkeyTaken
+                    ? "该快捷键已被其他程序占用，已保留原快捷键。"
+                    : "快捷键注册失败（错误码 " + error.ToString(CultureInfo.InvariantCulture) + "），已保留原快捷键。");
+                return;
+            }
+
+            if ((modifiers & HotkeyWindow.ModShift) == 0)
+                _hotkey.TryRegister(HotkeyForceSentenceId, modifiers | HotkeyWindow.ModShift, virtualKey);
+
+            UpdateHotkeyCaption();
+            if (!_settingsReadOnly)
+            {
+                _storage.Post(delegate
+                {
+                    try { _settingsFile.Save(_settings); }
+                    catch (Exception) { }
+                });
+            }
+        }
+
+        private void RefreshDue()
+        {
+            int due = 0;
+            try { due = _store.CountDue(DateTime.Now); }
+            catch (Exception) { }
+
+            if (_dueItem != null) _dueItem.Text = "今日到期: " + due.ToString(CultureInfo.InvariantCulture);
+            if (_tray != null)
+            {
+                string text = "ScreenDict · 到期 " + due.ToString(CultureInfo.InvariantCulture);
+                try { _tray.Text = text.Length > 63 ? text.Substring(0, 63) : text; }
+                catch (Exception) { }
+            }
+        }
+
+        private void ShowBalloon(string message)
+        {
+            if (_tray == null || !_tray.Visible) return;
+            try { _tray.ShowBalloonTip(4000, "ScreenDict", message, ToolTipIcon.Info); }
+            catch (Exception) { }
+        }
+
+        // ---------------------------------------------------------------- capture + selection
+
+        private void OnHotkeyPressed(int id)
+        {
+            if (_shuttingDown) return;
+            BeginSelection(id == HotkeyForceSentenceId);
+        }
+
+        private void OnCancelRequested()
+        {
+            if (_shuttingDown) return;
+            _generation++;
+            CancelActiveLookup();
+            try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
+            catch (Exception) { }
+        }
+
+        private void BeginSelection(bool forceSentence)
+        {
+            _generation++;
+            int gen = _generation;
+            CancelActiveLookup();
+            bool hadOverlay = false;
+            try
+            {
+                if (_selection != null && _selection.IsSelecting) { _selection.CancelSelection(); hadOverlay = true; }
+            }
+            catch (Exception) { }
+            ReleaseFrame();
+            try { if (_popup != null && _popup.Visible) { _popup.Dismiss(); hadOverlay = true; } }
+            catch (Exception) { }
+
+            // Make sure a just-dismissed overlay/popup is really gone before the screen is grabbed.
+            if (hadOverlay)
+            {
+                Application.DoEvents();
+                if (_shuttingDown || gen != _generation) return;
+            }
+
+            ScreenFrame frame;
+            try { frame = VirtualScreenCapture.CaptureVirtualScreen(); }
+            catch (Exception ex)
+            {
+                ShowBalloon("截屏失败: " + ex.Message);
+                return;
+            }
+            if (frame == null)
+            {
+                ShowBalloon("截屏失败");
+                return;
+            }
+
+            _frame = frame;
+            SelectionForm form = EnsureSelectionForm();
+            try
+            {
+                form.BeginSelection(frame.Bitmap, frame.VirtualBounds, forceSentence,
+                    delegate(Point p) { return VirtualScreenCapture.GetWindowRectAtPoint(p, form.Handle); });
+            }
+            catch (Exception ex)
+            {
+                ReleaseFrame();
+                ShowBalloon("框选窗口启动失败: " + ex.Message);
+            }
+        }
+
+        private void OnSelectionCancelled(object sender, EventArgs e)
+        {
+            if (_shuttingDown) return;
+            _generation++;
+            ReleaseFrame();
+        }
+
+        private void OnSelectionCompleted(object sender, SelectionCompletedEventArgs e)
+        {
+            if (_shuttingDown || e == null) return;
+
+            int generation = _generation;
+            ScreenFrame frame = _frame;
+            _frame = null;
+            if (frame == null) return;
+
+            double captureMs = frame.CaptureMs;
+            Bitmap crop;
+            try { crop = VirtualScreenCapture.CropPhysical(frame, e.PhysicalRect); }
+            catch (Exception) { crop = null; }
+            finally { frame.Dispose(); }
+
+            if (crop == null) return;
+
+            var cts = new CancellationTokenSource();
+            _activeCts = cts;
+            _hotkey.ArmCancel();
+            RunPipeline(generation, crop, cts, captureMs, e.ConfirmTimestamp, e.ForceSentence, e.PhysicalRect);
+        }
+
+        // ---------------------------------------------------------------- pipeline
+
+        private async void RunPipeline(int generation, Bitmap crop, CancellationTokenSource cts,
+            double captureMs, long confirmTimestamp, bool forceSentence, Rectangle anchor)
+        {
+            CancellationToken ct = cts.Token;
+            double ocrMs = 0;
+            LookupResult<string> ocr = null;
+
+            try
+            {
+                IOcrService service = null;
+                try { service = await Task.Run(new Func<IOcrService>(EnsureOcr)); }
+                catch (Exception) { service = null; }
+
+                if (service == null)
+                {
+                    ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable };
+                }
+                else
+                {
+                    long ocrStart = Stopwatch.GetTimestamp();
+                    ocr = await service.RecognizeAsync(crop, ct);
+                    ocrMs = TimingLog.ElapsedMs(ocrStart, Stopwatch.GetTimestamp());
+                }
+            }
+            catch (OperationCanceledException) { DropResult(generation); return; }
+            catch (Exception) { ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable }; }
+            finally
+            {
+                // The OCR service must be done with the bitmap before it is released.
+                try { crop.Dispose(); }
+                catch (Exception) { }
+            }
+
+            if (generation != _generation || ct.IsCancellationRequested) { DropResult(generation); return; }
+            if (ocr == null) ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable };
+
+            string rawText = ocr.Value ?? "";
+            if (ocr.Error != ErrorCode.None || string.IsNullOrWhiteSpace(rawText))
+            {
+                ErrorCode ocrError = ocr.Error == ErrorCode.None ? ErrorCode.OcrEmpty : ocr.Error;
+                if (ocrError == ErrorCode.OcrUnavailable && !_ocrUnavailableNotified)
+                {
+                    _ocrUnavailableNotified = true;
+                    ShowBalloon("OCR 语言包不可用，请在 Windows 设置中安装英文识别语言。");
+                }
+
+                var ocrRecord = new TimingRecord
+                {
+                    Ts = DateTime.UtcNow,
+                    Kind = "ocr",
+                    Text = rawText,
+                    Chars = rawText.Length,
+                    Capture = captureMs,
+                    Ocr = ocrMs,
+                    Ok = false,
+                    Error = ocrError
+                };
+                ShowResult(generation, ocrRecord, ocrError, rawText, null, null, anchor, false, confirmTimestamp);
+                return;
+            }
+
+            bool isSentence = TextRules.IsSentence(rawText, forceSentence);
+            ErrorCode error = ErrorCode.None;
+            string source = "";
+            double netMs = 0;
+            double decodeMs = 0;
+            WordEntry entry = null;
+            string sentence = null;
+
+            try
+            {
+                if (isSentence)
+                {
+                    LookupResult<string> result = await EnsureCoordinator().TranslateSentenceAsync(rawText, ct);
+                    if (result != null)
+                    {
+                        error = result.Error;
+                        source = result.Source;
+                        netMs = result.NetMs;
+                        decodeMs = result.DecodeMs;
+                        sentence = result.Value;
+                    }
+                    else error = ErrorCode.Parse;
+                }
+                else
+                {
+                    LookupResult<WordEntry> result = await EnsureCoordinator().LookupWordAsync(rawText, ct);
+                    if (result != null)
+                    {
+                        error = result.Error;
+                        source = result.Source;
+                        netMs = result.NetMs;
+                        decodeMs = result.DecodeMs;
+                        entry = result.Value;
+                    }
+                    else error = ErrorCode.Parse;
+                }
+            }
+            catch (OperationCanceledException) { DropResult(generation); return; }
+            catch (Exception) { error = ErrorCode.Network; }
+
+            // Stale generation: drop result and error alike.
+            if (generation != _generation || ct.IsCancellationRequested) { DropResult(generation); return; }
+
+            if (error == ErrorCode.None)
+            {
+                if (isSentence) { if (string.IsNullOrEmpty(sentence)) error = ErrorCode.Parse; }
+                else if (entry == null || string.IsNullOrWhiteSpace(entry.Word)) error = ErrorCode.Parse;
+            }
+
+            var record = new TimingRecord
+            {
+                Ts = DateTime.UtcNow,
+                Kind = isSentence ? "sentence" : "word",
+                Text = rawText,
+                Chars = rawText.Length,
+                Capture = captureMs,
+                Ocr = ocrMs,
+                Net = netMs,
+                Decode = decodeMs,
+                Ok = error == ErrorCode.None,
+                Source = source ?? "",
+                Error = error
+            };
+
+            ShowResult(generation, record, error, rawText, entry, sentence, anchor, isSentence, confirmTimestamp);
+        }
+
+        // A round that ends without a card must not leave the pre-show Esc hook installed.
+        private void DropResult(int generation)
+        {
+            if (generation == _generation) _hotkey.DisarmCancel();
+        }
+
+        private void ShowResult(int generation, TimingRecord record, ErrorCode error, string rawText,
+            WordEntry entry, string sentence, Rectangle anchor, bool isSentence, long confirmTimestamp)
+        {
+            PopupForm popup = EnsurePopupForm();
+
+            _hotkey.DisarmCancel();
+            _currentRawContext = rawText ?? "";
+            _pending = new PendingPaint
+            {
+                Record = record,
+                Generation = generation,
+                RenderStart = Stopwatch.GetTimestamp(),
+                ConfirmTimestamp = confirmTimestamp
+            };
+
+            try
+            {
+                if (error != ErrorCode.None)
+                {
+                    popup.ShowError(error, FormatError(error), _currentRawContext, anchor);
+                }
+                else if (isSentence)
+                {
+                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source);
+                }
+                else
+                {
+                    bool alreadySaved = false;
+                    try { alreadySaved = _store.Get(entry.Word) != null; }
+                    catch (Exception) { }
+                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source);
+                }
+            }
+            catch (Exception ex)
+            {
+                _pending = null;
+                CrashLog.Write(_dataDir, ex);
+            }
+        }
+
+        private void OnFirstResultPainted(object sender, long paintedTimestamp)
+        {
+            PendingPaint pending = _pending;
+            _pending = null;
+            if (pending == null) return;
+            if (pending.Generation != _generation) return;
+
+            TimingRecord record = pending.Record;
+            record.Render = TimingLog.ElapsedMs(pending.RenderStart, paintedTimestamp);
+            record.Total = record.Capture + TimingLog.ElapsedMs(pending.ConfirmTimestamp, paintedTimestamp);
+            if (!_shuttingDown) _timing.Append(record);
+        }
+
+        // ---------------------------------------------------------------- popup actions
+
+        private void OnPopupDismissed(object sender, EventArgs e)
+        {
+            _pending = null;
+        }
+
+        private void OnSaveRequested(object sender, EventArgs e)
+        {
+            PopupForm popup = _popup;
+            if (popup == null) return;
+            WordEntry entry = popup.CurrentWord;
+            if (entry == null || string.IsNullOrEmpty(entry.Word)) return;
+
+            if (_vocabReadOnly)
+            {
+                popup.SetStatusMessage("词库文件损坏，已进入只读模式，无法保存。");
+                return;
+            }
+
+            string key = TextRules.NormalizeWordKey(entry.Word);
+            if (string.IsNullOrEmpty(key)) key = entry.Word;
+
+            var item = new VocabItem
+            {
+                Word = key,
+                Phone = !string.IsNullOrEmpty(entry.UsPhone) ? entry.UsPhone : entry.UkPhone,
+                Definitions = entry.Definitions,
+                Context = _currentRawContext // the OCR text of this lookup, never a dictionary example
+            };
+
+            _storage.Post(delegate
+            {
+                try
+                {
+                    _store.UpsertAndSave(item);
+                    _hotkey.Post(delegate
+                    {
+                        if (_shuttingDown) return;
+                        PopupForm current = _popup;
+                        if (current != null) current.SetSavedState(true);
+                        RefreshDue();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    string message = ex.Message;
+                    _hotkey.Post(delegate
+                    {
+                        PopupForm current = _popup;
+                        if (current != null) current.SetStatusMessage("保存失败: " + message);
+                    });
+                }
+            });
+        }
+
+        private void OnPopupAudioRequested(object sender, EventArgs e)
+        {
+            WordEntry entry = _popup != null ? _popup.CurrentWord : null;
+            PlayAudio(entry != null ? entry.Word : null);
+        }
+
+        private void OnReviewAudioRequested(object sender, string word)
+        {
+            PlayAudio(word);
+        }
+
+        private void PlayAudio(string word)
+        {
+            if (_shuttingDown || string.IsNullOrEmpty(word)) return;
+
+            CancelAudio();
+            var cts = new CancellationTokenSource();
+            _audioCts = cts;
+            CancellationToken ct = cts.Token;
+            YoudaoAudioProvider provider = EnsureAudioProvider();
+            bool us = _settings.UsAudio;
+            MciAudioPlayer player = _mci;
+
+            Task.Run(async delegate
+            {
+                try
+                {
+                    LookupResult<string> result = await provider.FetchAsync(word, us, ct);
+                    if (result == null || result.Error != ErrorCode.None || string.IsNullOrEmpty(result.Value))
+                    {
+                        PostAudioStatus("发音暂不可用");
+                        return;
+                    }
+                    if (ct.IsCancellationRequested) return;
+                    string path = result.Value;
+                    // MCI aliases are owned by the thread that opened them: play on the UI thread.
+                    _hotkey.Post(delegate
+                    {
+                        if (_shuttingDown || ct.IsCancellationRequested) return;
+                        if (!player.Play(path)) PostAudioStatus("发音暂不可用");
+                    });
+                }
+                catch (Exception)
+                {
+                    PostAudioStatus("发音暂不可用");
+                }
+            });
+        }
+
+        private void PostAudioStatus(string message)
+        {
+            _hotkey.Post(delegate
+            {
+                if (_shuttingDown) return;
+                if (_popup != null && _popup.Visible) _popup.SetStatusMessage(message);
+                if (_review != null && _review.Visible) _review.SetAudioStatus(message);
+            });
+        }
+
+        private void CancelAudio()
+        {
+            CancellationTokenSource cts = _audioCts;
+            _audioCts = null;
+            if (cts == null) return;
+            try { cts.Cancel(); }
+            catch (Exception) { }
+        }
+
+        private void OnMciNotify()
+        {
+            try { _mci.Close(); }
+            catch (Exception) { }
+        }
+
+        // ---------------------------------------------------------------- review
+
+        private void ShowReview()
+        {
+            if (_shuttingDown) return;
+
+            ReviewForm form = EnsureReviewForm();
+            if (form.Visible)
+            {
+                try { form.Activate(); }
+                catch (Exception) { }
+                return;
+            }
+
+            VocabItem[] due;
+            int newUsed;
+            int reviewUsed;
+            try
+            {
+                due = _store.Due(DateTime.Now, 200);
+                _store.GetDailyUsed(DateTime.Now, out newUsed, out reviewUsed);
+            }
+            catch (Exception)
+            {
+                due = new VocabItem[0];
+                newUsed = 0;
+                reviewUsed = 0;
+            }
+
+            try { form.ShowSession(due, newUsed, _settings.DailyNewLimit, reviewUsed, _settings.DailyReviewLimit); }
+            catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+        }
+
+        private void OnGradeSubmitted(object sender, ReviewGradeEventArgs e)
+        {
+            if (_shuttingDown || e == null) return;
+
+            if (_vocabReadOnly)
+            {
+                if (_review != null) _review.OnGradePersisted(false, "词库文件损坏，只读模式无法保存。");
+                return;
+            }
+
+            string word = e.Word;
+            int quality = e.Quality;
+            DateTime timestamp = e.Timestamp;
+
+            _storage.Post(delegate
+            {
+                try
+                {
+                    _store.GradeAndSave(word, quality, timestamp);
+                    _hotkey.Post(delegate
+                    {
+                        if (_shuttingDown) return;
+                        if (_review != null) _review.OnGradePersisted(true);
+                        RefreshDue();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    string message = ex.Message;
+                    _hotkey.Post(delegate
+                    {
+                        if (_review != null) _review.OnGradePersisted(false, message);
+                    });
+                }
+            });
+        }
+
+        // ---------------------------------------------------------------- lazy graph
+
+        private SelectionForm EnsureSelectionForm()
+        {
+            SelectionForm form = _selection;
+            if (form != null) return form;
+            lock (_lazyGate)
+            {
+                if (_selection == null)
+                {
+                    var created = new SelectionForm();
+                    created.SelectionCompleted += OnSelectionCompleted;
+                    created.SelectionCancelled += OnSelectionCancelled;
+                    _selection = created;
+                }
+                return _selection;
+            }
+        }
+
+        private PopupForm EnsurePopupForm()
+        {
+            PopupForm form = _popup;
+            if (form != null) return form;
+            lock (_lazyGate)
+            {
+                if (_popup == null)
+                {
+                    var created = new PopupForm();
+                    created.SaveRequested += OnSaveRequested;
+                    created.AudioRequested += OnPopupAudioRequested;
+                    created.Dismissed += OnPopupDismissed;
+                    created.FirstResultPainted += OnFirstResultPainted;
+                    _popup = created;
+                }
+                return _popup;
+            }
+        }
+
+        private ReviewForm EnsureReviewForm()
+        {
+            ReviewForm form = _review;
+            if (form != null) return form;
+            lock (_lazyGate)
+            {
+                if (_review == null)
+                {
+                    var created = new ReviewForm();
+                    created.GradeSubmitted += OnGradeSubmitted;
+                    created.AudioRequested += OnReviewAudioRequested;
+                    _review = created;
+                }
+                return _review;
+            }
+        }
+
+        private IOcrService EnsureOcr()
+        {
+            lock (_lazyGate)
+            {
+                if (_ocr == null) _ocr = new WindowsOcrService();
+                return _ocr;
+            }
+        }
+
+        private IHttpTransport EnsureTransport()
+        {
+            lock (_lazyGate)
+            {
+                if (_transport == null) _transport = new WinHttpTransport();
+                return _transport;
+            }
+        }
+
+        private LookupCoordinator EnsureCoordinator()
+        {
+            lock (_lazyGate)
+            {
+                if (_coordinator == null)
+                {
+                    IHttpTransport transport = EnsureTransport();
+                    _coordinator = new LookupCoordinator(
+                        new YoudaoWordProvider(transport),
+                        new YoudaoSentenceProvider(transport,
+                            delegate { return _settings.OutfoxSearchUserId; },
+                            OnUserIdChanged));
+                }
+                return _coordinator;
+            }
+        }
+
+        private YoudaoAudioProvider EnsureAudioProvider()
+        {
+            lock (_lazyGate)
+            {
+                if (_audioProvider == null) _audioProvider = new YoudaoAudioProvider(EnsureTransport());
+                return _audioProvider;
+            }
+        }
+
+        private void OnUserIdChanged(string userId)
+        {
+            _settings.OutfoxSearchUserId = userId ?? "";
+            if (_settingsReadOnly || _shuttingDown) return;
+
+            _storage.Post(delegate
+            {
+                try { _settingsFile.Save(_settings); }
+                catch (Exception) { }
+            });
+        }
+
+        // ---------------------------------------------------------------- helpers
+
+        private void CancelActiveLookup()
+        {
+            CancellationTokenSource cts = _activeCts;
+            _activeCts = null;
+            _pending = null;
+            if (cts != null)
+            {
+                // Cancelled, not disposed: an await may still be registering on the token.
+                try { cts.Cancel(); }
+                catch (Exception) { }
+            }
+            try { _hotkey.DisarmCancel(); }
+            catch (Exception) { }
+            try { if (_coordinator != null) _coordinator.CancelAll(); }
+            catch (Exception) { }
+        }
+
+        private void ReleaseFrame()
+        {
+            ScreenFrame frame = _frame;
+            _frame = null;
+            if (frame == null) return;
+            try { frame.Dispose(); }
+            catch (Exception) { }
+        }
+
+        private static string DescribeHotkey(int modifiers, int virtualKey)
+        {
+            var text = new System.Text.StringBuilder();
+            if ((modifiers & HotkeyWindow.ModControl) != 0) text.Append("Ctrl+");
+            if ((modifiers & HotkeyWindow.ModAlt) != 0) text.Append("Alt+");
+            if ((modifiers & HotkeyWindow.ModShift) != 0) text.Append("Shift+");
+            if ((modifiers & 8) != 0) text.Append("Win+");
+            text.Append(((Keys)virtualKey).ToString());
+            return text.ToString();
+        }
+
+        private static string FormatError(ErrorCode error)
+        {
+            switch (error)
+            {
+                case ErrorCode.Network: return "网络不可用，请检查连接后重试。";
+                case ErrorCode.Timeout: return "请求超时，请重试。";
+                case ErrorCode.Parse: return "返回内容无法解析。";
+                case ErrorCode.NotFound: return "未找到该词。";
+                case ErrorCode.RateLimited: return "请求过于频繁，请稍后再试。";
+                case ErrorCode.OcrEmpty: return "未识别到文字，请重新框选。";
+                case ErrorCode.OcrUnavailable: return "OCR 语言包不可用，请在 Windows 设置中安装英文识别。";
+                case ErrorCode.AudioUnavailable: return "发音暂不可用。";
+                case ErrorCode.KeyPoisoned: return "翻译服务密钥异常，请稍后再试。";
+                default: return "查询失败。";
+            }
+        }
+
+        private sealed class PendingPaint
+        {
+            public TimingRecord Record;
+            public int Generation;
+            public long RenderStart;
+            public long ConfirmTimestamp;
+        }
+    }
+}
