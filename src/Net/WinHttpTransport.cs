@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -57,6 +58,32 @@ namespace ScreenDict.Net
 
         private const int ErrorWinHttpTimeout = 12002;
 
+        private const uint CallbackFlagConnectedToServer = 0x00000008;
+        private const uint CallbackFlagSendingRequest = 0x00000010;
+
+        /// <summary>One shared delegate: a per-request delegate would need pinning and could outlive its request.</summary>
+        private static readonly WinHttpStatusCallback StatusCallbackDelegate = OnWinHttpStatus;
+        private static readonly ConcurrentDictionary<IntPtr, AbortState> ActiveRequests =
+            new ConcurrentDictionary<IntPtr, AbortState>();
+
+        private static void OnWinHttpStatus(IntPtr hInternet, IntPtr dwContext, uint dwInternetStatus,
+            IntPtr statusInformation, uint statusInformationLength)
+        {
+            if (dwInternetStatus != CallbackFlagConnectedToServer &&
+                dwInternetStatus != CallbackFlagSendingRequest)
+                return;
+            try
+            {
+                AbortState state;
+                if (ActiveRequests.TryGetValue(hInternet, out state))
+                    Interlocked.Exchange(ref state.Connected, 1);
+            }
+            catch (Exception)
+            {
+                // Never let an exception escape a native callback: it would terminate the process.
+            }
+        }
+
         private readonly object _sessionLock = new object();
         private IntPtr _session;
         private bool _disposed;
@@ -93,6 +120,7 @@ namespace ScreenDict.Net
             var abort = new AbortState();
             var guard = new RequestHandle();
             IntPtr hConnect = IntPtr.Zero;
+            IntPtr hRequest = IntPtr.Zero;
 
             try
             {
@@ -113,7 +141,7 @@ namespace ScreenDict.Net
 
                     string verb = string.IsNullOrEmpty(method) ? "GET" : method;
                     IntPtr flags = new IntPtr((uri.Scheme == Uri.UriSchemeHttps ? FlagSecure : 0) | FlagRefresh);
-                    IntPtr hRequest = WinHttpOpenRequest(hConnect, verb, PathOf(uri), null, null,
+                    hRequest = WinHttpOpenRequest(hConnect, verb, PathOf(uri), null, null,
                         IntPtr.Zero, flags.ToInt32());
                     if (hRequest == IntPtr.Zero)
                         return Fail(result, stopwatch, abort, ct, totalTimeoutMs, ErrorCode.Network);
@@ -121,47 +149,62 @@ namespace ScreenDict.Net
                     // From here the guard owns hRequest; it is closed exactly once.
                     guard.Set(hRequest);
 
-                    // Resolve and connect share the connect budget; send/receive are capped
-                    // per call and bounded in total by the timer above.
+                    // Connected/Sending marks the end of the connect phase, including keep-alive reuse.
+                    WinHttpSetStatusCallback(hRequest, StatusCallbackDelegate,
+                        CallbackFlagConnectedToServer | CallbackFlagSendingRequest, IntPtr.Zero);
+                    ActiveRequests[hRequest] = abort;
+
+                    // WinHTTP times DNS and TCP separately, so the connect budget below is the only
+                    // single deadline for the pair. The per-call timeouts stay as a lower bound.
                     WinHttpSetTimeouts(hRequest, connectTimeoutMs, connectTimeoutMs, totalTimeoutMs, totalTimeoutMs);
 
-                    EnableDecompression(hRequest);
-
-                    string headerBlock = BuildHeaders(contentType, body, headers);
-                    if (headerBlock.Length > 0 &&
-                        !WinHttpAddRequestHeaders(hRequest, headerBlock, headerBlock.Length, AddReqHeaderModifiers))
+                    using (connectTimeoutMs < totalTimeoutMs
+                        ? new Timer(delegate
+                            {
+                                if (Volatile.Read(ref abort.Connected) != 0) return;
+                                abort.TimedOut = true;
+                                CancelQuietly(internalCts);
+                            }, null, connectTimeoutMs, Timeout.Infinite)
+                        : null)
                     {
-                        return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+                        EnableDecompression(hRequest);
+
+                        string headerBlock = BuildHeaders(contentType, body, headers);
+                        if (headerBlock.Length > 0 &&
+                            !WinHttpAddRequestHeaders(hRequest, headerBlock, headerBlock.Length, AddReqHeaderModifiers))
+                        {
+                            return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+                        }
+
+                        int bodyLength = body == null ? 0 : body.Length;
+                        if (!WinHttpSendRequest(hRequest, IntPtr.Zero, 0, body, bodyLength, bodyLength, IntPtr.Zero))
+                            return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+
+                        if (!WinHttpReceiveResponse(hRequest, IntPtr.Zero))
+                            return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+
+                        int status = QueryStatusCode(hRequest);
+                        if (status <= 0)
+                            return Fail(result, stopwatch, abort, ct, totalTimeoutMs, ErrorCode.Network);
+
+                        result.StatusCode = status;
+                        result.ContentType = QueryContentType(hRequest);
+
+                        ErrorCode readError;
+                        result.Body = ReadBody(hRequest, abort, ct, stopwatch, totalTimeoutMs, out readError);
+                        if (readError != ErrorCode.None)
+                            return Fail(result, stopwatch, abort, ct, totalTimeoutMs, readError);
+
+                        if (status == 429)
+                            result.Error = ErrorCode.RateLimited;
+                        else if (status >= 400)
+                            result.Error = ErrorCode.Network;
+                        else
+                            result.Error = ErrorCode.None;
+
+                        result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
+                        return result;
                     }
-
-                    int bodyLength = body == null ? 0 : body.Length;
-                    if (!WinHttpSendRequest(hRequest, IntPtr.Zero, 0, body, bodyLength, bodyLength, IntPtr.Zero))
-                        return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
-
-                    if (!WinHttpReceiveResponse(hRequest, IntPtr.Zero))
-                        return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
-
-                    int status = QueryStatusCode(hRequest);
-                    if (status <= 0)
-                        return Fail(result, stopwatch, abort, ct, totalTimeoutMs, ErrorCode.Network);
-
-                    result.StatusCode = status;
-                    result.ContentType = QueryContentType(hRequest);
-
-                    ErrorCode readError;
-                    result.Body = ReadBody(hRequest, abort, ct, stopwatch, totalTimeoutMs, out readError);
-                    if (readError != ErrorCode.None)
-                        return Fail(result, stopwatch, abort, ct, totalTimeoutMs, readError);
-
-                    if (status == 429)
-                        result.Error = ErrorCode.RateLimited;
-                    else if (status >= 400)
-                        result.Error = ErrorCode.Network;
-                    else
-                        result.Error = ErrorCode.None;
-
-                    result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
-                    return result;
                 }
             }
             catch (OperationCanceledException)
@@ -170,7 +213,14 @@ namespace ScreenDict.Net
             }
             finally
             {
+                // Close first so no callback can start on a live handle we are about to forget.
                 guard.Close();
+                if (hRequest != IntPtr.Zero)
+                {
+                    // Handle values are recycled: drop this entry only while it is still ours.
+                    ((ICollection<KeyValuePair<IntPtr, AbortState>>)ActiveRequests)
+                        .Remove(new KeyValuePair<IntPtr, AbortState>(hRequest, abort));
+                }
                 if (hConnect != IntPtr.Zero)
                     WinHttpCloseHandle(hConnect);
             }
@@ -361,6 +411,7 @@ namespace ScreenDict.Net
         {
             public volatile bool UserCanceled;
             public volatile bool TimedOut;
+            public int Connected;
         }
 
         /// <summary>Closes a request handle at most once, even when a timer and a caller race.</summary>
@@ -407,6 +458,13 @@ namespace ScreenDict.Net
         [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern IntPtr WinHttpOpenRequest(IntPtr connect, string verb, string objectName,
             string version, string referrer, IntPtr acceptTypes, int flags);
+
+        private delegate void WinHttpStatusCallback(IntPtr hInternet, IntPtr dwContext, uint dwInternetStatus,
+            IntPtr statusInformation, uint statusInformationLength);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern IntPtr WinHttpSetStatusCallback(IntPtr handle, WinHttpStatusCallback callback,
+            uint notificationFlags, IntPtr reserved);
 
         [DllImport("winhttp.dll", SetLastError = true)]
         private static extern bool WinHttpSetTimeouts(IntPtr handle, int resolveTimeout, int connectTimeout,

@@ -104,11 +104,16 @@ namespace ScreenDict.Net
 
                     netMs += suggest.NetMs;
 
-                    if (suggest.Error == ErrorCode.None)
+                    ErrorCode suggestError;
+                    if (suggest.Error != ErrorCode.None)
+                    {
+                        suggestError = suggest.Error;
+                    }
+                    else
                     {
                         var decodeWatch = Stopwatch.StartNew();
                         WordEntry suggestEntry;
-                        ErrorCode suggestError = ParseSuggest(suggest.Body, query, out suggestEntry);
+                        suggestError = ParseSuggest(suggest.Body, query, out suggestEntry);
                         decodeMs += decodeWatch.Elapsed.TotalMilliseconds;
 
                         if (suggestError == ErrorCode.None)
@@ -121,10 +126,19 @@ namespace ScreenDict.Net
                             return result;
                         }
                     }
+
+                    // The downgrade ran and failed on its own merits (429, timeout, network,
+                    // unparseable or missing): report that, not the jsonapi miss that triggered it.
+                    result.Error = suggestError;
+                    result.Source = "suggest";
+                    result.NetMs = netMs;
+                    result.DecodeMs = decodeMs;
+                    return result;
                 }
             }
 
             result.Error = primaryError;
+            result.Source = "jsonapi";
             result.NetMs = netMs;
             result.DecodeMs = decodeMs;
             return result;

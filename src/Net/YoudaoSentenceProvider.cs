@@ -77,7 +77,7 @@ namespace ScreenDict.Net
                     break;
                 }
 
-                KeyFetch keyFetch = await EnsureKeyAsync(remaining, ct).ConfigureAwait(false);
+                KeyFetch keyFetch = await EnsureKeyAsync(stopwatch, ct).ConfigureAwait(false);
                 netMs += keyFetch.NetMs;
                 decodeMs += keyFetch.DecodeMs;
 
@@ -143,21 +143,29 @@ namespace ScreenDict.Net
             return left > int.MaxValue ? int.MaxValue : (int)left;
         }
 
-        private async Task<KeyFetch> EnsureKeyAsync(int remainingMs, CancellationToken ct)
+        private async Task<KeyFetch> EnsureKeyAsync(Stopwatch stopwatch, CancellationToken ct)
         {
             lock (_sync)
             {
                 if (IsKeyFresh(_key)) return new KeyFetch { Key = _key };
             }
 
-            await _keyGate.WaitAsync(ct).ConfigureAwait(false);
+            // Queued waiters must not spend their budget on the gate: both the wait and the
+            // key fetch are bounded by what is left of the caller's single total budget.
+            int waitLeft = RemainingMs(stopwatch);
+            if (waitLeft <= 0) return new KeyFetch { Error = ErrorCode.Timeout };
+            if (!await _keyGate.WaitAsync(waitLeft, ct).ConfigureAwait(false))
+                return new KeyFetch { Error = ErrorCode.Timeout };
             try
             {
                 lock (_sync)
                 {
                     if (IsKeyFresh(_key)) return new KeyFetch { Key = _key };
                 }
-                return await FetchKeyAsync(remainingMs, ct).ConfigureAwait(false);
+
+                int left = RemainingMs(stopwatch);
+                if (left <= 0) return new KeyFetch { Error = ErrorCode.Timeout };
+                return await FetchKeyAsync(left, ct).ConfigureAwait(false);
             }
             finally
             {
