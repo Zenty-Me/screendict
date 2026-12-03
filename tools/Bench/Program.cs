@@ -161,7 +161,7 @@ namespace ScreenDict.Bench
   Bench offline [--corpus <manifest.json>] --out <dir>
   Bench e2e --app <exe> [--corpus <manifest.json>] [--words 20] [--sentences 20]
             [--cache off] [--network auto|off|on] --out <dir>
-  Bench workflow --app <exe> --out <dir>
+  Bench workflow --app <exe> [--network auto|off|on] --out <dir>
 
 Exit codes: 0 = no FAIL, 1 = at least one FAIL, 2 = usage error.
 ";

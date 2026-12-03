@@ -344,6 +344,54 @@ namespace ScreenDict.Bench
         }
     }
 
+    /// <summary>Normalized OCR-vs-truth matching used to separate real recognition from a lucky popup.</summary>
+    public static class TextMatch
+    {
+        public static string Normalize(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var sb = new StringBuilder(text.Length);
+            var pendingSpace = false;
+            foreach (var ch in text)
+            {
+                if (char.IsLetterOrDigit(ch))
+                {
+                    if (pendingSpace && sb.Length > 0) sb.Append(' ');
+                    pendingSpace = false;
+                    sb.Append(char.ToLowerInvariant(ch));
+                }
+                else
+                {
+                    pendingSpace = true;
+                }
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Character error rate against max(len) so short words are not punished twice.</summary>
+        public static double Cer(string truth, string ocr)
+        {
+            var a = Normalize(truth);
+            var b = Normalize(ocr);
+            if (a.Length == 0) return b.Length == 0 ? 0 : 1;
+            return (double)Stats.Levenshtein(a, b) / Math.Max(a.Length, b.Length);
+        }
+
+        public static bool WordOk(string truth, string ocr)
+        {
+            var a = Normalize(truth);
+            var b = Normalize(ocr);
+            if (a.Length == 0 || b.Length == 0) return false;
+            if (Cer(truth, ocr) <= 0.35) return true;
+            return b == a || b.Contains(a) || a.Contains(b);
+        }
+
+        public static bool SentenceOk(string truth, string ocr)
+        {
+            return Normalize(truth).Length > 0 && Normalize(ocr).Length > 0 && Cer(truth, ocr) <= 0.35;
+        }
+    }
+
     /// <summary>Scratch directory under %TEMP%; never touches %APPDATA%\screendict.</summary>
     public sealed class TempWorkspace : IDisposable
     {

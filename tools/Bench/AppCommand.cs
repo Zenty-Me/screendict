@@ -5,9 +5,11 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using ScreenDict.Core;
+using ScreenDict.Net;
 
 namespace ScreenDict.Bench
 {
@@ -54,6 +56,9 @@ namespace ScreenDict.Bench
             SampleSourceInfo source;
             SampleBuilder.Build(args.Get("corpus", ""), wordTarget, sentenceTarget, out words, out sentences, out source);
             result.AddData(source.ToJson());
+            var corpusTag = source.CorpusExists ? "[real_corpus] " : "[synthetic_smoke] ";
+            if (!source.CorpusExists)
+                result.Skip("e2e/corpus_real", SampleSourceInfo.SyntheticNote);
 
             var online = network == "on";
             var probeDetail = network == "off" ? "network=off" : "network=on";
@@ -66,8 +71,8 @@ namespace ScreenDict.Bench
             result.AddData(new Dictionary<string, object> { { "networkOnline", online }, { "networkDetail", probeDetail } });
             if (!online)
             {
-                result.Skip("e2e/word", "network " + network + " offline (" + probeDetail + "); live acceptance SKIP");
-                result.Skip("e2e/sentence", "network " + network + " offline (" + probeDetail + "); live acceptance SKIP");
+                result.Skip("e2e/word", corpusTag + "network " + network + " offline (" + probeDetail + "); live acceptance SKIP");
+                result.Skip("e2e/sentence", corpusTag + "network " + network + " offline (" + probeDetail + "); live acceptance SKIP");
                 SampleBuilder.DisposeAll(words);
                 SampleBuilder.DisposeAll(sentences);
                 return Program.Finish(result, outDir, "e2e");
@@ -87,13 +92,10 @@ namespace ScreenDict.Bench
                 var wordTotals = RunGroup(result, "word", words, driver);
                 var sentenceTotals = RunGroup(result, "sentence", sentences, driver);
 
-                JudgeGroup(result, "e2e/word", wordTotals, wordTarget, 400.0);
-                JudgeGroup(result, "e2e/sentence", sentenceTotals, sentenceTarget, 900.0);
-                result.AddData(new Dictionary<string, object>
-                {
-                    { "wordTotals", wordTotals },
-                    { "sentenceTotals", sentenceTotals }
-                });
+                WriteGroupStats(result, "word", wordTotals);
+                WriteGroupStats(result, "sentence", sentenceTotals);
+                JudgeGroup(result, "e2e/word", wordTotals, wordTarget, 400.0, corpusTag);
+                JudgeGroup(result, "e2e/sentence", sentenceTotals, sentenceTarget, 900.0, corpusTag);
             }
 
             SampleBuilder.DisposeAll(words);
@@ -103,16 +105,32 @@ namespace ScreenDict.Bench
 
         public static int RunWorkflow(string[] argv)
         {
-            var args = Args.Parse(argv, 1, new[] { "app", "out" }, new string[0]);
+            var args = Args.Parse(argv, 1, new[] { "app", "network", "out" }, new string[0]);
+            if (args.Error.Length > 0) return Program.Fail("workflow", args.Error);
+
+            var network = args.GetNetwork();
             if (args.Error.Length > 0) return Program.Fail("workflow", args.Error);
 
             var outDir = Program.OutDir(args);
             Directory.CreateDirectory(outDir);
             var result = new BenchResult("workflow");
             var app = args.Get("app", "");
+
+            var online = network == "on";
+            var probeDetail = network == "off" ? "network=off" : "network=on";
+            if (network == "auto")
+            {
+                var probe = ProvidersCommand.Probe("https://dict.youdao.com");
+                online = probe.Item1;
+                probeDetail = probe.Item2;
+            }
+
             result.AddData(new Dictionary<string, object>
             {
                 { "app", app },
+                { "network", network },
+                { "networkOnline", online },
+                { "networkDetail", probeDetail },
                 { "host", MachineInfo.Collect() }
             });
 
@@ -133,8 +151,8 @@ namespace ScreenDict.Bench
 
                 CheckMultiscreen(result, driver);
                 CheckEscCancel(result, driver);
-                var sentenceRecord = CheckShiftSentence(result, driver);
-                CheckShortcutsAndSave(result, driver, sentenceRecord);
+                CheckShiftSentence(result, driver);
+                CheckShortcutsAndSave(result, driver, online);
             }
 
             return Program.Finish(result, outDir, "workflow");
@@ -142,13 +160,45 @@ namespace ScreenDict.Bench
 
         // ---- e2e helpers ------------------------------------------------------------------------
 
-        private static List<double> RunGroup(BenchResult result, string group, List<SampleItem> items, AppDriver driver)
+        private sealed class AppTiming
         {
-            var totals = new List<double>();
-            var failures = 0;
+            public double Capture, Ocr, Net, Decode, Render, Total;
+        }
+
+        private sealed class GroupTotals
+        {
+            public readonly List<AppTiming> Successes = new List<AppTiming>();
+            public int Attempts, Failures;
+
+            public double P95(string stage)
+            {
+                if (Successes.Count == 0) return -1;
+                var values = new List<double>(Successes.Count);
+                foreach (var t in Successes) values.Add(StageValue(t, stage));
+                return Stats.NearestRank(Stats.Sorted(values), 0.95);
+            }
+
+            public static double StageValue(AppTiming t, string stage)
+            {
+                switch (stage)
+                {
+                    case "capture": return t.Capture;
+                    case "ocr": return t.Ocr;
+                    case "net": return t.Net;
+                    case "decode": return t.Decode;
+                    case "render": return t.Render;
+                    default: return t.Total;
+                }
+            }
+        }
+
+        private static GroupTotals RunGroup(BenchResult result, string group, List<SampleItem> items, AppDriver driver)
+        {
+            var totals = new GroupTotals();
             foreach (var item in items)
             {
                 var id = "e2e/" + group + "/" + item.Id;
+                totals.Attempts++;
                 try
                 {
                     var fromLine = driver.CountTimingLines();
@@ -165,16 +215,31 @@ namespace ScreenDict.Bench
                         var focusKept = Native.GetForegroundWindow() == foreground;
                         if (!got)
                         {
-                            failures++;
+                            totals.Failures++;
                             result.Fail(id, "no timing.jsonl record within 15s");
                         }
                         else
                         {
-                            var total = Num(record, "total");
-                            totals.Add(total);
-                            result.Check(focusKept, id,
-                                "total=" + total.ToString("0.0") + "ms, focus kept",
-                                "total=" + total.ToString("0.0") + "ms, foreground was stolen");
+                            var timing = new AppTiming
+                            {
+                                Capture = Num(record, "capture"),
+                                Ocr = Num(record, "ocr"),
+                                Net = Num(record, "net"),
+                                Decode = Num(record, "decode"),
+                                Render = Num(record, "render"),
+                                Total = Num(record, "total")
+                            };
+                            var failure = ValidateRecord(group, item.Text, record, focusKept);
+                            if (failure == null)
+                            {
+                                totals.Successes.Add(timing);
+                                result.Pass(id, "total=" + timing.Total.ToString("0.0") + "ms, ocr matched, focus kept", timing.Total);
+                            }
+                            else
+                            {
+                                totals.Failures++;
+                                result.Fail(id, failure + " (total=" + timing.Total.ToString("0.0") + "ms)");
+                            }
                         }
                         InputSim.Escape();
                         Thread.Sleep(250);
@@ -182,45 +247,111 @@ namespace ScreenDict.Bench
                 }
                 catch (Exception ex)
                 {
-                    failures++;
+                    totals.Failures++;
                     result.Fail(id, ex.GetType().Name + ": " + ex.Message);
                 }
             }
-            if (failures > 0)
-                result.AddData(new Dictionary<string, object> { { group + "Failures", failures } });
             return totals;
         }
 
-        private static void JudgeGroup(BenchResult result, string id, List<double> totals, int target, double budgetMs)
+        /// <summary>All five gates must pass; a failed sample never enters P50/P95.</summary>
+        private static string ValidateRecord(string group, string truth, IDictionary<string, object> record, bool focusKept)
         {
-            if (totals.Count == 0)
+            object okValue;
+            var ok = record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
+            if (!ok) return "ok=false error=" + Str(record, "error");
+            var source = Str(record, "source");
+            if (source.Length == 0) return "source=<empty>";
+            if (source == "cache") return "source=cache";
+            var kind = Str(record, "kind");
+            if (kind != group) return "kind=" + kind + " (expected " + group + ")";
+            var ocrText = Str(record, "text");
+            var textOk = group == "sentence" ? TextMatch.SentenceOk(truth, ocrText) : TextMatch.WordOk(truth, ocrText);
+            if (!textOk)
+                return "cer=" + TextMatch.Cer(truth, ocrText).ToString("0.00") +
+                       " ocr='" + ProvidersCommand.Shorten(ocrText, 30) + "'";
+            if (!focusKept) return "focusKept=false (foreground was stolen)";
+            return null;
+        }
+
+        private static void WriteGroupStats(BenchResult result, string group, GroupTotals totals)
+        {
+            result.AddTable(new[] { "e2e", "group", "attempts", "ok", "fail" },
+                new[] { "e2e", group, totals.Attempts.ToString(), totals.Successes.Count.ToString(), totals.Failures.ToString() });
+
+            var stages = new[] { "capture", "ocr", "net", "decode", "render", "total" };
+            var data = new Dictionary<string, object>();
+            foreach (var stage in stages)
             {
-                result.Fail(id, "no successful " + target + "-sample run");
+                var values = new List<double>(totals.Successes.Count);
+                foreach (var t in totals.Successes) values.Add(GroupTotals.StageValue(t, stage));
+                var sorted = Stats.Sorted(values);
+                var percentiles = Stats.Percentiles(sorted);
+                result.AddTable(new[] { "e2e", "group", "stage", "n", "p50", "p95", "max" }, new[]
+                {
+                    "e2e", group, stage, sorted.Length.ToString(),
+                    ((double)percentiles["p50"]).ToString("0.0"),
+                    ((double)percentiles["p95"]).ToString("0.0"),
+                    ((double)percentiles["max"]).ToString("0.0")
+                });
+                data[stage] = percentiles;
+            }
+            result.AddData(new Dictionary<string, object>
+            {
+                { group + "Attempts", totals.Attempts },
+                { group + "Failures", totals.Failures },
+                { group + "Stages", data }
+            });
+        }
+
+        private static void JudgeGroup(BenchResult result, string id, GroupTotals totals, int target, double budgetMs, string tag)
+        {
+            if (totals.Successes.Count == 0)
+            {
+                result.Fail(id, tag + "no successful " + target + "-sample run (attempts=" + totals.Attempts +
+                    ", fail=" + totals.Failures + ")");
                 return;
             }
-            var sorted = Stats.Sorted(totals);
+            var totalsList = new List<double>(totals.Successes.Count);
+            foreach (var t in totals.Successes) totalsList.Add(t.Total);
+            var sorted = Stats.Sorted(totalsList);
             var p95 = Stats.NearestRank(sorted, 0.95);
-            result.Check(totals.Count >= target && p95 <= budgetMs, id,
-                totals.Count + " ok, p95=" + p95.ToString("0.0") + "ms <= " + budgetMs + "ms",
-                totals.Count + " ok, p95=" + p95.ToString("0.0") + "ms budget=" + budgetMs + "ms");
+            result.Check(totals.Successes.Count >= target && totals.Failures == 0 && p95 <= budgetMs, id,
+                tag + totals.Successes.Count + " ok, fail=" + totals.Failures + ", p95=" + p95.ToString("0.0") +
+                "ms <= " + budgetMs + "ms",
+                tag + totals.Successes.Count + " ok, fail=" + totals.Failures + ", p95=" + p95.ToString("0.0") +
+                "ms budget=" + budgetMs + "ms");
         }
 
         // ---- workflow checks --------------------------------------------------------------------
 
         private static void CheckMultiscreen(BenchResult result, AppDriver driver)
         {
-            const string id = "workflow/multiscreen";
-            if (Screen.AllScreens.Length < 2)
+            Screen secondary = null;
+            Screen negative = null;
+            foreach (var screen in Screen.AllScreens)
             {
-                result.Skip(id, "single monitor; multi-screen/negative-coordinate acceptance SKIP");
-                return;
+                if (!screen.Primary && secondary == null) secondary = screen;
+                if ((screen.Bounds.X < 0 || screen.Bounds.Y < 0) && negative == null) negative = screen;
             }
 
-            var secondary = Screen.AllScreens[0].Primary ? Screen.AllScreens[1] : Screen.AllScreens[0];
-            var area = secondary.WorkingArea;
+            if (secondary == null)
+                result.Skip("workflow/secondary_screen", "single monitor; no secondary screen to exercise mixed-DPI placement");
+            else
+                CaptureOnScreen(result, driver, secondary, "workflow/secondary_screen", "secondary screen");
+
+            if (negative == null)
+                result.Skip("workflow/negative_coords", "no monitor with negative origin in current display topology");
+            else
+                CaptureOnScreen(result, driver, negative, "workflow/negative_coords", "negative-origin screen");
+        }
+
+        private static void CaptureOnScreen(BenchResult result, AppDriver driver, Screen screen, string id, string label)
+        {
+            var area = screen.WorkingArea;
             try
             {
-                using (var image = SyntheticSamples.Render("multi screen sample"))
+                using (var image = SyntheticSamples.Render("monitor"))
                 using (var window = new ForegroundSample(image, new Point(area.X + 80, area.Y + 80)))
                 {
                     window.ShowAndActivate();
@@ -233,9 +364,15 @@ namespace ScreenDict.Bench
                     var got = driver.WaitTimingAfter(fromLine, out record, 15000);
                     var focusKept = Native.GetForegroundWindow() == foreground;
                     InputSim.Escape();
-                    if (!got) result.Fail(id, "no timing record from secondary screen " + area);
-                    else if (!focusKept) result.Fail(id, "popup stole focus on secondary screen");
-                    else result.Pass(id, "negative/secondary screen " + area + " selection recorded");
+                    if (!got)
+                    {
+                        result.Fail(id, "no timing record from " + label + " " + area);
+                        return;
+                    }
+                    var failure = ValidateRecord("word", "monitor", record, focusKept);
+                    result.Check(failure == null, id,
+                        label + " " + area + " captured, ocr='monitor', focus kept",
+                        label + " " + area + " failed: " + failure);
                 }
             }
             catch (Exception ex)
@@ -275,12 +412,12 @@ namespace ScreenDict.Bench
             }
         }
 
-        private static Dictionary<string, object> CheckShiftSentence(BenchResult result, AppDriver driver)
+        private static void CheckShiftSentence(BenchResult result, AppDriver driver)
         {
             const string id = "workflow/shift_sentence";
             try
             {
-                using (var image = SyntheticSamples.Render(SyntheticSamples.Sentences[0]))
+                using (var image = SyntheticSamples.Render("anchor"))
                 using (var window = new ForegroundSample(image))
                 {
                     window.ShowAndActivate();
@@ -296,28 +433,32 @@ namespace ScreenDict.Bench
                     {
                         result.Fail(id, "Shift+hotkey produced no timing record");
                         InputSim.Escape();
-                        return null;
+                        return;
                     }
                     var kind = Str(record, "kind");
-                    result.Check(kind == "sentence" && focusKept, id,
-                        "kind=sentence, focus kept", "kind=" + kind + " focusKept=" + focusKept);
+                    object okValue;
+                    var ok = record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
+                    result.Check(ok && kind == "sentence" && focusKept, id,
+                        "forced sentence route on a single word (kind=sentence, focus kept)",
+                        "ok=" + ok + " kind=" + kind + " focusKept=" + focusKept);
                     InputSim.Escape();
-                    return record;
                 }
             }
             catch (Exception ex)
             {
                 result.Fail(id, ex.GetType().Name + ": " + ex.Message);
-                return null;
             }
         }
 
-        private static void CheckShortcutsAndSave(BenchResult result, AppDriver driver, Dictionary<string, object> sentenceRecord)
+        private const string PopupTitle = "ScreenDict";
+        private const string ReviewTitle = "ScreenDict 复习";
+
+        private static void CheckShortcutsAndSave(BenchResult result, AppDriver driver, bool online)
         {
             const string id = "workflow/shortcuts";
+            var vocabPath = Path.Combine(driver.DataDir, "vocab.json");
             try
             {
-                var vocabPath = Path.Combine(driver.DataDir, "vocab.json");
                 var beforeCount = 0;
                 if (File.Exists(vocabPath))
                 {
@@ -331,6 +472,7 @@ namespace ScreenDict.Bench
                 using (var window = new ForegroundSample(image))
                 {
                     window.ShowAndActivate();
+                    var foreground = Native.GetForegroundWindow();
                     var fromLine = driver.CountTimingLines();
                     InputSim.HotkeyCtrlAltD();
                     Thread.Sleep(400);
@@ -339,18 +481,64 @@ namespace ScreenDict.Bench
                     if (!driver.WaitTimingAfter(fromLine, out record, 15000))
                     {
                         result.Fail(id, "no lookup record for the shortcut sample");
+                        SkipRest(result, "no lookup record for the shortcut sample");
                         InputSim.Escape();
                         return;
                     }
                     savedWord = Str(record, "text");
                     InputSim.Key(0x53); // S: save
                     Thread.Sleep(400);
-                    InputSim.Key(0x50); // P: play audio (best effort)
-                    Thread.Sleep(300);
-                    InputSim.Key(0x27); // Right
-                    Thread.Sleep(150);
-                    InputSim.Key(0x25); // Left
-                    Thread.Sleep(150);
+
+                    if (!online)
+                    {
+                        result.Skip("workflow/audio_key", "network offline; dictionary audio requires the network");
+                    }
+                    else
+                    {
+                        ClearAudioCache(savedWord);
+                        InputSim.Key(0x50); // P: play audio
+                        var mp3 = WaitAudioFile(savedWord, 2000);
+                        result.Check(mp3 != null, "workflow/audio_key",
+                            "P produced " + (mp3 == null ? 0 : new FileInfo(mp3).Length) + " byte mp3 for '" + savedWord + "'",
+                            "no mp3 >100 bytes for '" + savedWord + "' within 2s");
+                    }
+
+                    var compact = WindowProbe.FindVisible(driver.ProcessId, PopupTitle);
+                    if (!compact.HasValue)
+                    {
+                        result.Fail("workflow/expand_collapse", "popup window not visible for the height probe");
+                    }
+                    else
+                    {
+                        InputSim.Key(0x27); // Right: expand
+                        var expanded = WaitHeight(driver.ProcessId, compact.Value.Height, true, 1000);
+                        InputSim.Key(0x25); // Left: collapse
+                        var collapsed = expanded.HasValue
+                            ? WaitHeight(driver.ProcessId, expanded.Value, false, 1000)
+                            : null;
+                        result.Check(expanded.HasValue && collapsed.HasValue &&
+                                     Math.Abs(collapsed.Value - compact.Value.Height) <= 2,
+                            "workflow/expand_collapse",
+                            "height " + compact.Value.Height + " -> " + HeightText(expanded) + " -> " + HeightText(collapsed),
+                            "height " + compact.Value.Height + " -> " + HeightText(expanded) + " -> " + HeightText(collapsed) +
+                            " (Right must grow, Left must return)");
+                    }
+
+                    var popup = WindowProbe.FindVisible(driver.ProcessId, PopupTitle);
+                    if (!popup.HasValue)
+                    {
+                        result.Fail("workflow/outside_click", "popup window not visible for the outside-click probe");
+                    }
+                    else
+                    {
+                        var point = PickOutsidePoint(window.ScreenRect, popup.Value);
+                        InputSim.ClickAt(point.X, point.Y);
+                        var closed = WaitPopupClosed(driver.ProcessId, 1500);
+                        var kept = Native.GetForegroundWindow() == foreground;
+                        result.Check(closed && kept, "workflow/outside_click",
+                            "click at (" + point.X + "," + point.Y + ") closed the popup and kept focus",
+                            "closed=" + closed + " focusKept=" + kept);
+                    }
                     InputSim.Escape();
                     Thread.Sleep(300);
                 }
@@ -368,34 +556,96 @@ namespace ScreenDict.Bench
                     "app survived S/P/arrow keys and saved a card (" + beforeCount + " -> " + count + ")",
                     "alive=" + alive + " vocabExists=" + vocabExists + " cards=" + beforeCount + " -> " + count);
 
-                if (!vocabExists || count == 0)
+                var store2 = LoadStore(vocabPath);
+                var item = store2 == null ? null : FindSaved(store2, savedWord);
+                if (item == null)
                 {
-                    result.Skip("workflow/save_restart_ctx", "no saved card to verify");
+                    result.Fail("workflow/save_restart_ctx", "saved card not found for '" + savedWord + "'");
+                    result.Skip("workflow/review_grading", "no saved card to grade");
                     result.Skip("workflow/repeat_save_schedule", "no saved card to verify");
                     result.Skip("workflow/grading_quota_restart", "no saved card to verify");
                     return;
                 }
 
-                var store2 = new JsonStore(vocabPath);
-                store2.Load();
-                var item = FindSaved(store2, savedWord);
-                if (item == null)
+                var context = item.Context ?? "";
+                result.Check(context.IndexOf("harbor", StringComparison.OrdinalIgnoreCase) >= 0, "workflow/save_restart_ctx",
+                    "context restored from screen contains 'harbor': " + ProvidersCommand.Shorten(context, 40),
+                    "saved context does not contain 'harbor' (context='" + ProvidersCommand.Shorten(context, 40) + "')");
+
+                // Grade the card through the real ReviewForm: Space reveals, 3 = Good (q=5), Esc closes.
+                driver.OpenReview();
+                Thread.Sleep(600);
+                var reviewVisible = WindowProbe.FindVisible(driver.ProcessId, ReviewTitle).HasValue;
+                InputSim.Key(0x20); // Space: show answer
+                Thread.Sleep(200);
+                InputSim.Key(0x33); // 3: Good
+                Thread.Sleep(500);
+                InputSim.Key(0x1B); // Esc: close review
+                Thread.Sleep(300);
+
+                var gradedStore = LoadStore(vocabPath);
+                var graded = gradedStore == null ? null : FindSaved(gradedStore, savedWord);
+                var gradedInterval = graded == null ? -1 : graded.Interval;
+                var gradedReps = graded == null ? -1 : graded.Reps;
+                var gradedEase = graded == null ? double.NaN : graded.Ease;
+                var gradedDue = graded == null ? DateTime.MinValue : graded.Due;
+                var daily = ReadDailyNew(vocabPath);
+                var gradedOk = reviewVisible && graded != null && graded.HasBeenGraded &&
+                               graded.Interval == 1 && graded.Reps == 1 && daily == 1;
+                result.Check(gradedOk, "workflow/review_grading",
+                    "ReviewForm graded Good: interval=1 reps=1 ease=" + gradedEase.ToString("0.00") + " daily.new=1",
+                    "visible=" + reviewVisible + " interval=" + gradedInterval + " reps=" + gradedReps +
+                    " hasBeenGraded=" + (graded != null && graded.HasBeenGraded) + " daily.new=" + daily);
+
+                // A real duplicate save must keep the graded schedule and the original context.
+                var repeatRecorded = false;
+                var repeatKept = false;
+                using (var image = SyntheticSamples.Render("harbor"))
+                using (var window = new ForegroundSample(image))
                 {
-                    result.Fail("workflow/save_restart_ctx", "saved card not found for " + savedWord);
-                    result.Skip("workflow/repeat_save_schedule", "saved card not found");
-                    result.Skip("workflow/grading_quota_restart", "saved card not found");
-                    return;
+                    window.ShowAndActivate();
+                    var fromLine = driver.CountTimingLines();
+                    InputSim.HotkeyCtrlAltD();
+                    Thread.Sleep(400);
+                    InputSim.Drag(window.ScreenRect, 3);
+                    Dictionary<string, object> again;
+                    if (!driver.WaitTimingAfter(fromLine, out again, 15000))
+                    {
+                        repeatRecorded = true;
+                        result.Fail("workflow/repeat_save_schedule", "second lookup produced no timing record");
+                    }
+                    else
+                    {
+                        InputSim.Key(0x53); // S: save again
+                        Thread.Sleep(400);
+                        InputSim.Escape();
+                        Thread.Sleep(200);
+                        var repeatStore = LoadStore(vocabPath);
+                        var repeat = repeatStore == null ? null : FindSaved(repeatStore, savedWord);
+                        if (repeat == null)
+                        {
+                            repeatRecorded = true;
+                            result.Fail("workflow/repeat_save_schedule", "card missing after the repeat save");
+                        }
+                        else
+                        {
+                            repeatKept = repeat.Interval == gradedInterval && repeat.Reps == gradedReps &&
+                                         Math.Abs(repeat.Ease - gradedEase) < 0.0001 &&
+                                         repeat.Due == gradedDue &&
+                                         (repeat.Context ?? "").IndexOf("harbor", StringComparison.OrdinalIgnoreCase) >= 0;
+                            if (!repeatKept)
+                            {
+                                repeatRecorded = true;
+                                result.Fail("workflow/repeat_save_schedule",
+                                    "repeat save changed the schedule: interval=" + repeat.Interval + " reps=" + repeat.Reps +
+                                    " ease=" + repeat.Ease.ToString("0.00") + " due=" + repeat.Due.ToString("o") +
+                                    " expected interval=" + gradedInterval + " reps=" + gradedReps +
+                                    " ease=" + gradedEase.ToString("0.00") + " due=" + gradedDue.ToString("o"));
+                            }
+                        }
+                    }
                 }
 
-                var context = item.Context ?? "";
-                var interval = item.Interval;
-                var reps = item.Reps;
-                var due = item.Due;
-                result.Check(context.Length > 0, "workflow/save_restart_ctx",
-                    "context restored from screen: " + ProvidersCommand.Shorten(context, 40),
-                    "saved card has empty context");
-
-                // Keep the data dir across the restart, otherwise vocab.json is deleted with the temp dir.
                 var dataDir = driver.DataDir;
                 driver.Stop(false);
                 string restartError;
@@ -405,34 +655,42 @@ namespace ScreenDict.Bench
                     restarted = AppDriver.Start(driver.Exe, "", 20000, out restartError, dataDir);
                     if (restarted == null)
                     {
-                        result.Fail("workflow/repeat_save_schedule", "restart failed: " + restartError);
+                        if (!repeatRecorded)
+                            result.Fail("workflow/repeat_save_schedule", "restart failed: " + restartError);
                         result.Fail("workflow/grading_quota_restart", "restart failed: " + restartError);
                         return;
                     }
-                    var reloaded = new JsonStore(vocabPath);
-                    reloaded.Load();
-                    var afterRestart = FindSaved(reloaded, savedWord);
-                    if (afterRestart == null)
-                    {
-                        result.Fail("workflow/repeat_save_schedule", "card lost after restart (alive=" + restarted.Alive + ")");
-                        result.Fail("workflow/grading_quota_restart", "card lost after restart");
-                    }
-                    else
-                    {
-                        var kept = afterRestart.Context == context &&
-                                   afterRestart.Interval == interval && afterRestart.Reps == reps;
-                        result.Check(restarted.Alive && kept, "workflow/repeat_save_schedule",
-                            "context and schedule survived restart (interval=" + afterRestart.Interval +
-                            ", reps=" + afterRestart.Reps + ")",
-                            "alive=" + restarted.Alive + " context='" + afterRestart.Context + "' interval=" +
-                            afterRestart.Interval + " reps=" + afterRestart.Reps + " expected interval=" +
-                            interval + " reps=" + reps);
 
-                        int newUsed, reviewUsed;
-                        reloaded.GetDailyUsed(DateTime.Now, out newUsed, out reviewUsed);
-                        result.Skip("workflow/grading_quota_restart",
-                            "grading keys are not part of the W3 CLI contract; SM-2 and quota covered by offline/core_store_sm2");
-                    }
+                    var reloaded = LoadStore(vocabPath);
+                    var afterRestart = reloaded == null ? null : FindSaved(reloaded, savedWord);
+                    var restartedKept = afterRestart != null &&
+                                        afterRestart.Interval == gradedInterval && afterRestart.Reps == gradedReps &&
+                                        Math.Abs(afterRestart.Ease - gradedEase) < 0.0001 &&
+                                        afterRestart.Due == gradedDue &&
+                                        (afterRestart.Context ?? "").IndexOf("harbor", StringComparison.OrdinalIgnoreCase) >= 0;
+                    int newUsed = -1, reviewUsed = -1;
+                    if (reloaded != null) reloaded.GetDailyUsed(DateTime.Now, out newUsed, out reviewUsed);
+
+                    restarted.OpenReview();
+                    Thread.Sleep(500);
+                    var reviewRestartedAlive = restarted.Alive &&
+                                               WindowProbe.FindVisible(restarted.ProcessId, ReviewTitle).HasValue;
+                    InputSim.Key(0x1B);
+                    Thread.Sleep(200);
+
+                    if (!repeatRecorded)
+                        result.Check(restarted.Alive && repeatKept && restartedKept, "workflow/repeat_save_schedule",
+                            "repeat save and restart kept interval=" + gradedInterval + " reps=" + gradedReps +
+                            " ease=" + gradedEase.ToString("0.00") + " due and context",
+                            "alive=" + restarted.Alive + " interval=" +
+                            (afterRestart == null ? -1 : afterRestart.Interval) + " reps=" +
+                            (afterRestart == null ? -1 : afterRestart.Reps) + " context keeps 'harbor'=" +
+                            (afterRestart != null && (afterRestart.Context ?? "").IndexOf("harbor", StringComparison.OrdinalIgnoreCase) >= 0));
+
+                    result.Check(reviewRestartedAlive && newUsed == 1 && gradedOk, "workflow/grading_quota_restart",
+                        "graded card and daily.new=1 survived restart; ReviewForm reopens after restart",
+                        "alive=" + restarted.Alive + " reviewVisible=" + reviewRestartedAlive +
+                        " daily.new=" + newUsed + " gradedOk=" + gradedOk);
                 }
                 finally
                 {
@@ -444,6 +702,124 @@ namespace ScreenDict.Bench
             {
                 result.Fail(id, ex.GetType().Name + ": " + ex.Message);
             }
+        }
+
+        private static void SkipRest(BenchResult result, string reason)
+        {
+            result.Skip("workflow/save_restart_ctx", reason);
+            result.Skip("workflow/review_grading", reason);
+            result.Skip("workflow/repeat_save_schedule", reason);
+            result.Skip("workflow/grading_quota_restart", reason);
+        }
+
+        private static JsonStore LoadStore(string path)
+        {
+            if (!File.Exists(path)) return null;
+            var store = new JsonStore(path);
+            store.Load();
+            return store;
+        }
+
+        private static int ReadDailyNew(string vocabPath)
+        {
+            try
+            {
+                var root = BenchJson.Parse(File.ReadAllText(vocabPath)) as IDictionary<string, object>;
+                if (root == null) return -1;
+                object dailyValue;
+                if (!root.TryGetValue("daily", out dailyValue)) return 0;
+                var daily = dailyValue as IDictionary<string, object>;
+                return daily == null ? -1 : (int)Num(daily, "new");
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        private static string[] AudioCachePaths(string word)
+        {
+            var key = TextRules.NormalizeWordKey(word);
+            var dir = Path.Combine(Path.GetTempPath(), "screendict");
+            return new[]
+            {
+                Path.Combine(dir, HashUtil.Sha256Hex(key + "|us").Substring(0, 16) + ".mp3"),
+                Path.Combine(dir, HashUtil.Sha256Hex(key + "|uk").Substring(0, 16) + ".mp3")
+            };
+        }
+
+        private static void ClearAudioCache(string word)
+        {
+            foreach (var path in AudioCachePaths(word))
+            {
+                try { if (File.Exists(path)) File.Delete(path); } catch { }
+            }
+        }
+
+        private static string WaitAudioFile(string word, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                foreach (var path in AudioCachePaths(word))
+                {
+                    try
+                    {
+                        var info = new FileInfo(path);
+                        if (info.Exists && info.Length > 100) return path;
+                    }
+                    catch { }
+                }
+                Thread.Sleep(50);
+            }
+            return null;
+        }
+
+        private static int? WaitHeight(uint processId, int reference, bool expand, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                var rect = WindowProbe.FindVisible(processId, PopupTitle);
+                if (rect.HasValue)
+                {
+                    if (expand && rect.Value.Height > reference) return rect.Value.Height;
+                    if (!expand && rect.Value.Height <= reference + 2) return rect.Value.Height;
+                }
+                Thread.Sleep(50);
+            }
+            return null;
+        }
+
+        private static string HeightText(int? height)
+        {
+            return height.HasValue ? height.Value + "px" : "<none>";
+        }
+
+        private static Point PickOutsidePoint(Rectangle sample, Rectangle popup)
+        {
+            var candidates = new[]
+            {
+                new Point(sample.X + 20, sample.Y + 20),
+                new Point(sample.Right - 20, sample.Y + 20),
+                new Point(sample.X + 20, sample.Bottom - 20),
+                new Point(sample.Right - 20, sample.Bottom - 20),
+                new Point(sample.Left + sample.Width / 2, sample.Bottom - 10)
+            };
+            foreach (var point in candidates)
+                if (sample.Contains(point) && !popup.Contains(point)) return point;
+            return new Point(sample.Left + sample.Width / 2, sample.Bottom - 5);
+        }
+
+        private static bool WaitPopupClosed(uint processId, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                if (!WindowProbe.FindVisible(processId, PopupTitle).HasValue) return true;
+                Thread.Sleep(50);
+            }
+            return false;
         }
 
         private static VocabItem FindSaved(JsonStore store, string word)
@@ -469,6 +845,52 @@ namespace ScreenDict.Bench
         {
             object value;
             return node.TryGetValue(key, out value) && value != null ? Convert.ToString(value, CultureInfo.InvariantCulture) : "";
+        }
+    }
+
+    /// <summary>Finds visible top-level windows of one process by exact title.</summary>
+    internal static class WindowProbe
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Rect
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
+
+        public static Rectangle? FindVisible(uint processId, string title)
+        {
+            Rectangle? found = null;
+            EnumWindows((hWnd, lParam) =>
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid != processId || !IsWindowVisible(hWnd)) return true;
+                var text = new StringBuilder(256);
+                GetWindowText(hWnd, text, text.Capacity);
+                if (text.ToString() != title) return true;
+                Rect rect;
+                if (GetWindowRect(hWnd, out rect))
+                    found = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+                return false;
+            }, IntPtr.Zero);
+            return found;
         }
     }
 
@@ -534,6 +956,7 @@ namespace ScreenDict.Bench
     {
         private Process _process;
         private EventWaitHandle _exit;
+        private EventWaitHandle _reviewEvent;
         private bool _disposed;
         private bool _stopped;
 
@@ -541,6 +964,7 @@ namespace ScreenDict.Bench
         public string DataDir { get; private set; }
         public string TimingPath { get { return Path.Combine(DataDir, "timing.jsonl"); } }
         public bool Alive { get { return _process != null && !_process.HasExited; } }
+        public uint ProcessId { get { return _process == null ? 0u : (uint)_process.Id; } }
 
         public static AppDriver Start(string exe, string extraArgs, int readyTimeoutMs, out string error,
             string existingDataDir = null)
@@ -557,13 +981,16 @@ namespace ScreenDict.Bench
 
             var readyName = "screendict-bench-ready-" + Guid.NewGuid().ToString("N");
             var exitName = "screendict-bench-exit-" + Guid.NewGuid().ToString("N");
+            var reviewName = "screendict-bench-review-" + Guid.NewGuid().ToString("N");
             EventWaitHandle ready = null;
             try
             {
                 driver._exit = new EventWaitHandle(false, EventResetMode.ManualReset, exitName);
+                driver._reviewEvent = new EventWaitHandle(false, EventResetMode.ManualReset, reviewName);
                 ready = new EventWaitHandle(false, EventResetMode.ManualReset, readyName);
 
-                var arguments = "--data-dir \"" + driver.DataDir + "\" --ready-event " + readyName + " --exit-event " + exitName;
+                var arguments = "--data-dir \"" + driver.DataDir + "\" --ready-event " + readyName +
+                                " --exit-event " + exitName + " --review-event " + reviewName;
                 if (!string.IsNullOrEmpty(extraArgs)) arguments += " " + extraArgs;
 
                 var info = new ProcessStartInfo(exe, arguments)
@@ -674,6 +1101,12 @@ namespace ScreenDict.Bench
             Stop(true);
         }
 
+        /// <summary>Signals the app to open the real ReviewForm window.</summary>
+        public void OpenReview()
+        {
+            if (_reviewEvent != null) _reviewEvent.Set();
+        }
+
         /// <summary>Stops the app; the data dir survives only when <paramref name="deleteDataDir"/> is false.</summary>
         public void Stop(bool deleteDataDir)
         {
@@ -699,6 +1132,7 @@ namespace ScreenDict.Bench
             {
                 if (_process != null) { _process.Dispose(); _process = null; }
                 if (_exit != null) { _exit.Dispose(); _exit = null; }
+                if (_reviewEvent != null) { _reviewEvent.Dispose(); _reviewEvent = null; }
                 if (deleteDataDir) TempWorkspace.DeleteQuietly(DataDir);
             }
         }
@@ -732,6 +1166,16 @@ namespace ScreenDict.Bench
             Thread.Sleep(30);
             keybd_event(vk, 0, KeyUp, UIntPtr.Zero);
             Thread.Sleep(30);
+        }
+
+        public static void ClickAt(int x, int y)
+        {
+            SetCursorPos(x, y);
+            Thread.Sleep(80);
+            mouse_event(MouseLeftDown, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(40);
+            mouse_event(MouseLeftUp, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(80);
         }
 
         public static void HotkeyCtrlAltD(bool shift = false)

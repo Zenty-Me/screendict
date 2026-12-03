@@ -52,6 +52,9 @@ namespace ScreenDict.Bench
             SampleBuilder.Build(args.Get("corpus", ""), wordTarget, sentenceTarget, out words, out sentences, out source);
 
             result.AddData(source.ToJson());
+            var corpusTag = source.CorpusExists ? "[real_corpus] " : "[synthetic_smoke] ";
+            if (!source.CorpusExists)
+                result.Skip("pipeline/corpus_real", SampleSourceInfo.SyntheticNote);
             result.AddData(new Dictionary<string, object>
             {
                 { "network", network },
@@ -152,12 +155,12 @@ namespace ScreenDict.Bench
                 var sentenceOk = sentenceRun.Successes.Count >= sentenceTarget && sentenceRun.FailCount == 0 &&
                                  sentenceP95 >= 0 && sentenceP95 <= SentenceBudgetP95Ms;
                 result.Check(wordOk, "pipeline/budget/word",
-                    wordRun.Successes.Count + " ok, p95=" + wordP95.ToString("0.0") + "ms <= " + WordBudgetP95Ms,
-                    "ok=" + wordRun.Successes.Count + " fail=" + wordRun.FailCount +
+                    corpusTag + wordRun.Successes.Count + " ok, p95=" + wordP95.ToString("0.0") + "ms <= " + WordBudgetP95Ms,
+                    corpusTag + "ok=" + wordRun.Successes.Count + " fail=" + wordRun.FailCount +
                     " p95=" + wordP95.ToString("0.0") + "ms budget=" + WordBudgetP95Ms);
                 result.Check(sentenceOk, "pipeline/budget/sentence",
-                    sentenceRun.Successes.Count + " ok, p95=" + sentenceP95.ToString("0.0") + "ms <= " + SentenceBudgetP95Ms,
-                    "ok=" + sentenceRun.Successes.Count + " fail=" + sentenceRun.FailCount +
+                    corpusTag + sentenceRun.Successes.Count + " ok, p95=" + sentenceP95.ToString("0.0") + "ms <= " + SentenceBudgetP95Ms,
+                    corpusTag + "ok=" + sentenceRun.Successes.Count + " fail=" + sentenceRun.FailCount +
                     " p95=" + sentenceP95.ToString("0.0") + "ms budget=" + SentenceBudgetP95Ms);
             }
             else
@@ -165,8 +168,8 @@ namespace ScreenDict.Bench
                 var reason = network == "off"
                     ? "network=off; budget gate requires the live network"
                     : "offline (" + probeDetail + "); online acceptance SKIP pending connectivity";
-                result.Skip("pipeline/budget/word", reason);
-                result.Skip("pipeline/budget/sentence", reason);
+                result.Skip("pipeline/budget/word", corpusTag + reason);
+                result.Skip("pipeline/budget/sentence", corpusTag + reason);
             }
 
             if (transport != null) transport.Dispose();
@@ -266,52 +269,77 @@ namespace ScreenDict.Bench
                             failure = "ocr returned no text";
                             record.Error = ErrorCode.OcrEmpty;
                         }
-                        else if (online)
+                        else
                         {
                             var query = text;
-                            LookupResult<string> lookup;
-                            WordEntry entry = null;
-                            if (item.IsSentence)
+                            var routedSentence = TextRules.IsSentence(query, false);
+                            var textOk = item.IsSentence
+                                ? TextMatch.SentenceOk(item.Text, query)
+                                : TextMatch.WordOk(item.Text, query);
+                            if (routedSentence != item.IsSentence)
                             {
-                                lookup = FixtureSuite.Sync(coordinator.TranslateSentenceAsync(query, CancellationToken.None, useCache));
+                                failure = "route " + (routedSentence ? "sentence" : "word") +
+                                    " != expected " + group + " (ocr: '" + ProvidersCommand.Shorten(query, 30) + "')";
                             }
-                            else
+                            else if (!textOk)
                             {
-                                var wordResult = FixtureSuite.Sync(coordinator.LookupWordAsync(query, CancellationToken.None, useCache));
-                                entry = wordResult.Value;
-                                lookup = new LookupResult<string>
+                                failure = "ocr mismatch cer=" + TextMatch.Cer(item.Text, query).ToString("0.00") +
+                                    " (ocr: '" + ProvidersCommand.Shorten(query, 30) + "')";
+                            }
+                            else if (string.IsNullOrEmpty(record.Source) || record.Source == "cache")
+                            {
+                                failure = "source=" + (string.IsNullOrEmpty(record.Source) ? "<empty>" : record.Source);
+                            }
+                            else if (online)
+                            {
+                                LookupResult<string> lookup;
+                                WordEntry entry = null;
+                                if (routedSentence)
                                 {
-                                    Error = wordResult.Error,
-                                    Value = DisplayWord(entry, query),
-                                    Source = wordResult.Source,
-                                    NetMs = wordResult.NetMs,
-                                    DecodeMs = wordResult.DecodeMs
-                                };
-                            }
-                            timing.Net = lookup.NetMs;
-                            timing.Decode = lookup.DecodeMs;
-                            record.Net = lookup.NetMs;
-                            record.Decode = lookup.DecodeMs;
-                            record.Source = lookup.Source;
-                            if (lookup.Error != ErrorCode.None)
-                            {
-                                failure = "net " + lookup.Error + " (ocr: '" + ProvidersCommand.Shorten(text, 30) + "')";
-                                record.Error = lookup.Error;
+                                    lookup = FixtureSuite.Sync(coordinator.TranslateSentenceAsync(query, CancellationToken.None, useCache));
+                                }
+                                else
+                                {
+                                    var wordResult = FixtureSuite.Sync(coordinator.LookupWordAsync(query, CancellationToken.None, useCache));
+                                    entry = wordResult.Value;
+                                    lookup = new LookupResult<string>
+                                    {
+                                        Error = wordResult.Error,
+                                        Value = DisplayWord(entry, query),
+                                        Source = wordResult.Source,
+                                        NetMs = wordResult.NetMs,
+                                        DecodeMs = wordResult.DecodeMs
+                                    };
+                                }
+                                timing.Net = lookup.NetMs;
+                                timing.Decode = lookup.DecodeMs;
+                                record.Net = lookup.NetMs;
+                                record.Decode = lookup.DecodeMs;
+                                record.Source = lookup.Source;
+                                if (lookup.Error != ErrorCode.None)
+                                {
+                                    failure = "net " + lookup.Error + " (ocr: '" + ProvidersCommand.Shorten(text, 30) + "')";
+                                    record.Error = lookup.Error;
+                                }
+                                else if (string.IsNullOrEmpty(lookup.Source) || lookup.Source == "cache")
+                                {
+                                    failure = "source=" + (string.IsNullOrEmpty(lookup.Source) ? "<empty>" : lookup.Source);
+                                }
+                                else
+                                {
+                                    var render = RenderProbe.Measure(lookup.Value ?? query, 3000);
+                                    timing.Render = render.PaintMs;
+                                    record.Render = timing.Render;
+                                    if (!render.Painted) failure = "render first paint not observed";
+                                }
                             }
                             else
                             {
-                                var render = RenderProbe.Measure(lookup.Value ?? query, 3000);
+                                var render = RenderProbe.Measure(text, 3000);
                                 timing.Render = render.PaintMs;
                                 record.Render = timing.Render;
                                 if (!render.Painted) failure = "render first paint not observed";
                             }
-                        }
-                        else
-                        {
-                            var render = RenderProbe.Measure(text, 3000);
-                            timing.Render = render.PaintMs;
-                            record.Render = timing.Render;
-                            if (!render.Painted) failure = "render first paint not observed";
                         }
                         wall.Stop();
                         timing.Total = timing.Capture + wall.Elapsed.TotalMilliseconds;

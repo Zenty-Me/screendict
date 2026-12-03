@@ -580,12 +580,18 @@ namespace ScreenDict.Bench
                 var cer = (double)Stats.Levenshtein("kitten", "sitting") / "sitting".Length;
                 if (Math.Abs(cer - 3.0 / 7.0) > 0.0001) { Fail(result, id, "CER math"); return; }
 
+                if (!TextMatch.WordOk("harbor", "Harbor.")) { Fail(result, id, "TextMatch word punctuation"); return; }
+                if (TextMatch.WordOk("harbor", "hammer")) { Fail(result, id, "TextMatch accepted a different word"); return; }
+                if (TextMatch.WordOk("anchor", "banker")) { Fail(result, id, "TextMatch accepted banker for anchor"); return; }
+                if (!TextMatch.SentenceOk("the quick brown fox", "The quick brown fox.")) { Fail(result, id, "TextMatch sentence"); return; }
+                if (TextMatch.SentenceOk("the quick brown fox", "hello world")) { Fail(result, id, "TextMatch accepted unrelated sentence"); return; }
+
                 var p = Stats.Percentiles(new double[] { 10, 20, 30, 40 });
                 if (!p.ContainsKey("p50") || Math.Abs((double)p["p50"] - 20) > 0.0001)
                     { Fail(result, id, "Percentiles p50"); return; }
                 if (Math.Abs((double)p["max"] - 40) > 0.0001) { Fail(result, id, "Percentiles max"); return; }
 
-                result.Pass(id, "nearest-rank, percentiles and Levenshtein/CER verified");
+                result.Pass(id, "nearest-rank, percentiles, Levenshtein/CER and TextMatch verified");
                 return;
             }
             catch (Exception ex)

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -286,16 +288,50 @@ namespace ScreenDict.Bench
 
                 Case(result, prefix + "/timeout_connect", delegate
                 {
+                    // Pure loopback black hole: accept the TCP connection, read the request, never answer.
+                    // No non-loopback traffic; the transport's own 2s budget must surface Timeout.
+                    var listener = new TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    var acceptor = new Thread(delegate()
+                    {
+                        try
+                        {
+                            using (var client = listener.AcceptTcpClient())
+                            {
+                                var stream = client.GetStream();
+                                var buffer = new byte[4096];
+                                try { stream.ReadTimeout = 1000; stream.Read(buffer, 0, buffer.Length); }
+                                catch (Exception) { }
+                                Thread.Sleep(3000);
+                            }
+                        }
+                        catch (Exception) { }
+                    });
+                    acceptor.IsBackground = true;
+                    acceptor.Start();
+
                     var probe = new WinHttpTransport();
-                    var watch = Stopwatch.StartNew();
-                    var response = Sync(probe.SendAsync("GET", "http://192.0.2.1:81/", null, null, null,
-                        WinHttpTransport.DefaultConnectTimeoutMs, WinHttpTransport.DefaultTotalTimeoutMs,
-                        CancellationToken.None));
-                    watch.Stop();
-                    if (response.Error != ErrorCode.Timeout && response.Error != ErrorCode.Network)
-                        return "error=" + response.Error;
-                    if (watch.ElapsedMilliseconds > 7000) return "connect timeout too slow: " + watch.ElapsedMilliseconds + "ms";
-                    return null;
+                    try
+                    {
+                        var watch = Stopwatch.StartNew();
+                        var response = Sync(probe.SendAsync("GET", "http://127.0.0.1:" + port + "/slow", null, null, null,
+                            2000, 2000, CancellationToken.None));
+                        watch.Stop();
+                        if (response.StatusCode != 0) return "unexpected HTTP " + response.StatusCode;
+                        if (response.Error != ErrorCode.Timeout)
+                            return "error=" + response.Error + " (expected Timeout; Network is not accepted)";
+                        if (watch.ElapsedMilliseconds < 1500)
+                            return "timed out too early: " + watch.ElapsedMilliseconds + "ms (expected ~2000ms)";
+                        if (watch.ElapsedMilliseconds > 2800)
+                            return "timed out too late: " + watch.ElapsedMilliseconds + "ms (expected ~2000ms)";
+                        return null;
+                    }
+                    finally
+                    {
+                        probe.Dispose();
+                        listener.Stop();
+                    }
                 });
             }
         }

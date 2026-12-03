@@ -98,10 +98,14 @@ namespace ScreenDict.Bench
                 var response = FixtureSuite.Sync(transport.SendAsync("GET", baseUrl + "/jsonapi?q=hello", null, null,
                     new Dictionary<string, string> { { "Accept", "application/json" } }, 1500, 3000, System.Threading.CancellationToken.None));
                 watch.Stop();
-                var detail = response.Error == ErrorCode.None
-                    ? "reachable, HTTP " + response.StatusCode + ", " + watch.ElapsedMilliseconds + "ms"
+                // Any HTTP status (403/404/429/5xx) still proves the network path is up; only a
+                // transport failure (Network/Timeout) means offline.
+                var online = response.StatusCode > 0 || response.Error == ErrorCode.None;
+                var detail = online
+                    ? "reachable, HTTP " + response.StatusCode + ", " + watch.ElapsedMilliseconds + "ms" +
+                      (response.Error == ErrorCode.None ? "" : " (" + response.Error + ")")
                     : "probe error " + response.Error + " after " + watch.ElapsedMilliseconds + "ms";
-                return Tuple.Create(response.Error == ErrorCode.None, detail);
+                return Tuple.Create(online, detail);
             }
             catch (Exception ex)
             {
@@ -122,9 +126,10 @@ namespace ScreenDict.Bench
                 var provider = new YoudaoWordProvider(transport, Base);
                 var r = FixtureSuite.Sync(provider.LookupAsync("ubiquitous", System.Threading.CancellationToken.None));
                 watch.Stop();
-                if (r.Error != ErrorCode.None)
+                if (r.Error != ErrorCode.None || r.Source != "jsonapi")
                 {
-                    result.Fail(id, "error " + r.Error);
+                    result.Fail(id, "error=" + r.Error + " source=" + (r.Source ?? "") +
+                        " (expected None/jsonapi; a suggest downgrade is not a jsonapi pass)");
                     return;
                 }
                 if (!string.Equals(r.Value.Word, "ubiquitous", StringComparison.OrdinalIgnoreCase))
