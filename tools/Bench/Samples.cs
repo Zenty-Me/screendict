@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ScreenDict.Core;
 
@@ -157,6 +158,21 @@ namespace ScreenDict.Bench
                 Application.DoEvents();
                 System.Threading.Thread.Sleep(1);
             }
+
+            // WM_PAINT only fills the redirection surface; the DWM entry transition and the next
+            // VSync composition still lag, so a BitBlt right now can grab the window underneath.
+            // Two flushes: the first ends the current composition, the second confirms our frame.
+            for (var i = 0; i < 2; i++)
+            {
+                try
+                {
+                    if (DwmFlush() != 0) System.Threading.Thread.Sleep(20);
+                }
+                catch (Exception)
+                {
+                    break; // no dwmapi / composition disabled: nothing to wait for
+                }
+            }
         }
 
         public Rectangle ScreenRect
@@ -180,6 +196,20 @@ namespace ScreenDict.Bench
             }
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            var disable = 1; // DWMWA_TRANSITIONS_FORCEDISABLED
+            try
+            {
+                DwmSetWindowAttribute(Handle, 3, ref disable, sizeof(int));
+            }
+            catch (Exception)
+            {
+                // Windows 10/11 only; on older systems the flush wait in ShowAndWaitPainted covers it.
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             // DrawImageUnscaled scales by Graphics.DpiX / image DPI and clips the sample on high-DPI screens.
@@ -188,5 +218,11 @@ namespace ScreenDict.Bench
                 new Rectangle(0, 0, _image.Width, _image.Height), GraphicsUnit.Pixel);
             Painted = true;
         }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     }
 }
