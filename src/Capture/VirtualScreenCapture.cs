@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -13,15 +14,39 @@ namespace ScreenDict.Capture
     public sealed class ScreenFrame : IDisposable
     {
         private Bitmap _bitmap;
+        private IntPtr _hBitmap;
+        private IntPtr _bits;
+        private int _stride;
+        private int _width;
+        private int _height;
 
         internal ScreenFrame(Bitmap bitmap, Rectangle virtualBounds, double captureMs)
+            : this(bitmap, IntPtr.Zero, IntPtr.Zero, 0, 0, 0, virtualBounds, captureMs)
+        {
+        }
+
+        internal ScreenFrame(Bitmap bitmap, IntPtr hBitmap, IntPtr bits, int stride, int width, int height,
+            Rectangle virtualBounds, double captureMs)
         {
             _bitmap = bitmap;
+            _hBitmap = hBitmap;
+            _bits = bits;
+            _stride = stride;
+            _width = width;
+            _height = height;
             VirtualBounds = virtualBounds;
             CaptureMs = captureMs;
         }
 
         public Bitmap Bitmap { get { return _bitmap; } }
+
+        internal IntPtr DibBits { get { return _bits; } }
+
+        internal int DibStride { get { return _stride; } }
+
+        internal int DibWidth { get { return _width; } }
+
+        internal int DibHeight { get { return _height; } }
 
         /// <summary>Physical-pixel virtual desktop rectangle; X/Y may be negative.</summary>
         public Rectangle VirtualBounds { get; private set; }
@@ -34,6 +59,11 @@ namespace ScreenDict.Capture
             Bitmap bmp = _bitmap;
             _bitmap = null;
             if (bmp != null) bmp.Dispose();
+
+            IntPtr hBitmap = _hBitmap;
+            _hBitmap = IntPtr.Zero;
+            _bits = IntPtr.Zero;
+            if (hBitmap != IntPtr.Zero) VirtualScreenCapture.DeleteObject(hBitmap);
         }
     }
 
@@ -55,6 +85,10 @@ namespace ScreenDict.Capture
 
         private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
+        private const uint BI_RGB = 0;
+        private const uint DIB_RGB_COLORS = 0;
+        private const uint SRCCOPY = 0x00CC0020;
+
         [StructLayout(LayoutKind.Sequential)]
         private struct MONITORINFO
         {
@@ -71,6 +105,29 @@ namespace ScreenDict.Capture
             public int Top;
             public int Right;
             public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public int biSize;
+            public int biWidth;
+            public int biHeight;
+            public short biPlanes;
+            public short biBitCount;
+            public uint biCompression;
+            public int biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public int biClrUsed;
+            public int biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+            public uint bmiColors; // One dummy entry; BI_RGB needs no palette.
         }
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -114,6 +171,32 @@ namespace ScreenDict.Capture
         [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
         private static extern int DwmGetWindowAttributeInt(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage,
+            out IntPtr ppvBits, IntPtr hSection, uint offset);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int width, int height,
+            IntPtr hdcSrc, int xSrc, int ySrc, uint rop);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        internal static extern bool DeleteObject(IntPtr hObject);
+
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT
         {
@@ -142,28 +225,64 @@ namespace ScreenDict.Capture
             return GetSystemMetrics(SM_CMONITORS);
         }
 
-        /// <summary>Single CopyFromScreen of the whole virtual desktop, frozen into one 32bpp bitmap.</summary>
+        /// <summary>Single BitBlt of the whole virtual desktop into a top-down 32bpp DIB, frozen into one bitmap.</summary>
         public static ScreenFrame CaptureVirtualScreen()
         {
             Rectangle bounds = GetVirtualScreenBounds();
             Stopwatch sw = Stopwatch.StartNew();
 
-            Bitmap bmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            IntPtr screenDc = IntPtr.Zero;
+            IntPtr memDc = IntPtr.Zero;
+            IntPtr hBitmap = IntPtr.Zero;
+            IntPtr oldObject = IntPtr.Zero;
+            bool selected = false;
+            bool owned = false;
             try
             {
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                }
-            }
-            catch
-            {
-                bmp.Dispose();
-                throw;
-            }
+                screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
 
-            sw.Stop();
-            return new ScreenFrame(bmp, bounds, sw.Elapsed.TotalMilliseconds);
+                memDc = CreateCompatibleDC(screenDc);
+                if (memDc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                BITMAPINFO bmi = new BITMAPINFO();
+                bmi.bmiHeader.biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.bmiHeader.biWidth = bounds.Width;
+                bmi.bmiHeader.biHeight = -bounds.Height; // Negative height: top-down DIB.
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+
+                IntPtr bits;
+                hBitmap = CreateDIBSection(screenDc, ref bmi, DIB_RGB_COLORS, out bits, IntPtr.Zero, 0);
+                if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                oldObject = SelectObject(memDc, hBitmap);
+                selected = true;
+
+                if (!BitBlt(memDc, 0, 0, bounds.Width, bounds.Height, screenDc, bounds.X, bounds.Y, SRCCOPY))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+
+                SelectObject(memDc, oldObject);
+                selected = false;
+
+                int stride = bounds.Width * 4;
+                Bitmap bmp = new Bitmap(bounds.Width, bounds.Height, stride, PixelFormat.Format32bppRgb, bits);
+                owned = true; // hBitmap now belongs to the frame.
+
+                sw.Stop();
+                return new ScreenFrame(bmp, hBitmap, bits, stride, bounds.Width, bounds.Height, bounds,
+                    sw.Elapsed.TotalMilliseconds);
+            }
+            finally
+            {
+                if (selected) SelectObject(memDc, oldObject);
+                if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
+                if (!owned && hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+            }
         }
 
         /// <summary>
@@ -174,7 +293,9 @@ namespace ScreenDict.Capture
         {
             if (frame == null) return null;
 
-            Rectangle bmpBounds = new Rectangle(Point.Empty, frame.Bitmap.Size);
+            int bmpWidth = frame.DibWidth > 0 ? frame.DibWidth : frame.Bitmap.Width;
+            int bmpHeight = frame.DibHeight > 0 ? frame.DibHeight : frame.Bitmap.Height;
+            Rectangle bmpBounds = new Rectangle(0, 0, bmpWidth, bmpHeight);
             Rectangle visible = Rectangle.Intersect(frame.VirtualBounds, physicalRect);
             if (visible.Width <= 0 || visible.Height <= 0) return null;
 
@@ -186,7 +307,60 @@ namespace ScreenDict.Capture
             local = Rectangle.Intersect(local, bmpBounds); // Guard a frame whose bitmap is smaller than its bounds.
             if (local.Width <= 0 || local.Height <= 0) return null;
 
-            return frame.Bitmap.Clone(local, PixelFormat.Format32bppPArgb);
+            int rowBytes = local.Width * 4;
+            Bitmap result = new Bitmap(local.Width, local.Height, PixelFormat.Format32bppPArgb);
+            try
+            {
+                BitmapData dst = result.LockBits(new Rectangle(0, 0, local.Width, local.Height),
+                    ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+                try
+                {
+                    byte[] row = new byte[rowBytes];
+                    if (frame.DibBits != IntPtr.Zero && frame.DibStride >= rowBytes)
+                    {
+                        IntPtr src = IntPtr.Add(frame.DibBits, local.Y * frame.DibStride + local.X * 4);
+                        for (int y = 0; y < local.Height; y++)
+                        {
+                            Marshal.Copy(IntPtr.Add(src, y * frame.DibStride), row, 0, rowBytes);
+                            for (int i = 3; i < rowBytes; i += 4) row[i] = 0xFF; // pixel | 0xFF000000
+                            Marshal.Copy(row, 0, IntPtr.Add(dst.Scan0, y * dst.Stride), rowBytes);
+                        }
+                    }
+                    else
+                    {
+                        // Compat fallback for frames without DIB bits: GDI+ copy, then force alpha opaque.
+                        using (Bitmap copy = frame.Bitmap.Clone(local, PixelFormat.Format32bppArgb))
+                        {
+                            BitmapData src = copy.LockBits(new Rectangle(0, 0, local.Width, local.Height),
+                                ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                            try
+                            {
+                                for (int y = 0; y < local.Height; y++)
+                                {
+                                    Marshal.Copy(IntPtr.Add(src.Scan0, y * src.Stride), row, 0, rowBytes);
+                                    for (int i = 3; i < rowBytes; i += 4) row[i] = 0xFF;
+                                    Marshal.Copy(row, 0, IntPtr.Add(dst.Scan0, y * dst.Stride), rowBytes);
+                                }
+                            }
+                            finally
+                            {
+                                copy.UnlockBits(src);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    result.UnlockBits(dst);
+                }
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+
+            return result;
         }
 
         public static Rectangle NormalizeRect(Point a, Point b)
