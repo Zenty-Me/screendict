@@ -1,0 +1,340 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using ScreenDict.Core;
+using ScreenDict.Net;
+
+namespace ScreenDict.Bench
+{
+    /// <summary>Local, controllable provider fixtures. Never sends fault traffic to a real service.</summary>
+    public static class FixtureSuite
+    {
+        private const string AesKeyText = "0123456789abcdef0123456789abcdef";
+        private const string AesIvText = "fedcba9876543210fedcba9876543210";
+        private const string BadKeyText = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        public static void Run(BenchResult result, string prefix)
+        {
+            using (var server = new FixtureServer())
+            using (var temp = new TempWorkspace())
+            {
+                var dir = temp.Create("fixtures");
+                var transport = new WinHttpTransport();
+                Case(result, prefix + "/jsonapi_object", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.RespondJson(ctx, FixturePayloads.WordJsonObjects);
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    var r = Sync(provider.LookupAsync("apple", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (!string.Equals(r.Value.Word, "apple", StringComparison.OrdinalIgnoreCase))
+                        return "word=" + r.Value.Word;
+                    if (r.Value.Definitions.Length == 0) return "no definitions";
+                    if (Array.IndexOf(r.Value.Definitions, "苹果") < 0)
+                        return "definitions=" + string.Join("|", r.Value.Definitions);
+                    if (r.Source != "jsonapi") return "source=" + r.Source;
+                    return null;
+                });
+
+                Case(result, prefix + "/jsonapi_strings", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.RespondJson(ctx, FixturePayloads.WordJsonStrings);
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    var r = Sync(provider.LookupAsync("apple", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (!string.Equals(r.Value.Word, "apple", StringComparison.OrdinalIgnoreCase))
+                        return "word=" + r.Value.Word;
+                    if (Array.IndexOf(r.Value.Definitions, "n. 苹果") < 0)
+                        return "definitions=" + string.Join("|", r.Value.Definitions);
+                    if (r.Value.Forms.Length == 0 || r.Value.Forms[0].Meaning != "apples")
+                        return "forms missing";
+                    return null;
+                });
+
+                Case(result, prefix + "/jsonapi_mixed", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.RespondJson(ctx, FixturePayloads.WordJsonMixed);
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    var r = Sync(provider.LookupAsync("apple", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (Array.IndexOf(r.Value.Definitions, "n. 苹果") < 0 ||
+                        Array.IndexOf(r.Value.Definitions, "苹果树") < 0)
+                        return "definitions=" + string.Join("|", r.Value.Definitions);
+                    return null;
+                });
+
+                Case(result, prefix + "/suggest_same_headword", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/suggest")
+                            FixtureServer.RespondJson(ctx, FixturePayloads.SuggestSame);
+                        else
+                            FixtureServer.RespondJson(ctx, FixturePayloads.EmptyJsonApi);
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    var r = Sync(provider.LookupAsync("hello", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (r.Source != "suggest") return "source=" + r.Source;
+                    if (!string.Equals(r.Value.Word, "hello", StringComparison.OrdinalIgnoreCase))
+                        return "word=" + r.Value.Word;
+                    if (r.Value.Definitions.Length == 0) return "no definitions";
+                    return null;
+                });
+
+                Case(result, prefix + "/suggest_reject_other_headword", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/suggest")
+                            FixtureServer.RespondJson(ctx, FixturePayloads.SuggestOther);
+                        else
+                            FixtureServer.RespondJson(ctx, FixturePayloads.EmptyJsonApi);
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    var r = Sync(provider.LookupAsync("hello", CancellationToken.None));
+                    if (r.Error != ErrorCode.NotFound) return "error=" + r.Error;
+                    if (r.Value != null) return "value leaked for mismatched headword";
+                    if (!string.IsNullOrEmpty(r.Source) && r.Source != "suggest") return "source=" + r.Source;
+                    return null;
+                });
+
+                Case(result, prefix + "/webtranslate_aes", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                        else
+                        {
+                            FixtureServer.ReadBody(ctx);
+                            var json = FixturePayloads.TranslationJson("敏捷的棕色狐狸跳过了懒狗。");
+                            FixtureServer.Respond(ctx, 200, "text/html",
+                                FixturePayloads.EncryptTranslation(json, AesKeyText, AesIvText));
+                        }
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var r = Sync(provider.TranslateAsync("The quick brown fox jumps over the lazy dog.", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (!HasChinese(r.Value)) return "value=" + r.Value;
+                    if (r.Source != "webtranslate") return "source=" + r.Source;
+                    return null;
+                });
+
+                Case(result, prefix + "/webtranslate_poison_refresh", delegate
+                {
+                    var posts = 0;
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        FixtureServer.ReadBody(ctx);
+                        posts++;
+                        var json = FixturePayloads.TranslationJson("第一行译文。");
+                        var key = posts == 1 ? BadKeyText : AesKeyText;
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, key, AesIvText));
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var r = Sync(provider.TranslateAsync("The quick brown fox jumps over the lazy dog.", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error + " after " + posts + " posts";
+                    if (!HasChinese(r.Value)) return "value=" + r.Value;
+                    if (posts != 2) return "posts=" + posts + " (expected exactly one refresh)";
+                    return null;
+                });
+
+                Case(result, prefix + "/webtranslate_poison_twice", delegate
+                {
+                    var posts = 0;
+                    var keyFetches = 0;
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            keyFetches++;
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        FixtureServer.ReadBody(ctx);
+                        posts++;
+                        var json = FixturePayloads.TranslationJson("永远不会被正确解密的译文。");
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, BadKeyText, AesIvText));
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var r = Sync(provider.TranslateAsync("The quick brown fox jumps over the lazy dog.", CancellationToken.None));
+                    if (r.Error != ErrorCode.KeyPoisoned) return "error=" + r.Error;
+                    if (posts != 2) return "posts=" + posts + " (expected the single refresh, then KeyPoisoned)";
+                    if (keyFetches != 2) return "keyFetches=" + keyFetches;
+                    return null;
+                });
+
+                Case(result, prefix + "/audio_cache_hit", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.Respond(ctx, 200, "audio/mpeg", FixturePayloads.Mp3Stub());
+                    };
+                    var cacheDir = Path.Combine(dir, "audio");
+                    var provider = new YoudaoAudioProvider(transport, cacheDir, server.BaseUrl);
+                    server.ResetHits();
+                    var first = Sync(provider.FetchAsync("hello", true, CancellationToken.None));
+                    if (first.Error != ErrorCode.None) return "first error " + first.Error;
+                    var firstHits = server.Hits;
+                    if (firstHits != 1) return "first hits=" + firstHits;
+                    if (!File.Exists(first.Value)) return "file missing " + first.Value;
+                    var second = Sync(provider.FetchAsync("hello", true, CancellationToken.None));
+                    if (second.Error != ErrorCode.None) return "second error " + second.Error;
+                    if (server.Hits != firstHits) return "second fetch hit network (" + server.Hits + ")";
+                    if (second.NetMs != 0) return "cache hit net=" + second.NetMs;
+                    return null;
+                });
+
+                Case(result, prefix + "/audio_non_audio", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.Respond(ctx, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes("<html>not audio</html>"));
+                    };
+                    var cacheDir = Path.Combine(dir, "audio-html");
+                    var provider = new YoudaoAudioProvider(transport, cacheDir, server.BaseUrl);
+                    var r = Sync(provider.FetchAsync("hello", true, CancellationToken.None));
+                    if (r.Error != ErrorCode.AudioUnavailable) return "error=" + r.Error;
+                    return null;
+                });
+
+                Case(result, prefix + "/audio_corrupt", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.Respond(ctx, 200, "audio/mpeg", Encoding.UTF8.GetBytes("ID2-corrupt-not-really-an-mp3"));
+                    };
+                    var cacheDir = Path.Combine(dir, "audio-bad");
+                    var provider = new YoudaoAudioProvider(transport, cacheDir, server.BaseUrl);
+                    var r = Sync(provider.FetchAsync("hello", true, CancellationToken.None));
+                    if (r.Error != ErrorCode.AudioUnavailable) return "error=" + r.Error;
+                    return null;
+                });
+
+                Case(result, prefix + "/timeout_total", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.RespondAfter(ctx, 6000, 200, "application/json", Encoding.UTF8.GetBytes("{}"));
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    var watch = Stopwatch.StartNew();
+                    var r = Sync(provider.LookupAsync("apple", CancellationToken.None));
+                    watch.Stop();
+                    if (r.Error != ErrorCode.Timeout && r.Error != ErrorCode.Network)
+                        return "error=" + r.Error;
+                    if (watch.ElapsedMilliseconds < 3800) return "returned too early: " + watch.ElapsedMilliseconds + "ms";
+                    if (watch.ElapsedMilliseconds > 7000) return "returned too late: " + watch.ElapsedMilliseconds + "ms";
+                    return null;
+                });
+
+                Case(result, prefix + "/http_429", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.Respond(ctx, 429, "text/plain", Encoding.UTF8.GetBytes("too many requests"));
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    var r = Sync(provider.LookupAsync("apple", CancellationToken.None));
+                    if (r.Error != ErrorCode.RateLimited) return "error=" + r.Error;
+                    return null;
+                });
+
+                Case(result, prefix + "/cancel_user_token", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        FixtureServer.RespondAfter(ctx, 5000, 200, "application/json", Encoding.UTF8.GetBytes("{}"));
+                    };
+                    var provider = new YoudaoWordProvider(transport, server.BaseUrl);
+                    using (var cts = new CancellationTokenSource(400))
+                    {
+                        var watch = Stopwatch.StartNew();
+                        try
+                        {
+                            Sync(provider.LookupAsync("apple", cts.Token));
+                            return "completed instead of throwing OperationCanceledException";
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            watch.Stop();
+                            if (watch.ElapsedMilliseconds > 3000) return "cancel honoured too late: " + watch.ElapsedMilliseconds + "ms";
+                            return null;
+                        }
+                    }
+                });
+
+                Case(result, prefix + "/timeout_connect", delegate
+                {
+                    var probe = new WinHttpTransport();
+                    var watch = Stopwatch.StartNew();
+                    var response = Sync(probe.SendAsync("GET", "http://192.0.2.1:81/", null, null, null,
+                        WinHttpTransport.DefaultConnectTimeoutMs, WinHttpTransport.DefaultTotalTimeoutMs,
+                        CancellationToken.None));
+                    watch.Stop();
+                    if (response.Error != ErrorCode.Timeout && response.Error != ErrorCode.Network)
+                        return "error=" + response.Error;
+                    if (watch.ElapsedMilliseconds > 7000) return "connect timeout too slow: " + watch.ElapsedMilliseconds + "ms";
+                    return null;
+                });
+            }
+        }
+
+        public static bool HasChinese(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            foreach (var ch in text)
+                if (ch >= '\u4e00' && ch <= '\u9fff') return true;
+            return false;
+        }
+
+        private static void Case(BenchResult result, string id, Func<string> body)
+        {
+            var watch = Stopwatch.StartNew();
+            string failure;
+            try
+            {
+                failure = body();
+            }
+            catch (Exception ex)
+            {
+                watch.Stop();
+                result.Fail(id, ex.GetType().Name + ": " + ex.Message);
+                return;
+            }
+            watch.Stop();
+            if (failure == null) result.Pass(id, "ok", watch.Elapsed.TotalMilliseconds);
+            else result.Fail(id, failure);
+        }
+
+        public static T Sync<T>(Task<T> task)
+        {
+            return task.GetAwaiter().GetResult();
+        }
+
+        public static void Sync(Task task)
+        {
+            task.GetAwaiter().GetResult();
+        }
+    }
+}
