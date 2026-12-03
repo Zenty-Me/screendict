@@ -31,7 +31,7 @@ namespace ScreenDict.Ocr
         private readonly double _scaleFactor;
         private readonly int _maxDimension;
 
-        public WindowsOcrService(string[] preferredLanguages = null, double scaleFactor = 1.0)
+        public WindowsOcrService(string[] preferredLanguages = null, double scaleFactor = 2.0)
         {
             _scaleFactor = NormalizeScale(scaleFactor);
             _installedTags = ProbeInstalledTags();
