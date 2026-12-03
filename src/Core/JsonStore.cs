@@ -70,15 +70,19 @@ namespace ScreenDict.Core
                     var text = File.ReadAllText(FilePath);
                     var root = ParseRoot(text);
 
-                    var daily = JsonValues.GetObject(root, "daily");
-                    if (daily != null)
+                    object dailyValue;
+                    if (root.TryGetValue("daily", out dailyValue) && dailyValue != null)
                     {
+                        var daily = dailyValue as Dictionary<string, object>;
+                        if (daily == null)
+                            throw new InvalidDataException("vocab.json 'daily' must be an object.");
+
                         day = JsonValues.GetString(daily, "day");
-                        newUsed = Math.Max(0, JsonValues.GetInt(daily, "new", 0));
-                        reviewUsed = Math.Max(0, JsonValues.GetInt(daily, "review", 0));
+                        newUsed = ReadDailyCounter(daily, "new");
+                        reviewUsed = ReadDailyCounter(daily, "review");
                     }
 
-                    foreach (var raw in JsonValues.GetObjectArray(root, "words"))
+                    foreach (var raw in JsonValues.RequireObjectArray(root, "words", "vocab.json 'words' must be an array."))
                     {
                         var node = raw as Dictionary<string, object>;
                         if (node == null)
@@ -278,14 +282,47 @@ namespace ScreenDict.Core
             }
 
             if (root == null) throw new InvalidDataException("vocab.json root must be an object.");
-            if (JsonValues.GetInt(root, "version", -1) != SchemaVersion)
+
+            object version;
+            if (!root.TryGetValue("version", out version) || !(version is int) || (int)version != SchemaVersion)
                 throw new InvalidDataException("Unsupported vocab.json version.");
             return root;
         }
 
+        private static int ReadDailyCounter(Dictionary<string, object> daily, string key)
+        {
+            object value;
+            if (!daily.TryGetValue(key, out value) || value == null) return 0;
+            if (!(value is int))
+                throw new InvalidDataException("vocab.json 'daily." + key + "' must be a non-negative integer.");
+
+            var number = (int)value;
+            if (number < 0)
+                throw new InvalidDataException("vocab.json 'daily." + key + "' must be a non-negative integer.");
+            return number;
+        }
+
+        private static string[] ParseDefinitions(Dictionary<string, object> node)
+        {
+            var values = JsonValues.OptionalObjectArray(node, "defs", "vocab.json 'defs' must be an array.");
+            if (values == null) return new string[0];
+
+            var result = new string[values.Length];
+            for (var i = 0; i < values.Length; i++)
+            {
+                if (values[i] != null && !(values[i] is string))
+                    throw new InvalidDataException("vocab.json 'defs' entries must be strings.");
+                result[i] = (string)values[i] ?? "";
+            }
+            return result;
+        }
+
         private static VocabItem ParseItem(Dictionary<string, object> node)
         {
-            var word = JsonValues.GetString(node, "w");
+            object wordValue;
+            if (!node.TryGetValue("w", out wordValue) || !(wordValue is string))
+                throw new InvalidDataException("vocab.json contains a word entry without 'w'.");
+            var word = (string)wordValue;
             if (word.Length == 0)
                 throw new InvalidDataException("vocab.json contains a word entry without 'w'.");
 
@@ -294,7 +331,7 @@ namespace ScreenDict.Core
             {
                 Word = word,
                 Phone = JsonValues.GetString(node, "phone"),
-                Definitions = JsonValues.GetStringArray(node, "defs"),
+                Definitions = ParseDefinitions(node),
                 Context = JsonValues.GetString(node, "ctx"),
                 AddedAt = addedAt,
                 Ease = Math.Max(1.3, JsonValues.GetDouble(node, "ease", 2.5)),
@@ -578,29 +615,21 @@ namespace ScreenDict.Core
             return parsed.ToUniversalTime();
         }
 
-        public static Dictionary<string, object> GetObject(Dictionary<string, object> node, string key)
+        public static object[] RequireObjectArray(Dictionary<string, object> node, string key, string message)
         {
             object value;
-            if (node == null || !node.TryGetValue(key, out value)) return null;
-            return value as Dictionary<string, object>;
+            if (node == null || !node.TryGetValue(key, out value) || !(value is object[]))
+                throw new InvalidDataException(message);
+            return (object[])value;
         }
 
-        public static object[] GetObjectArray(Dictionary<string, object> node, string key)
+        public static object[] OptionalObjectArray(Dictionary<string, object> node, string key, string message)
         {
             object value;
-            if (node == null || !node.TryGetValue(key, out value)) return new object[0];
-            return value as object[] ?? new object[0];
-        }
-
-        public static string[] GetStringArray(Dictionary<string, object> node, string key)
-        {
-            var values = GetObjectArray(node, key);
-            var result = new string[values.Length];
-            for (var i = 0; i < values.Length; i++)
-            {
-                result[i] = values[i] == null ? "" : Convert.ToString(values[i], CultureInfo.InvariantCulture) ?? "";
-            }
-            return result;
+            if (node == null || !node.TryGetValue(key, out value) || value == null) return null;
+            var array = value as object[];
+            if (array == null) throw new InvalidDataException(message);
+            return array;
         }
     }
 }

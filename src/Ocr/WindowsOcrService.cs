@@ -242,13 +242,10 @@ namespace ScreenDict.Ocr
             try
             {
                 int stride = data.Stride;
-                int absStride = stride < 0 ? -stride : stride;
                 for (int y = 0; y < height; y++)
                 {
-                    // Negative stride means bottom-up: image row 0 sits at the far end.
-                    IntPtr row = stride >= 0
-                        ? IntPtr.Add(data.Scan0, y * absStride)
-                        : IntPtr.Add(data.Scan0, (height - 1 - y) * absStride);
+                    // Scan0 already points at logical row 0, so y*stride stays in the buffer for either stride sign.
+                    IntPtr row = IntPtr.Add(data.Scan0, y * stride);
                     Marshal.Copy(row, bytes, y * rowBytes, rowBytes);
                 }
             }

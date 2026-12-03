@@ -258,6 +258,7 @@ namespace ScreenDict.Capture
                 if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
 
                 oldObject = SelectObject(memDc, hBitmap);
+                if (oldObject == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
                 selected = true;
 
                 if (!BitBlt(memDc, 0, 0, bounds.Width, bounds.Height, screenDc, bounds.X, bounds.Y, SRCCOPY))
@@ -278,7 +279,7 @@ namespace ScreenDict.Capture
             }
             finally
             {
-                if (selected) SelectObject(memDc, oldObject);
+                if (selected && oldObject != IntPtr.Zero) SelectObject(memDc, oldObject);
                 if (memDc != IntPtr.Zero) DeleteDC(memDc);
                 if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
                 if (!owned && hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
