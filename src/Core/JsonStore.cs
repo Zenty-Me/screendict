@@ -1,0 +1,606 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace ScreenDict.Core
+{
+    public sealed class JsonStore : IStore
+    {
+        private const int SchemaVersion = 1;
+        private const string TimeFormat = "o";
+        private const string DayFormat = "yyyy-MM-dd";
+
+        private readonly object _gate = new object();
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        private readonly List<VocabItem> _items = new List<VocabItem>();
+        private readonly Dictionary<string, VocabItem> _index =
+            new Dictionary<string, VocabItem>(StringComparer.Ordinal);
+
+        private string _dailyDay = "";
+        private int _dailyNew;
+        private int _dailyReview;
+
+        public JsonStore()
+            : this(DefaultPath(), 100, 100)
+        {
+        }
+
+        public JsonStore(string filePath, int dailyNewLimit = 100, int dailyReviewLimit = 100)
+        {
+            if (string.IsNullOrEmpty(filePath)) throw new ArgumentException("filePath is required.", "filePath");
+            FilePath = Path.GetFullPath(filePath);
+            DailyNewLimit = dailyNewLimit;
+            DailyReviewLimit = dailyReviewLimit;
+        }
+
+        public string FilePath { get; private set; }
+
+        public int DailyNewLimit { get; private set; }
+
+        public int DailyReviewLimit { get; private set; }
+
+        public int Count
+        {
+            get { lock (_gate) { return _items.Count; } }
+        }
+
+        private static string DefaultPath()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "screendict",
+                "vocab.json");
+        }
+
+        public void Load()
+        {
+            lock (_gate)
+            {
+                var items = new List<VocabItem>();
+                var index = new Dictionary<string, VocabItem>(StringComparer.Ordinal);
+                var day = "";
+                var newUsed = 0;
+                var reviewUsed = 0;
+
+                if (File.Exists(FilePath))
+                {
+                    var text = File.ReadAllText(FilePath);
+                    var root = ParseRoot(text);
+
+                    var daily = JsonValues.GetObject(root, "daily");
+                    if (daily != null)
+                    {
+                        day = JsonValues.GetString(daily, "day");
+                        newUsed = Math.Max(0, JsonValues.GetInt(daily, "new", 0));
+                        reviewUsed = Math.Max(0, JsonValues.GetInt(daily, "review", 0));
+                    }
+
+                    foreach (var raw in JsonValues.GetObjectArray(root, "words"))
+                    {
+                        var node = raw as Dictionary<string, object>;
+                        if (node == null)
+                            throw new InvalidDataException("vocab.json contains a non-object word entry.");
+
+                        VocabItem item;
+                        try
+                        {
+                            item = ParseItem(node);
+                        }
+                        catch (InvalidDataException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            throw new InvalidDataException("vocab.json contains a malformed word entry.", ex);
+                        }
+
+                        var key = TextRules.NormalizeWordKey(item.Word);
+                        if (index.ContainsKey(key)) continue;
+                        index[key] = item;
+                        items.Add(item);
+                    }
+                }
+
+                _items.Clear();
+                _items.AddRange(items);
+                _index.Clear();
+                foreach (var pair in index) _index[pair.Key] = pair.Value;
+                _dailyDay = day;
+                _dailyNew = newUsed;
+                _dailyReview = reviewUsed;
+            }
+        }
+
+        public void Save()
+        {
+            lock (_gate)
+            {
+                SaveCore();
+            }
+        }
+
+        public void Upsert(VocabItem item)
+        {
+            lock (_gate)
+            {
+                UpsertCore(item);
+            }
+        }
+
+        public void UpsertAndSave(VocabItem item)
+        {
+            lock (_gate)
+            {
+                var snapshot = TakeSnapshot();
+                try
+                {
+                    UpsertCore(item);
+                    SaveCore();
+                }
+                catch
+                {
+                    Restore(snapshot);
+                    throw;
+                }
+            }
+        }
+
+        public VocabItem Get(string word)
+        {
+            var key = TextRules.NormalizeWordKey(word);
+            if (key.Length == 0) return null;
+            lock (_gate)
+            {
+                VocabItem item;
+                return _index.TryGetValue(key, out item) ? Clone(item) : null;
+            }
+        }
+
+        public VocabItem[] All()
+        {
+            lock (_gate)
+            {
+                var result = new VocabItem[_items.Count];
+                for (var i = 0; i < _items.Count; i++) result[i] = Clone(_items[i]);
+                return result;
+            }
+        }
+
+        public void GetDailyUsed(DateTime now, out int newUsed, out int reviewUsed)
+        {
+            lock (_gate)
+            {
+                EnsureDay(now);
+                newUsed = _dailyNew;
+                reviewUsed = _dailyReview;
+            }
+        }
+
+        public int CountDue(DateTime now)
+        {
+            lock (_gate)
+            {
+                var nowUtc = now.ToUniversalTime();
+                var count = 0;
+                foreach (var item in _items)
+                {
+                    if (item.Due <= nowUtc) count++;
+                }
+                return count;
+            }
+        }
+
+        public VocabItem[] Due(DateTime now, int limit)
+        {
+            lock (_gate)
+            {
+                if (limit <= 0) return new VocabItem[0];
+
+                EnsureDay(now);
+                var nowUtc = now.ToUniversalTime();
+                var due = new List<VocabItem>();
+                foreach (var item in _items)
+                {
+                    if (item.Due <= nowUtc) due.Add(item);
+                }
+
+                due.Sort(delegate(VocabItem a, VocabItem b)
+                {
+                    var byDue = a.Due.CompareTo(b.Due);
+                    return byDue != 0 ? byDue : string.CompareOrdinal(a.Word ?? "", b.Word ?? "");
+                });
+
+                var newLeft = DailyNewLimit - _dailyNew;
+                var reviewLeft = DailyReviewLimit - _dailyReview;
+                var result = new List<VocabItem>();
+
+                foreach (var item in due)
+                {
+                    if (item.HasBeenGraded)
+                    {
+                        if (reviewLeft <= 0) continue;
+                        reviewLeft--;
+                    }
+                    else
+                    {
+                        if (newLeft <= 0) continue;
+                        newLeft--;
+                    }
+
+                    result.Add(Clone(item));
+                    if (result.Count >= limit) break;
+                }
+
+                return result.ToArray();
+            }
+        }
+
+        public void Grade(string word, int q, DateTime now)
+        {
+            lock (_gate)
+            {
+                GradeCore(word, q, now);
+            }
+        }
+
+        public void GradeAndSave(string word, int q, DateTime now)
+        {
+            lock (_gate)
+            {
+                var snapshot = TakeSnapshot();
+                try
+                {
+                    GradeCore(word, q, now);
+                    SaveCore();
+                }
+                catch
+                {
+                    Restore(snapshot);
+                    throw;
+                }
+            }
+        }
+
+        private Dictionary<string, object> ParseRoot(string text)
+        {
+            Dictionary<string, object> root;
+            try
+            {
+                root = _json.DeserializeObject(text) as Dictionary<string, object>;
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException("vocab.json is not valid JSON.", ex);
+            }
+
+            if (root == null) throw new InvalidDataException("vocab.json root must be an object.");
+            if (JsonValues.GetInt(root, "version", -1) != SchemaVersion)
+                throw new InvalidDataException("Unsupported vocab.json version.");
+            return root;
+        }
+
+        private static VocabItem ParseItem(Dictionary<string, object> node)
+        {
+            var word = JsonValues.GetString(node, "w");
+            if (word.Length == 0)
+                throw new InvalidDataException("vocab.json contains a word entry without 'w'.");
+
+            var addedAt = JsonValues.GetDate(node, "addedAt", DateTime.UtcNow);
+            var item = new VocabItem
+            {
+                Word = word,
+                Phone = JsonValues.GetString(node, "phone"),
+                Definitions = JsonValues.GetStringArray(node, "defs"),
+                Context = JsonValues.GetString(node, "ctx"),
+                AddedAt = addedAt,
+                Ease = Math.Max(1.3, JsonValues.GetDouble(node, "ease", 2.5)),
+                Interval = Math.Max(0, JsonValues.GetInt(node, "interval", 0)),
+                Due = JsonValues.GetDate(node, "due", addedAt),
+                Reps = Math.Max(0, JsonValues.GetInt(node, "reps", 0)),
+                Lapses = Math.Max(0, JsonValues.GetInt(node, "lapses", 0))
+            };
+
+            object graded;
+            item.HasBeenGraded = node.TryGetValue("hasBeenGraded", out graded) && graded != null
+                ? Convert.ToBoolean(graded, CultureInfo.InvariantCulture)
+                : item.Reps > 0 || item.Lapses > 0;
+            return item;
+        }
+
+        private void UpsertCore(VocabItem item)
+        {
+            if (item == null) throw new ArgumentNullException("item");
+
+            var key = TextRules.NormalizeWordKey(item.Word);
+            if (key.Length == 0) throw new ArgumentException("Word must not be empty.", "item");
+
+            VocabItem existing;
+            if (_index.TryGetValue(key, out existing))
+            {
+                if (!string.IsNullOrEmpty(item.Context)) existing.Context = item.Context;
+                if (!string.IsNullOrEmpty(item.Phone)) existing.Phone = item.Phone;
+                if (item.Definitions != null && item.Definitions.Length > 0)
+                    existing.Definitions = (string[])item.Definitions.Clone();
+                return;
+            }
+
+            var addedAt = item.AddedAt == default(DateTime) ? DateTime.UtcNow : item.AddedAt.ToUniversalTime();
+            var card = new VocabItem
+            {
+                Word = item.Word.Trim(),
+                Phone = item.Phone ?? "",
+                Definitions = item.Definitions == null ? new string[0] : (string[])item.Definitions.Clone(),
+                Context = item.Context ?? "",
+                AddedAt = addedAt,
+                Due = addedAt,
+                Ease = 2.5,
+                Interval = 0,
+                Reps = 0,
+                Lapses = 0,
+                HasBeenGraded = false
+            };
+
+            _items.Add(card);
+            _index[key] = card;
+        }
+
+        private void GradeCore(string word, int q, DateTime now)
+        {
+            if (q != 1 && q != 3 && q != 5)
+                throw new ArgumentOutOfRangeException("q", q, "Grade must be 1, 3 or 5.");
+
+            var key = TextRules.NormalizeWordKey(word);
+            VocabItem item;
+            if (key.Length == 0 || !_index.TryGetValue(key, out item))
+                throw new KeyNotFoundException("Word not found: " + (word ?? ""));
+
+            var oldEf = item.Ease;
+            if (q < 3)
+            {
+                item.Interval = 1;
+                item.Reps = 0;
+                item.Lapses++;
+            }
+            else
+            {
+                item.Interval = item.Reps == 0 ? 1 : (item.Reps == 1 ? 6 : (int)Math.Floor(item.Interval * oldEf + 0.5));
+                item.Reps++;
+            }
+
+            item.Ease = Math.Max(1.3, oldEf + 0.1 - (5 - q) * (0.08 + (5 - q) * 0.02));
+
+            EnsureDay(now);
+            item.Due = now.ToUniversalTime().AddDays(item.Interval);
+
+            if (!item.HasBeenGraded)
+            {
+                item.HasBeenGraded = true;
+                _dailyNew++;
+            }
+            else
+            {
+                _dailyReview++;
+            }
+        }
+
+        private void EnsureDay(DateTime now)
+        {
+            var day = now.ToLocalTime().ToString(DayFormat, CultureInfo.InvariantCulture);
+            if (string.Equals(_dailyDay, day, StringComparison.Ordinal)) return;
+            _dailyDay = day;
+            _dailyNew = 0;
+            _dailyReview = 0;
+        }
+
+        private void SaveCore()
+        {
+            AtomicTextFile.Write(FilePath, Serialize());
+        }
+
+        private string Serialize()
+        {
+            var words = new object[_items.Count];
+            for (var i = 0; i < _items.Count; i++) words[i] = ToWordObject(_items[i]);
+
+            var daily = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "day", _dailyDay },
+                { "new", _dailyNew },
+                { "review", _dailyReview }
+            };
+
+            var root = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "version", SchemaVersion },
+                { "daily", daily },
+                { "words", words }
+            };
+            return _json.Serialize(root);
+        }
+
+        private static Dictionary<string, object> ToWordObject(VocabItem item)
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "w", item.Word ?? "" },
+                { "phone", item.Phone ?? "" },
+                { "defs", (item.Definitions ?? new string[0]).Clone() },
+                { "ctx", item.Context ?? "" },
+                { "addedAt", FormatUtc(item.AddedAt) },
+                { "ease", item.Ease },
+                { "interval", item.Interval },
+                { "due", FormatUtc(item.Due) },
+                { "reps", item.Reps },
+                { "lapses", item.Lapses },
+                { "hasBeenGraded", item.HasBeenGraded }
+            };
+        }
+
+        private static string FormatUtc(DateTime value)
+        {
+            return value.ToUniversalTime().ToString(TimeFormat, CultureInfo.InvariantCulture);
+        }
+
+        private StateSnapshot TakeSnapshot()
+        {
+            var items = new VocabItem[_items.Count];
+            for (var i = 0; i < _items.Count; i++) items[i] = Clone(_items[i]);
+            return new StateSnapshot
+            {
+                Items = items,
+                DailyDay = _dailyDay,
+                DailyNew = _dailyNew,
+                DailyReview = _dailyReview
+            };
+        }
+
+        private void Restore(StateSnapshot snapshot)
+        {
+            _items.Clear();
+            _index.Clear();
+            foreach (var item in snapshot.Items)
+            {
+                _items.Add(item);
+                _index[TextRules.NormalizeWordKey(item.Word)] = item;
+            }
+            _dailyDay = snapshot.DailyDay;
+            _dailyNew = snapshot.DailyNew;
+            _dailyReview = snapshot.DailyReview;
+        }
+
+        private static VocabItem Clone(VocabItem source)
+        {
+            return new VocabItem
+            {
+                Word = source.Word,
+                Phone = source.Phone,
+                Definitions = (string[])(source.Definitions ?? new string[0]).Clone(),
+                Context = source.Context,
+                AddedAt = source.AddedAt,
+                Ease = source.Ease,
+                Interval = source.Interval,
+                Due = source.Due,
+                Reps = source.Reps,
+                Lapses = source.Lapses,
+                HasBeenGraded = source.HasBeenGraded
+            };
+        }
+
+        private sealed class StateSnapshot
+        {
+            public VocabItem[] Items;
+            public string DailyDay;
+            public int DailyNew;
+            public int DailyReview;
+        }
+    }
+
+    internal static class AtomicTextFile
+    {
+        public static void Write(string path, string text)
+        {
+            var fullPath = Path.GetFullPath(path);
+            var directory = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+
+            var tempPath = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                var bytes = new UTF8Encoding(false).GetBytes(text);
+                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+
+                if (File.Exists(fullPath)) File.Replace(tempPath, fullPath, null);
+                else File.Move(tempPath, fullPath);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath)) File.Delete(tempPath);
+                }
+                catch
+                {
+                }
+                throw;
+            }
+        }
+    }
+
+    internal static class JsonValues
+    {
+        public static string GetString(Dictionary<string, object> node, string key)
+        {
+            object value;
+            if (node == null || !node.TryGetValue(key, out value) || value == null) return "";
+            return Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+        }
+
+        public static int GetInt(Dictionary<string, object> node, string key, int fallback)
+        {
+            object value;
+            if (node == null || !node.TryGetValue(key, out value) || value == null) return fallback;
+            return Convert.ToInt32(value, CultureInfo.InvariantCulture);
+        }
+
+        public static double GetDouble(Dictionary<string, object> node, string key, double fallback)
+        {
+            object value;
+            if (node == null || !node.TryGetValue(key, out value) || value == null) return fallback;
+            return Convert.ToDouble(value, CultureInfo.InvariantCulture);
+        }
+
+        public static bool GetBool(Dictionary<string, object> node, string key, bool fallback)
+        {
+            object value;
+            if (node == null || !node.TryGetValue(key, out value) || value == null) return fallback;
+            return Convert.ToBoolean(value, CultureInfo.InvariantCulture);
+        }
+
+        public static DateTime GetDate(Dictionary<string, object> node, string key, DateTime fallback)
+        {
+            var text = GetString(node, key);
+            if (text.Length == 0) return fallback;
+
+            DateTime parsed;
+            if (!DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed))
+                throw new InvalidDataException("Invalid timestamp for '" + key + "'.");
+
+            if (parsed.Kind == DateTimeKind.Utc) return parsed;
+            if (parsed.Kind == DateTimeKind.Unspecified) return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
+            return parsed.ToUniversalTime();
+        }
+
+        public static Dictionary<string, object> GetObject(Dictionary<string, object> node, string key)
+        {
+            object value;
+            if (node == null || !node.TryGetValue(key, out value)) return null;
+            return value as Dictionary<string, object>;
+        }
+
+        public static object[] GetObjectArray(Dictionary<string, object> node, string key)
+        {
+            object value;
+            if (node == null || !node.TryGetValue(key, out value)) return new object[0];
+            return value as object[] ?? new object[0];
+        }
+
+        public static string[] GetStringArray(Dictionary<string, object> node, string key)
+        {
+            var values = GetObjectArray(node, key);
+            var result = new string[values.Length];
+            for (var i = 0; i < values.Length; i++)
+            {
+                result[i] = values[i] == null ? "" : Convert.ToString(values[i], CultureInfo.InvariantCulture) ?? "";
+            }
+            return result;
+        }
+    }
+}

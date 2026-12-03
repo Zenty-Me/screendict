@@ -1,0 +1,97 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Web.Script.Serialization;
+
+namespace ScreenDict.Core
+{
+    public sealed class SettingsFile
+    {
+        private const int SchemaVersion = 1;
+
+        private readonly object _gate = new object();
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+
+        public SettingsFile()
+            : this(DefaultPath())
+        {
+        }
+
+        public SettingsFile(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) throw new ArgumentException("filePath is required.", "filePath");
+            FilePath = Path.GetFullPath(filePath);
+        }
+
+        public string FilePath { get; private set; }
+
+        private static string DefaultPath()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "screendict",
+                "settings.json");
+        }
+
+        public AppSettings Load()
+        {
+            lock (_gate)
+            {
+                if (!File.Exists(FilePath)) return new AppSettings();
+
+                var text = File.ReadAllText(FilePath);
+                Dictionary<string, object> root;
+                try
+                {
+                    root = _json.DeserializeObject(text) as Dictionary<string, object>;
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidDataException("settings.json is not valid JSON.", ex);
+                }
+
+                if (root == null) throw new InvalidDataException("settings.json root must be an object.");
+                if (JsonValues.GetInt(root, "version", -1) != SchemaVersion)
+                    throw new InvalidDataException("Unsupported settings.json version.");
+
+                var settings = new AppSettings
+                {
+                    HotkeyModifiers = JsonValues.GetInt(root, "hotkeyModifiers", 3),
+                    HotkeyVk = JsonValues.GetInt(root, "hotkeyVk", 68),
+                    DailyNewLimit = JsonValues.GetInt(root, "dailyNewLimit", 100),
+                    DailyReviewLimit = JsonValues.GetInt(root, "dailyReviewLimit", 100),
+                    UsAudio = JsonValues.GetBool(root, "usAudio", true),
+                    OutfoxSearchUserId = JsonValues.GetString(root, "outfoxSearchUserId")
+                };
+
+                if (settings.DailyNewLimit < 0)
+                    throw new InvalidDataException("settings.json has a negative dailyNewLimit.");
+                if (settings.DailyReviewLimit < 0)
+                    throw new InvalidDataException("settings.json has a negative dailyReviewLimit.");
+
+                return settings;
+            }
+        }
+
+        public void Save(AppSettings settings)
+        {
+            if (settings == null) throw new ArgumentNullException("settings");
+
+            var root = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "version", SchemaVersion },
+                { "hotkeyModifiers", settings.HotkeyModifiers },
+                { "hotkeyVk", settings.HotkeyVk },
+                { "dailyNewLimit", settings.DailyNewLimit },
+                { "dailyReviewLimit", settings.DailyReviewLimit },
+                { "usAudio", settings.UsAudio },
+                { "outfoxSearchUserId", settings.OutfoxSearchUserId ?? "" }
+            };
+
+            lock (_gate)
+            {
+                AtomicTextFile.Write(FilePath, _json.Serialize(root));
+            }
+        }
+    }
+}
