@@ -352,6 +352,9 @@ namespace ScreenDict.Bench
         {
             var id = "offline/ocr_local";
             var watch = Stopwatch.StartNew();
+            var failuresBefore = result.FailCount;
+            var checksBefore = result.Checks.Count;
+            var language = "";
             try
             {
                 var service = new WindowsOcrService();
@@ -360,57 +363,111 @@ namespace ScreenDict.Bench
                     result.Skip(id, "no OCR language pack installed");
                     return;
                 }
+                language = service.CurrentLanguage;
+                result.AddData(new Dictionary<string, object> { { "ocrLanguage", language } });
 
-                Bitmap image = null;
-                try
+                if (corpusPath.Length > 0) OcrCorpusSample(result, service, corpusPath);
+
+                // always verify word recognition and the end-of-line hyphen rule on a clean synthetic render
+                OcrSynthetic(result, service, "fox",
+                    "The quick brown fox jumps over the lazy dog.", "fox");
+                OcrSynthetic(result, service, "hyphen",
+                    "inter-\nnational cooperation", "international");
+            }
+            catch (Exception ex)
+            {
+                result.Fail(id, ex.GetType().Name + ": " + ex.Message);
+                return;
+            }
+            watch.Stop();
+
+            var added = result.Checks.Count - checksBefore;
+            var failed = result.FailCount - failuresBefore;
+            result.Check(failed == 0, id,
+                added + " OCR checks passed (lang=" + language + ")",
+                failed + "/" + added + " OCR checks failed (lang=" + language + ")",
+                watch.Elapsed.TotalMilliseconds);
+        }
+
+        private static void OcrCorpusSample(BenchResult result, WindowsOcrService service, string corpusPath)
+        {
+            const string id = "offline/ocr_local/corpus";
+            string truth = null;
+            Bitmap image = null;
+            try
+            {
+                var corpus = Corpus.Load(corpusPath);
+                foreach (var sample in corpus.Items)
                 {
-                    var corpus = corpusPath.Length > 0 ? Corpus.Load(corpusPath) : Corpus.Empty();
-                    foreach (var sample in corpus.Items)
-                    {
-                        if (sample.Image.Length > 0 && File.Exists(sample.Image))
-                        {
-                            var source = Images.Load(sample.Image);
-                            image = Images.CropClamped(source, sample.Rect);
-                            source.Dispose();
-                            break;
-                        }
-                    }
-                    if (image == null) image = SyntheticSamples.Render("The quick brown fox jumps over the lazy dog.");
+                    if (string.IsNullOrEmpty(sample.Image) || !File.Exists(sample.Image)) continue;
+                    var source = Images.Load(sample.Image);
+                    image = Images.CropClamped(source, sample.Rect);
+                    source.Dispose();
+                    truth = TextRules.CleanOcrText(sample.Truth ?? "");
+                    break;
+                }
+                if (image == null)
+                {
+                    result.Skip(id, "corpus has no usable image sample: " + corpusPath);
+                    return;
+                }
 
+                var watch = Stopwatch.StartNew();
+                var r = FixtureSuite.Sync(service.RecognizeAsync(image, CancellationToken.None));
+                watch.Stop();
+                if (r.Error != ErrorCode.None)
+                {
+                    result.Fail(id, "ocr error " + r.Error + " (language " + service.CurrentLanguage + ")");
+                    return;
+                }
+                var cleaned = TextRules.CleanOcrText(r.Value ?? "");
+                if (cleaned.Length == 0)
+                {
+                    result.Fail(id, "empty OCR text (truth: " + ProvidersCommand.Shorten(truth, 60) + ")");
+                    return;
+                }
+                result.AddTable(new[] { "ocr", "truth", "recognized" }, new[] { "corpus", truth, cleaned });
+                if (cleaned.IndexOf('\n') >= 0 || cleaned.IndexOf('\r') >= 0)
+                {
+                    result.Fail(id, "raw newlines survived CleanOcrText: " + ProvidersCommand.Shorten(cleaned, 100));
+                    return;
+                }
+                result.Pass(id, "truth=" + ProvidersCommand.Shorten(truth, 50) +
+                                " ocr=" + ProvidersCommand.Shorten(cleaned, 50),
+                    watch.Elapsed.TotalMilliseconds);
+            }
+            finally
+            {
+                if (image != null) image.Dispose();
+            }
+        }
+
+        private static void OcrSynthetic(BenchResult result, WindowsOcrService service, string name,
+            string sample, string expected)
+        {
+            var id = "offline/ocr_local/synthetic_" + name;
+            try
+            {
+                using (var image = SyntheticSamples.Render(sample))
+                {
+                    var watch = Stopwatch.StartNew();
                     var r = FixtureSuite.Sync(service.RecognizeAsync(image, CancellationToken.None));
                     watch.Stop();
                     if (r.Error != ErrorCode.None)
                     {
-                        result.Fail(id, "ocr error " + r.Error + " (language " + service.CurrentLanguage + ")");
+                        result.Fail(id, "ocr error " + r.Error);
                         return;
                     }
                     var cleaned = TextRules.CleanOcrText(r.Value ?? "");
-                    if (cleaned.Length == 0)
-                    {
-                        result.Fail(id, "empty OCR text");
-                        return;
-                    }
-                    if (cleaned.IndexOf('\n') >= 0 || cleaned.IndexOf('\r') >= 0)
-                    {
-                        result.Fail(id, "raw newlines survived CleanOcrText");
-                        return;
-                    }
-                    if (cleaned.IndexOf("fox", StringComparison.OrdinalIgnoreCase) < 0)
-                    {
-                        result.Fail(id, "expected 'fox' in OCR text: " + cleaned);
-                        return;
-                    }
-                    result.Pass(id, "lang=" + service.CurrentLanguage + " text=" + ProvidersCommand.Shorten(cleaned, 50),
+                    var ok = cleaned.IndexOf(expected, StringComparison.OrdinalIgnoreCase) >= 0;
+                    result.Check(ok, id,
+                        "contains '" + expected + "': " + ProvidersCommand.Shorten(cleaned, 60),
+                        "expected '" + expected + "' in OCR text: " + ProvidersCommand.Shorten(cleaned, 120),
                         watch.Elapsed.TotalMilliseconds);
-                }
-                finally
-                {
-                    if (image != null) image.Dispose();
                 }
             }
             catch (Exception ex)
             {
-                watch.Stop();
                 result.Fail(id, ex.GetType().Name + ": " + ex.Message);
             }
         }

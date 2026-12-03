@@ -156,7 +156,7 @@ namespace ScreenDict.Bench
   Bench baseline --corpus <manifest.json> [--languages en-US,zh-Hans-CN] [--scales 1,2] --out <dir>
   Bench providers [--network auto|off|on] [--endpoints jsonapi,suggest,dictvoice,webtranslate] --out <dir>
   Bench pipeline [--corpus <manifest.json>] [--words 20] [--sentences 20] [--cache off|on]
-                 [--network auto|off|on] --out <dir>
+                 [--scale 2.0] [--network auto|off|on] --out <dir>
   Bench startup (--probe | --app <exe>) [--runs 10] --out <dir>
   Bench offline [--corpus <manifest.json>] --out <dir>
   Bench e2e --app <exe> [--corpus <manifest.json>] [--words 20] [--sentences 20]

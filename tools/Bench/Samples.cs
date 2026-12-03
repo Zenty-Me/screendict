@@ -150,11 +150,12 @@ namespace ScreenDict.Bench
         public void ShowAndWaitPainted(int timeoutMs = 2000)
         {
             Show();
+            Update(); // synchronous WM_PAINT: the sample must be on screen before the capture
             var deadline = Environment.TickCount + timeoutMs;
             while (!Painted && Environment.TickCount < deadline)
             {
                 Application.DoEvents();
-                System.Threading.Thread.Sleep(5);
+                System.Threading.Thread.Sleep(1);
             }
         }
 
@@ -181,7 +182,10 @@ namespace ScreenDict.Bench
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.DrawImageUnscaled(_image, 0, 0);
+            // DrawImageUnscaled scales by Graphics.DpiX / image DPI and clips the sample on high-DPI screens.
+            e.Graphics.DrawImage(_image,
+                new Rectangle(0, 0, _image.Width, _image.Height),
+                new Rectangle(0, 0, _image.Width, _image.Height), GraphicsUnit.Pixel);
             Painted = true;
         }
     }

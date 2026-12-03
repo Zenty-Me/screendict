@@ -505,7 +505,10 @@ namespace ScreenDict.Bench
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.DrawImageUnscaled(_image, 0, 0);
+            // physical 1:1 draw; DrawImageUnscaled would scale by the monitor DPI and clip the sample
+            e.Graphics.DrawImage(_image,
+                new Rectangle(0, 0, _image.Width, _image.Height),
+                new Rectangle(0, 0, _image.Width, _image.Height), GraphicsUnit.Pixel);
         }
     }
 

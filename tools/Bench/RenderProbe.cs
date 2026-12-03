@@ -44,6 +44,7 @@ namespace ScreenDict.Bench
                 _watch.Start();
                 _started = true;
                 Show();
+                Update(); // synchronous first WM_PAINT instead of waiting for the message pump
             }
 
             protected override CreateParams CreateParams
@@ -94,9 +95,10 @@ namespace ScreenDict.Bench
             {
                 form.Start();
                 var deadline = Environment.TickCount + timeoutMs;
-                while (!form.WaitPainted(10) && Environment.TickCount < deadline)
+                while (!form.WaitPainted(0) && Environment.TickCount < deadline)
                 {
                     Application.DoEvents();
+                    Thread.Sleep(1);
                 }
                 probe.Painted = form.WaitPainted(0);
                 probe.PaintMs = form.PaintMs;

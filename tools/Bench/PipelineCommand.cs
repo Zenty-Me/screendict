@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using System.Windows.Forms;
@@ -22,7 +23,7 @@ namespace ScreenDict.Bench
         public static int Run(string[] argv)
         {
             var args = Args.Parse(argv, 1,
-                new[] { "corpus", "words", "sentences", "cache", "network", "out" }, new string[0]);
+                new[] { "corpus", "words", "sentences", "cache", "network", "scale", "out" }, new string[0]);
             if (args.Error.Length > 0) return Program.Fail("pipeline", args.Error);
 
             var network = args.GetNetwork();
@@ -35,6 +36,12 @@ namespace ScreenDict.Bench
             var sentenceTarget = args.GetInt("sentences", 20);
             if (wordTarget < 1 || sentenceTarget < 1)
                 return Program.Fail("pipeline", "--words and --sentences must be positive");
+
+            var scale = 2.0; // Gate M verdict: OCR runs at 2x
+            var scaleText = args.Get("scale", "2.0");
+            if (!double.TryParse(scaleText, NumberStyles.Float, CultureInfo.InvariantCulture, out scale) ||
+                double.IsNaN(scale) || double.IsInfinity(scale) || scale <= 0)
+                return Program.Fail("pipeline", "--scale must be a positive number");
 
             var outDir = Program.OutDir(args);
             Directory.CreateDirectory(outDir);
@@ -49,10 +56,11 @@ namespace ScreenDict.Bench
             {
                 { "network", network },
                 { "cache", cache },
+                { "ocrScale", scale },
                 { "host", MachineInfo.Collect() }
             });
 
-            var ocr = new WindowsOcrService(new[] { "en-US" }, 1.0);
+            var ocr = new WindowsOcrService(new[] { "en-US", "zh-Hans-CN" }, scale);
             result.AddData(new Dictionary<string, object>
             {
                 { "ocrLanguage", ocr.CurrentLanguage },
@@ -93,6 +101,10 @@ namespace ScreenDict.Bench
                     new YoudaoWordProvider(transport, Base),
                     new YoudaoSentenceProvider(transport), 200);
             }
+
+            // one throwaway paint: process-first WinForms/GDI+ init is not billed to a sample's render stage
+            try { RenderProbe.Measure("", 1000); }
+            catch (Exception) { }
 
             var wordRun = MeasureGroup(result, "word", words, ocr, coordinator, online, cache == "on", log);
             var sentenceRun = MeasureGroup(result, "sentence", sentences, ocr, coordinator, online, cache == "on", log);
@@ -211,23 +223,25 @@ namespace ScreenDict.Bench
                 string failure = null;
                 var canceled = false;
                 Bitmap crop = null;
+                ScreenFrame frame = null;
                 try
                 {
-                    // capture stage: real virtual-screen grab of the sample window + crop
-                    var captureWatch = Stopwatch.StartNew();
+                    // capture stage: only the frozen virtual-screen grab; the sample window is already on screen
+                    var screenRect = Rectangle.Empty;
                     using (var window = new SampleWindow(item.Image))
                     {
                         window.ShowAndWaitPainted();
-                        using (var frame = VirtualScreenCapture.CaptureVirtualScreen())
-                        {
-                            crop = VirtualScreenCapture.CropPhysical(frame, window.ScreenRect);
-                        }
+                        screenRect = window.ScreenRect;
+                        frame = VirtualScreenCapture.CaptureVirtualScreen();
+                        timing.Capture = frame.CaptureMs;
+                        record.Capture = timing.Capture;
                         window.Close();
                         Application.DoEvents();
                     }
-                    timing.Capture = captureWatch.Elapsed.TotalMilliseconds;
-                    record.Capture = timing.Capture;
 
+                    // total = confirm-to-first-paint wall clock: crop, ocr, net, decode, render
+                    var wall = Stopwatch.StartNew();
+                    crop = frame.Bitmap == null ? null : VirtualScreenCapture.CropPhysical(frame, screenRect);
                     if (crop == null)
                     {
                         failure = "capture produced no crop";
@@ -235,7 +249,6 @@ namespace ScreenDict.Bench
                     }
                     else
                     {
-                        var wall = Stopwatch.StartNew();
                         var ocrWatch = Stopwatch.StartNew();
                         var ocrResult = FixtureSuite.Sync(ocr.RecognizeAsync(crop, CancellationToken.None));
                         ocrWatch.Stop();
@@ -317,6 +330,7 @@ namespace ScreenDict.Bench
                 finally
                 {
                     if (crop != null) crop.Dispose();
+                    if (frame != null) frame.Dispose();
                 }
 
                 record.Ok = failure == null;
