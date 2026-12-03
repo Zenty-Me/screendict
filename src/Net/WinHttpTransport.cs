@@ -1,0 +1,445 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using ScreenDict.Core;
+
+namespace ScreenDict.Net
+{
+    /// <summary>Raw HTTP outcome. StatusCode is 0 when the exchange never completed.</summary>
+    public sealed class HttpResponseData
+    {
+        public int StatusCode { get; set; }
+        public string ContentType { get; set; } = "";
+        public byte[] Body { get; set; } = new byte[0];
+        public ErrorCode Error { get; set; }
+        public double NetMs { get; set; }
+    }
+
+    public interface IHttpTransport : IDisposable
+    {
+        Task<HttpResponseData> SendAsync(string method, string url, byte[] body, string contentType,
+            IDictionary<string, string> headers, int connectTimeoutMs, int totalTimeoutMs, CancellationToken ct);
+    }
+
+    /// <summary>
+    /// WinHTTP-backed transport. Blocking WinHTTP calls run inside Task.Run so no async
+    /// callback GCHandle is kept alive across a cancelled handle close.
+    /// </summary>
+    public sealed class WinHttpTransport : IHttpTransport
+    {
+        public const string BrowserUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/122.0.0.0 Safari/537.36";
+
+        public const int DefaultConnectTimeoutMs = 2000;
+        public const int DefaultTotalTimeoutMs = 4000;
+
+        private const int AccessTypeAutomaticProxy = 4;
+        private const int AccessTypeDefaultProxy = 0;
+
+        private const int OptionDecompression = 118;
+        private const int DecompressionGzipAndDeflate = 3;
+
+        private const int QueryInfoContentType = 1;
+        private const int QueryInfoStatusCode = 19;
+        private const int QueryFlagNumber = 0x20000000;
+
+        private const int FlagSecure = 0x00800000;
+        private const int FlagRefresh = 0x00000100;      // WINHTTP_FLAG_BYPASS_PROXY_CACHE
+
+        private const int AddReqFlagAdd = 0x20000000;
+        private const int AddReqHeaderModifiers = unchecked((int)0xA0000000); // ADD | REPLACE
+
+        private const int ErrorWinHttpTimeout = 12002;
+
+        private readonly object _sessionLock = new object();
+        private IntPtr _session;
+        private bool _disposed;
+
+        public Task<HttpResponseData> SendAsync(string method, string url, byte[] body, string contentType,
+            IDictionary<string, string> headers, int connectTimeoutMs, int totalTimeoutMs, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+                return Task.FromCanceled<HttpResponseData>(ct);
+
+            return Task.Run(() => SendCore(method, url, body, contentType, headers,
+                connectTimeoutMs, totalTimeoutMs, ct));
+        }
+
+        private HttpResponseData SendCore(string method, string url, byte[] body, string contentType,
+            IDictionary<string, string> headers, int connectTimeoutMs, int totalTimeoutMs, CancellationToken ct)
+        {
+            if (connectTimeoutMs <= 0) connectTimeoutMs = DefaultConnectTimeoutMs;
+            if (totalTimeoutMs <= 0) totalTimeoutMs = DefaultTotalTimeoutMs;
+            // The connect budget can never outlive the whole-exchange budget.
+            if (connectTimeoutMs > totalTimeoutMs) connectTimeoutMs = totalTimeoutMs;
+
+            var stopwatch = Stopwatch.StartNew();
+            var result = new HttpResponseData();
+
+            Uri uri;
+            if (!TryParseHttpUri(url, out uri))
+            {
+                result.Error = ErrorCode.Network;
+                result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
+                return result;
+            }
+
+            var abort = new AbortState();
+            var guard = new RequestHandle();
+            IntPtr hConnect = IntPtr.Zero;
+
+            try
+            {
+                IntPtr hSession = EnsureSession();
+
+                using (var internalCts = new CancellationTokenSource())
+                using (ct.Register(delegate { abort.UserCanceled = true; CancelQuietly(internalCts); }))
+                using (new Timer(delegate { abort.TimedOut = true; CancelQuietly(internalCts); },
+                                 null, totalTimeoutMs, Timeout.Infinite))
+                using (internalCts.Token.Register(guard.Close))
+                {
+                    if (abort.UserCanceled)
+                        throw new OperationCanceledException(ct);
+
+                    hConnect = WinHttpConnect(hSession, uri.Host, uri.Port, 0);
+                    if (hConnect == IntPtr.Zero)
+                        return Fail(result, stopwatch, abort, ct, totalTimeoutMs, ErrorCode.Network);
+
+                    string verb = string.IsNullOrEmpty(method) ? "GET" : method;
+                    IntPtr flags = new IntPtr((uri.Scheme == Uri.UriSchemeHttps ? FlagSecure : 0) | FlagRefresh);
+                    IntPtr hRequest = WinHttpOpenRequest(hConnect, verb, PathOf(uri), null, null,
+                        IntPtr.Zero, flags.ToInt32());
+                    if (hRequest == IntPtr.Zero)
+                        return Fail(result, stopwatch, abort, ct, totalTimeoutMs, ErrorCode.Network);
+
+                    // From here the guard owns hRequest; it is closed exactly once.
+                    guard.Set(hRequest);
+
+                    // Resolve and connect share the connect budget; send/receive are capped
+                    // per call and bounded in total by the timer above.
+                    WinHttpSetTimeouts(hRequest, connectTimeoutMs, connectTimeoutMs, totalTimeoutMs, totalTimeoutMs);
+
+                    EnableDecompression(hRequest);
+
+                    string headerBlock = BuildHeaders(contentType, body, headers);
+                    if (headerBlock.Length > 0 &&
+                        !WinHttpAddRequestHeaders(hRequest, headerBlock, headerBlock.Length, AddReqHeaderModifiers))
+                    {
+                        return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+                    }
+
+                    int bodyLength = body == null ? 0 : body.Length;
+                    if (!WinHttpSendRequest(hRequest, IntPtr.Zero, 0, body, bodyLength, bodyLength, IntPtr.Zero))
+                        return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+
+                    if (!WinHttpReceiveResponse(hRequest, IntPtr.Zero))
+                        return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+
+                    int status = QueryStatusCode(hRequest);
+                    if (status <= 0)
+                        return Fail(result, stopwatch, abort, ct, totalTimeoutMs, ErrorCode.Network);
+
+                    result.StatusCode = status;
+                    result.ContentType = QueryContentType(hRequest);
+
+                    ErrorCode readError;
+                    result.Body = ReadBody(hRequest, abort, ct, stopwatch, totalTimeoutMs, out readError);
+                    if (readError != ErrorCode.None)
+                        return Fail(result, stopwatch, abort, ct, totalTimeoutMs, readError);
+
+                    if (status == 429)
+                        result.Error = ErrorCode.RateLimited;
+                    else if (status >= 400)
+                        result.Error = ErrorCode.Network;
+                    else
+                        result.Error = ErrorCode.None;
+
+                    result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
+                    return result;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            finally
+            {
+                guard.Close();
+                if (hConnect != IntPtr.Zero)
+                    WinHttpCloseHandle(hConnect);
+            }
+        }
+
+        private static HttpResponseData Fail(HttpResponseData result, Stopwatch stopwatch, AbortState abort,
+            CancellationToken ct, int totalTimeoutMs, ErrorCode error)
+        {
+            result.Error = MapFailure(abort, ct, stopwatch, totalTimeoutMs, error);
+            result.Body = new byte[0];
+            result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
+            return result;
+        }
+
+        private static HttpResponseData FailWin32(HttpResponseData result, Stopwatch stopwatch, AbortState abort,
+            CancellationToken ct, int totalTimeoutMs)
+        {
+            result.Error = MapTransportError(abort, ct, stopwatch, totalTimeoutMs, LastError());
+            result.Body = new byte[0];
+            result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
+            return result;
+        }
+
+        private static ErrorCode MapFailure(AbortState abort, CancellationToken ct, Stopwatch stopwatch,
+            int totalTimeoutMs, ErrorCode observed)
+        {
+            if (abort.UserCanceled)
+                throw new OperationCanceledException(ct);
+            if (abort.TimedOut)
+                return ErrorCode.Timeout;
+            if (observed == ErrorCode.Timeout)
+                return ErrorCode.Timeout;
+            if (stopwatch.ElapsedMilliseconds >= totalTimeoutMs)
+                return ErrorCode.Timeout;
+            return observed == ErrorCode.None ? ErrorCode.Network : observed;
+        }
+
+        /// <summary>Maps a raw WinHTTP error; cancellation and internal timeouts win over the error code.</summary>
+        private static ErrorCode MapTransportError(AbortState abort, CancellationToken ct, Stopwatch stopwatch,
+            int totalTimeoutMs, int lastError)
+        {
+            if (abort.UserCanceled)
+                throw new OperationCanceledException(ct);
+            if (abort.TimedOut || lastError == ErrorWinHttpTimeout)
+                return ErrorCode.Timeout;
+            if (stopwatch.ElapsedMilliseconds >= totalTimeoutMs)
+                return ErrorCode.Timeout;
+            return ErrorCode.Network;
+        }
+
+        private static byte[] ReadBody(IntPtr hRequest, AbortState abort, CancellationToken ct,
+            Stopwatch stopwatch, int totalTimeoutMs, out ErrorCode error)
+        {
+            error = ErrorCode.None;
+            using (var buffer = new MemoryStream())
+            {
+                byte[] chunk = new byte[16384];
+                while (true)
+                {
+                    int read;
+                    if (!WinHttpReadData(hRequest, chunk, chunk.Length, out read))
+                    {
+                        error = MapTransportError(abort, ct, stopwatch, totalTimeoutMs, LastError());
+                        return new byte[0];
+                    }
+                    if (read <= 0) break;
+                    buffer.Write(chunk, 0, read);
+                }
+                return buffer.ToArray();
+            }
+        }
+
+        private static void EnableDecompression(IntPtr hRequest)
+        {
+            int flags = DecompressionGzipAndDeflate;
+            // Optional: an older proxy stack may reject it, in which case bytes stay compressed.
+            WinHttpSetOption(hRequest, OptionDecompression, ref flags, sizeof(int));
+        }
+
+        private static string BuildHeaders(string contentType, byte[] body, IDictionary<string, string> headers)
+        {
+            var sb = new StringBuilder();
+            sb.Append("Accept-Encoding: gzip, deflate\r\n");
+
+            bool hasContentType = false;
+            if (headers != null)
+            {
+                foreach (KeyValuePair<string, string> header in headers)
+                {
+                    if (string.IsNullOrEmpty(header.Key) || string.IsNullOrEmpty(header.Value)) continue;
+                    if (string.Equals(header.Key, "Accept-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(header.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))
+                        hasContentType = true;
+                    sb.Append(header.Key).Append(": ").Append(header.Value).Append("\r\n");
+                }
+            }
+
+            if (!hasContentType && !string.IsNullOrEmpty(contentType) && body != null)
+                sb.Append("Content-Type: ").Append(contentType).Append("\r\n");
+
+            return sb.ToString();
+        }
+
+        private static int QueryStatusCode(IntPtr hRequest)
+        {
+            int value = 0;
+            int length = sizeof(int);
+            bool ok = WinHttpQueryHeadersInt(hRequest, QueryInfoStatusCode | QueryFlagNumber, null,
+                ref value, ref length, IntPtr.Zero);
+            return ok ? value : 0;
+        }
+
+        private static string QueryContentType(IntPtr hRequest)
+        {
+            byte[] buffer = new byte[2048];
+            int length = buffer.Length;
+            if (!WinHttpQueryHeadersBytes(hRequest, QueryInfoContentType, null, buffer, ref length, IntPtr.Zero))
+                return "";
+            if (length <= 0) return "";
+            int usable = Math.Min(length, buffer.Length);
+            string text = Encoding.Unicode.GetString(buffer, 0, usable);
+            int nul = text.IndexOf('\0');
+            if (nul >= 0) text = text.Substring(0, nul);
+            return text.Trim();
+        }
+
+        private static int LastError()
+        {
+            return Marshal.GetLastWin32Error();
+        }
+
+        private static void CancelQuietly(CancellationTokenSource cts)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (AggregateException) { }
+        }
+
+        private static bool TryParseHttpUri(string url, out Uri uri)
+        {
+            uri = null;
+            if (string.IsNullOrEmpty(url)) return false;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            return uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps;
+        }
+
+        private static string PathOf(Uri uri)
+        {
+            string path = uri.PathAndQuery;
+            if (string.IsNullOrEmpty(path)) return "/";
+            if (path[0] != '/') return "/" + path;
+            return path;
+        }
+
+        private IntPtr EnsureSession()
+        {
+            lock (_sessionLock)
+            {
+                if (_disposed) throw new ObjectDisposedException("WinHttpTransport");
+                if (_session != IntPtr.Zero) return _session;
+
+                // Automatic proxy picks up WinINET/WinHTTP configuration; fall back on old systems.
+                _session = WinHttpOpen(BrowserUserAgent, AccessTypeAutomaticProxy, null, null, 0);
+                if (_session == IntPtr.Zero)
+                    _session = WinHttpOpen(BrowserUserAgent, AccessTypeDefaultProxy, null, null, 0);
+                if (_session == IntPtr.Zero)
+                    throw new InvalidOperationException("WinHttpOpen failed: " + LastError());
+
+                return _session;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_sessionLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (_session != IntPtr.Zero)
+                {
+                    WinHttpCloseHandle(_session);
+                    _session = IntPtr.Zero;
+                }
+            }
+        }
+
+        private sealed class AbortState
+        {
+            public volatile bool UserCanceled;
+            public volatile bool TimedOut;
+        }
+
+        /// <summary>Closes a request handle at most once, even when a timer and a caller race.</summary>
+        private sealed class RequestHandle
+        {
+            private readonly object _sync = new object();
+            private IntPtr _handle;
+            private bool _closed;
+
+            public void Set(IntPtr handle)
+            {
+                bool closeNow;
+                lock (_sync)
+                {
+                    if (_closed) closeNow = true;
+                    else { _handle = handle; closeNow = false; }
+                }
+                if (closeNow && handle != IntPtr.Zero)
+                    WinHttpCloseHandle(handle);
+            }
+
+            public void Close()
+            {
+                IntPtr handle;
+                lock (_sync)
+                {
+                    if (_closed) return;
+                    _closed = true;
+                    handle = _handle;
+                    _handle = IntPtr.Zero;
+                }
+                if (handle != IntPtr.Zero)
+                    WinHttpCloseHandle(handle);
+            }
+        }
+
+        [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr WinHttpOpen(string userAgent, int accessType, string proxyName,
+            string proxyBypass, int flags);
+
+        [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr WinHttpConnect(IntPtr session, string serverName, int serverPort, int reserved);
+
+        [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr WinHttpOpenRequest(IntPtr connect, string verb, string objectName,
+            string version, string referrer, IntPtr acceptTypes, int flags);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpSetTimeouts(IntPtr handle, int resolveTimeout, int connectTimeout,
+            int sendTimeout, int receiveTimeout);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpSetOption(IntPtr handle, int option, ref int buffer, int bufferLength);
+
+        [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool WinHttpAddRequestHeaders(IntPtr request, string headers, int headersLength,
+            int modifiers);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpSendRequest(IntPtr request, IntPtr headers, int headersLength,
+            byte[] optional, int optionalLength, int totalLength, IntPtr context);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpReceiveResponse(IntPtr request, IntPtr reserved);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpReadData(IntPtr request, byte[] buffer, int bytesToRead, out int bytesRead);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpCloseHandle(IntPtr handle);
+
+        [DllImport("winhttp.dll", SetLastError = true, EntryPoint = "WinHttpQueryHeaders",
+            CharSet = CharSet.Unicode)]
+        private static extern bool WinHttpQueryHeadersInt(IntPtr request, int infoLevel, string name,
+            ref int buffer, ref int bufferLength, IntPtr index);
+
+        [DllImport("winhttp.dll", SetLastError = true, EntryPoint = "WinHttpQueryHeaders",
+            CharSet = CharSet.Unicode)]
+        private static extern bool WinHttpQueryHeadersBytes(IntPtr request, int infoLevel, string name,
+            byte[] buffer, ref int bufferLength, IntPtr index);
+    }
+}
