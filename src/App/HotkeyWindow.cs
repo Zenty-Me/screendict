@@ -22,13 +22,22 @@ namespace ScreenDict.App
         private const int WmHotkey = 0x0312;
         private const int WmCancelRequest = 0x8000 + 0x21;
         private const int WmRunUi = 0x8000 + 0x22;
+        private const int WmEndEscSwallow = 0x8000 + 0x23;
         private const int WmMciNotify = 0x03B9;
 
         private const int WhKeyboardLl = 13;
         private const int HcAction = 0;
         private const int VkEscape = 0x1B;
         private const int WmKeyDown = 0x0100;
+        private const int WmKeyUp = 0x0101;
         private const int WmSysKeyDown = 0x0104;
+        private const int WmSysKeyUp = 0x0105;
+        private const int VkShift = 0x10;
+        private const int VkControl = 0x11;
+        private const int VkMenu = 0x12;
+        private const int VkLWin = 0x5B;
+        private const int VkRWin = 0x5C;
+        private const int EscSwallowTimeoutMs = 800;
 
         private static IntPtr _hookHandle;
         private static HookProc _hookProc;
@@ -36,10 +45,17 @@ namespace ScreenDict.App
 
         private readonly List<int> _registered = new List<int>();
         private readonly Queue<Action> _uiQueue = new Queue<Action>();
+        private readonly Timer _escTimer;
+        private bool _cancelArmed;
+        private bool _swallowingEsc;
         private bool _disposed;
 
         public HotkeyWindow()
         {
+            _escTimer = new Timer();
+            _escTimer.Interval = EscSwallowTimeoutMs;
+            _escTimer.Tick += OnEscSwallowTimeout;
+
             var cp = new CreateParams();
             cp.Caption = "ScreenDict.Message";
             cp.X = 0;
@@ -52,7 +68,7 @@ namespace ScreenDict.App
 
         public event Action<int> HotkeyPressed;
         public event Action CancelRequested;
-        public event Action MciDone;
+        public event Action<int, int> MciNotified;
 
         public int LastError { get; private set; }
 
@@ -79,18 +95,24 @@ namespace ScreenDict.App
         /// <summary>Swallows Escape while a lookup is in flight so Esc cancels before the popup paints.</summary>
         public void ArmCancel()
         {
+            if (_disposed) return;
+            _escTimer.Stop();
+            _swallowingEsc = false;
+            _cancelArmed = true;
             if (_hookHandle != IntPtr.Zero) return;
             _hookOwner = this;
             if (_hookProc == null) _hookProc = HookCallback;
             _hookHandle = NativeMethods.SetWindowsHookEx(WhKeyboardLl, _hookProc, NativeMethods.GetModuleHandle(null), 0);
         }
 
+        /// <summary>
+        /// Stops intercepting Esc. While a pressed Esc is still being swallowed (the KEYUP has not
+        /// arrived yet) the hook stays installed so the release is not leaked into the app below.
+        /// </summary>
         public void DisarmCancel()
         {
-            if (_hookHandle == IntPtr.Zero) return;
-            NativeMethods.UnhookWindowsHookEx(_hookHandle);
-            _hookHandle = IntPtr.Zero;
-            _hookOwner = null;
+            _cancelArmed = false;
+            if (!_swallowingEsc) Unhook();
         }
 
         /// <summary>Marshals a callback onto the UI thread (this window lives there).</summary>
@@ -119,9 +141,14 @@ namespace ScreenDict.App
                     Action cancel = CancelRequested;
                     if (cancel != null) cancel();
                     return;
+                case WmEndEscSwallow:
+                    _escTimer.Stop();
+                    _swallowingEsc = false;
+                    Unhook();
+                    return;
                 case WmMciNotify:
-                    Action done = MciDone;
-                    if (done != null) done();
+                    Action<int, int> notified = MciNotified;
+                    if (notified != null) notified(m.WParam.ToInt32(), m.LParam.ToInt32());
                     return;
                 case WmRunUi:
                     DrainUiQueue();
@@ -147,20 +174,68 @@ namespace ScreenDict.App
 
         private static IntPtr HookCallback(int code, IntPtr wParam, IntPtr lParam)
         {
-            if (code == HcAction && (wParam == (IntPtr)WmKeyDown || wParam == (IntPtr)WmSysKeyDown))
+            if (code != HcAction) return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+
+            HotkeyWindow owner = _hookOwner;
+            if (owner == null || owner.Handle == IntPtr.Zero) return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+
+            // Every non-Esc key goes straight through.
+            if (Marshal.ReadInt32(lParam) != VkEscape) return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+
+            int message = wParam.ToInt32();
+            bool down = message == WmKeyDown || message == WmSysKeyDown;
+            bool up = message == WmKeyUp || message == WmSysKeyUp;
+            if (!down && !up) return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+
+            if (down)
             {
-                int vk = Marshal.ReadInt32(lParam);
-                if (vk == VkEscape)
-                {
-                    HotkeyWindow owner = _hookOwner;
-                    if (owner != null && owner.Handle != IntPtr.Zero)
-                    {
-                        NativeMethods.PostMessage(owner.Handle, WmCancelRequest, IntPtr.Zero, IntPtr.Zero);
-                        return (IntPtr)1;
-                    }
-                }
+                // Already swallowing the first press: eat the auto-repeats too.
+                if (owner._swallowingEsc) return (IntPtr)1;
+                if (!owner._cancelArmed) return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+                // Ctrl+Shift+Esc (Task Manager) and similar chords belong to the system.
+                if (ModifierDown()) return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+
+                owner._swallowingEsc = true;
+                owner._cancelArmed = false;
+                owner._escTimer.Stop();
+                owner._escTimer.Start();
+                NativeMethods.PostMessage(owner.Handle, WmCancelRequest, IntPtr.Zero, IntPtr.Zero);
+                return (IntPtr)1;
+            }
+
+            // KEYUP: swallow the release that belongs to an Esc we already ate.
+            if (owner._swallowingEsc)
+            {
+                NativeMethods.PostMessage(owner.Handle, WmEndEscSwallow, IntPtr.Zero, IntPtr.Zero);
+                return (IntPtr)1;
             }
             return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+        }
+
+        private static bool ModifierDown()
+        {
+            return IsDown(VkControl) || IsDown(VkMenu) || IsDown(VkShift) || IsDown(VkLWin) || IsDown(VkRWin);
+        }
+
+        private static bool IsDown(int virtualKey)
+        {
+            return (NativeMethods.GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+        }
+
+        /// <summary>Safety net for the rare lost KEYUP that would otherwise leave the hook armed.</summary>
+        private void OnEscSwallowTimeout(object sender, EventArgs e)
+        {
+            _escTimer.Stop();
+            _swallowingEsc = false;
+            Unhook();
+        }
+
+        private static void Unhook()
+        {
+            if (_hookHandle == IntPtr.Zero) return;
+            NativeMethods.UnhookWindowsHookEx(_hookHandle);
+            _hookHandle = IntPtr.Zero;
+            _hookOwner = null;
         }
 
         public void Dispose()
@@ -168,7 +243,11 @@ namespace ScreenDict.App
             if (_disposed) return;
             _disposed = true;
 
-            DisarmCancel();
+            _escTimer.Stop();
+            _escTimer.Dispose();
+            _cancelArmed = false;
+            _swallowingEsc = false;
+            Unhook();
             UnregisterAll();
 
             if (Handle != IntPtr.Zero) DestroyHandle();
@@ -193,6 +272,9 @@ namespace ScreenDict.App
 
             [DllImport("user32.dll")]
             public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+
+            [DllImport("user32.dll")]
+            public static extern short GetAsyncKeyState(int virtualKey);
 
             [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
             public static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);

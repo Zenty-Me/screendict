@@ -47,7 +47,10 @@ namespace ScreenDict.App
             _disposed = true;
             try { _queue.CompleteAdding(); }
             catch (ObjectDisposedException) { }
-            if (_thread.IsAlive) _thread.Join(5000);
+
+            // No timeout: every queued save/grade must reach disk before the process exits.
+            // Joining from the worker itself would deadlock, so only wait from other threads.
+            if (!ReferenceEquals(Thread.CurrentThread, _thread) && _thread.IsAlive) _thread.Join();
         }
     }
 }

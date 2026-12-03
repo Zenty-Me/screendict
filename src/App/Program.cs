@@ -27,6 +27,7 @@ namespace ScreenDict.App
 
                 EventWaitHandle ready = OpenEvent(options.ReadyEventName);
                 EventWaitHandle exit = OpenEvent(options.ExitEventName);
+                EventWaitHandle review = OpenEvent(options.ReviewEventName);
                 TrayContext context = null;
                 EventHandler onIdle = null;
                 try
@@ -43,6 +44,7 @@ namespace ScreenDict.App
                     };
                     Application.Idle += onIdle;
                     if (exit != null) context.WatchExit(exit);
+                    if (review != null) context.WatchReview(review);
                     Application.Run(context);
                 }
                 catch (Exception ex)
@@ -55,6 +57,7 @@ namespace ScreenDict.App
                     if (context != null) context.Shutdown();
                     if (ready != null) ready.Dispose();
                     if (exit != null) exit.Dispose();
+                    if (review != null) review.Dispose();
                     try { mutex.ReleaseMutex(); }
                     catch (ApplicationException) { /* not owned anymore */ }
                 }
@@ -86,6 +89,7 @@ namespace ScreenDict.App
         public string DataDir { get; private set; }
         public string ReadyEventName { get; private set; }
         public string ExitEventName { get; private set; }
+        public string ReviewEventName { get; private set; }
 
         public static AppOptions Parse(string[] args)
         {
@@ -109,6 +113,9 @@ namespace ScreenDict.App
                         break;
                     case "--exit-event":
                         options.ExitEventName = NextValue(args, ref i);
+                        break;
+                    case "--review-event":
+                        options.ReviewEventName = NextValue(args, ref i);
                         break;
                 }
             }

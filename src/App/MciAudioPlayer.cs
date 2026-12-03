@@ -14,6 +14,7 @@ namespace ScreenDict.App
         private readonly object _gate = new object();
         private readonly IntPtr _notifyWindow;
         private string _alias;
+        private uint _deviceId;
         private int _sequence;
         private bool _disposed;
 
@@ -34,6 +35,7 @@ namespace ScreenDict.App
                 {
                     if (Send("open \"" + path + "\" type mpegvideo alias " + alias, IntPtr.Zero) != 0) return false;
                     _alias = alias;
+                    _deviceId = NativeMethods.MciGetDeviceId(alias);
                     if (Send("play " + alias + " notify", _notifyWindow) != 0)
                     {
                         CloseCore();
@@ -55,6 +57,24 @@ namespace ScreenDict.App
             lock (_gate) CloseCore();
         }
 
+        /// <summary>
+        /// Handles MM_MCINOTIFY. A late notification of a superseded alias must never close the
+        /// alias that plays now. The device ID cannot tell them apart: every alias of the shared
+        /// MPEGVideo device reports the same ID. The status can: replacing an alias posts ABORTED
+        /// for it at the moment the next one starts, while only a real end reports SUCCESSFUL.
+        /// </summary>
+        public void HandleNotify(int status, int deviceId)
+        {
+            lock (_gate)
+            {
+                if (_disposed) return;
+                if (_alias == null || _deviceId == 0) return;
+                if (unchecked((uint)deviceId) != _deviceId) return;
+                if (status != NotifySuccessful) return;
+                CloseCore();
+            }
+        }
+
         public void Dispose()
         {
             lock (_gate)
@@ -66,12 +86,15 @@ namespace ScreenDict.App
 
         private void CloseCore()
         {
+            _deviceId = 0;
             if (_alias == null) return;
             string alias = _alias;
             _alias = null;
             try { Send("close " + alias, IntPtr.Zero); }
             catch (Exception) { }
         }
+
+        private const int NotifySuccessful = 1;
 
         private static int Send(string command, IntPtr callbackWindow)
         {
@@ -80,8 +103,12 @@ namespace ScreenDict.App
 
         private static class NativeMethods
         {
-            [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+            // winmm exports the ANSI/Unicode names explicitly: only mciSendStringW exists.
+            [DllImport("winmm.dll", EntryPoint = "mciSendStringW", CharSet = CharSet.Unicode)]
             public static extern int MciSendString(string command, StringBuilder returnValue, int returnLength, IntPtr callbackWindow);
+
+            [DllImport("winmm.dll", EntryPoint = "mciGetDeviceIDW", CharSet = CharSet.Unicode)]
+            public static extern uint MciGetDeviceId(string device);
         }
     }
 }

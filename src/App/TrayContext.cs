@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -47,10 +49,17 @@ namespace ScreenDict.App
 
         private ScreenFrame _frame;
         private CancellationTokenSource _activeCts;
+        private readonly List<CancellationTokenSource> _supersededCts = new List<CancellationTokenSource>();
+        private readonly ManualResetEvent _shutdownSignal = new ManualResetEvent(false);
         private CancellationTokenSource _audioCts;
         private PendingPaint _pending;
         private bool _menuBuilt;
         private string _currentRawContext = "";
+
+        private bool _replacingSelection;
+        private bool _mainHotkeyRegistered;
+        private IntPtr _selectionSourceWindow;
+        private double _captureMs;
 
         private bool _vocabReadOnly;
         private bool _settingsReadOnly;
@@ -79,7 +88,7 @@ namespace ScreenDict.App
             _hotkey = new HotkeyWindow();
             _hotkey.HotkeyPressed += OnHotkeyPressed;
             _hotkey.CancelRequested += OnCancelRequested;
-            _hotkey.MciDone += OnMciNotify;
+            _hotkey.MciNotified += OnMciNotify;
             _mci = new MciAudioPlayer(_hotkey.Handle);
 
             _tray = BuildTray();
@@ -93,8 +102,10 @@ namespace ScreenDict.App
             if (exitEvent == null) return;
             var thread = new Thread(delegate()
             {
-                try { exitEvent.WaitOne(); }
+                int signalled;
+                try { signalled = WaitHandle.WaitAny(new WaitHandle[] { _shutdownSignal, exitEvent }); }
                 catch (Exception) { return; }
+                if (signalled != 1) return;
                 if (_shuttingDown) return;
                 _hotkey.Post(Shutdown);
             });
@@ -103,10 +114,34 @@ namespace ScreenDict.App
             thread.Start();
         }
 
+        /// <summary>Bench hook: every set of the review event opens the review window.</summary>
+        public void WatchReview(EventWaitHandle reviewEvent)
+        {
+            if (reviewEvent == null) return;
+            var thread = new Thread(delegate()
+            {
+                while (true)
+                {
+                    int signalled;
+                    try { signalled = WaitHandle.WaitAny(new WaitHandle[] { _shutdownSignal, reviewEvent }); }
+                    catch (Exception) { return; }
+                    if (signalled != 1) return;
+                    try { reviewEvent.Reset(); }
+                    catch (Exception) { return; }
+                    if (_shuttingDown) return;
+                    _hotkey.Post(ShowReview);
+                }
+            });
+            thread.IsBackground = true;
+            thread.Name = "ScreenDict.ReviewWatch";
+            thread.Start();
+        }
+
         public void NotifyReady(EventWaitHandle readyEvent)
         {
             if (_shuttingDown) return;
-            if (readyEvent != null)
+            // A taken hotkey must not look like a working one to the startup probe.
+            if (_mainHotkeyRegistered && readyEvent != null)
             {
                 try { readyEvent.Set(); }
                 catch (Exception) { }
@@ -144,6 +179,8 @@ namespace ScreenDict.App
             if (_shuttingDown) return;
             _shuttingDown = true;
             _generation++;
+            try { _shutdownSignal.Set(); }
+            catch (Exception) { }
 
             CancelActiveLookup();
             try { if (_selection != null && _selection.IsSelecting) _selection.CancelSelection(); }
@@ -181,6 +218,7 @@ namespace ScreenDict.App
             }
             try { _hotkey.Dispose(); } catch (Exception) { }
 
+            try { _shutdownSignal.Dispose(); } catch (Exception) { }
             try { ExitThread(); } catch (Exception) { }
         }
 
@@ -256,7 +294,8 @@ namespace ScreenDict.App
             int modifiers = _settings.HotkeyModifiers;
             int virtualKey = _settings.HotkeyVk;
 
-            if (!_hotkey.TryRegister(HotkeyMainId, modifiers, virtualKey))
+            _mainHotkeyRegistered = _hotkey.TryRegister(HotkeyMainId, modifiers, virtualKey);
+            if (!_mainHotkeyRegistered)
             {
                 int error = _hotkey.LastError;
                 if (error == HotkeyWindow.ErrorHotkeyTaken)
@@ -307,6 +346,7 @@ namespace ScreenDict.App
             if ((modifiers & HotkeyWindow.ModShift) == 0)
                 _hotkey.TryRegister(HotkeyForceSentenceId, modifiers | HotkeyWindow.ModShift, virtualKey);
 
+            _mainHotkeyRegistered = true;
             UpdateHotkeyCaption();
             if (!_settingsReadOnly)
             {
@@ -359,13 +399,28 @@ namespace ScreenDict.App
 
         private void BeginSelection(bool forceSentence)
         {
+            // Item 8: capture timing starts at hotkey handling, not at the screen grab.
+            long captureStart = Stopwatch.GetTimestamp();
+            // Item 6: remember which window the user was looking at before our overlay covers it.
+            SampleSourceWindow();
+
             _generation++;
             int gen = _generation;
-            CancelActiveLookup();
+            // Item 5: an in-flight request for the same word must survive, so the old generation is
+            // only superseded here; the coordinator is asked to cancel it once OCR has a key.
+            SupersedeActiveLookup();
+
             bool hadOverlay = false;
             try
             {
-                if (_selection != null && _selection.IsSelecting) { _selection.CancelSelection(); hadOverlay = true; }
+                if (_selection != null && _selection.IsSelecting)
+                {
+                    // Item 4: cancelling the old overlay must not bump _generation and abort this round.
+                    _replacingSelection = true;
+                    try { _selection.CancelSelection(); }
+                    finally { _replacingSelection = false; }
+                    hadOverlay = true;
+                }
             }
             catch (Exception) { }
             ReleaseFrame();
@@ -383,16 +438,19 @@ namespace ScreenDict.App
             try { frame = VirtualScreenCapture.CaptureVirtualScreen(); }
             catch (Exception ex)
             {
+                CancelSupersededLookups(true);
                 ShowBalloon("截屏失败: " + ex.Message);
                 return;
             }
             if (frame == null)
             {
+                CancelSupersededLookups(true);
                 ShowBalloon("截屏失败");
                 return;
             }
 
             _frame = frame;
+            _captureMs = TimingLog.ElapsedMs(captureStart, Stopwatch.GetTimestamp());
             SelectionForm form = EnsureSelectionForm();
             try
             {
@@ -406,11 +464,37 @@ namespace ScreenDict.App
             }
         }
 
+        /// <summary>
+        /// Samples the foreground window as the popup's source. A repeated hotkey fires while one of
+        /// our own windows is in front, which must keep the previously sampled foreign window.
+        /// </summary>
+        private void SampleSourceWindow()
+        {
+            IntPtr foreground = NativeMethods.GetForegroundWindow();
+            if (foreground == IntPtr.Zero) { _selectionSourceWindow = IntPtr.Zero; return; }
+            if (!IsOwnWindow(foreground)) { _selectionSourceWindow = foreground; return; }
+            // Our overlay and popup never own the foreground; only the review window can. A previous
+            // round's window is stale by then, so no source check applies (0 = unchecked).
+            if (_popup == null || _popup.Handle != foreground) _selectionSourceWindow = IntPtr.Zero;
+        }
+
+        private bool IsOwnWindow(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return false;
+            if (_selection != null && _selection.Handle == handle) return true;
+            if (_popup != null && _popup.Handle == handle) return true;
+            if (_review != null && _review.Handle == handle) return true;
+            if (_hotkey != null && _hotkey.Handle == handle) return true;
+            return false;
+        }
+
         private void OnSelectionCancelled(object sender, EventArgs e)
         {
             if (_shuttingDown) return;
+            if (_replacingSelection) return; // the new round owns this cancellation
             _generation++;
             ReleaseFrame();
+            CancelActiveLookup();
         }
 
         private void OnSelectionCompleted(object sender, SelectionCompletedEventArgs e)
@@ -422,7 +506,7 @@ namespace ScreenDict.App
             _frame = null;
             if (frame == null) return;
 
-            double captureMs = frame.CaptureMs;
+            double captureMs = _captureMs;
             Bitmap crop;
             try { crop = VirtualScreenCapture.CropPhysical(frame, e.PhysicalRect); }
             catch (Exception) { crop = null; }
@@ -433,13 +517,14 @@ namespace ScreenDict.App
             var cts = new CancellationTokenSource();
             _activeCts = cts;
             _hotkey.ArmCancel();
-            RunPipeline(generation, crop, cts, captureMs, e.ConfirmTimestamp, e.ForceSentence, e.PhysicalRect);
+            RunPipeline(generation, crop, cts, captureMs, e.ConfirmTimestamp, e.ForceSentence, e.PhysicalRect,
+                _selectionSourceWindow);
         }
 
         // ---------------------------------------------------------------- pipeline
 
         private async void RunPipeline(int generation, Bitmap crop, CancellationTokenSource cts,
-            double captureMs, long confirmTimestamp, bool forceSentence, Rectangle anchor)
+            double captureMs, long confirmTimestamp, bool forceSentence, Rectangle anchor, IntPtr sourceWindow)
         {
             CancellationToken ct = cts.Token;
             double ocrMs = 0;
@@ -462,7 +547,12 @@ namespace ScreenDict.App
                     ocrMs = TimingLog.ElapsedMs(ocrStart, Stopwatch.GetTimestamp());
                 }
             }
-            catch (OperationCanceledException) { DropResult(generation); return; }
+            catch (OperationCanceledException)
+            {
+                if (generation == _generation) CancelSupersededLookups(true);
+                DropResult(generation);
+                return;
+            }
             catch (Exception) { ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable }; }
             finally
             {
@@ -477,6 +567,8 @@ namespace ScreenDict.App
             string rawText = ocr.Value ?? "";
             if (ocr.Error != ErrorCode.None || string.IsNullOrWhiteSpace(rawText))
             {
+                // No key from OCR: nothing can be handed over, so the old attempts are dropped.
+                CancelSupersededLookups(true);
                 ErrorCode ocrError = ocr.Error == ErrorCode.None ? ErrorCode.OcrEmpty : ocr.Error;
                 if (ocrError == ErrorCode.OcrUnavailable && !_ocrUnavailableNotified)
                 {
@@ -495,7 +587,7 @@ namespace ScreenDict.App
                     Ok = false,
                     Error = ocrError
                 };
-                ShowResult(generation, ocrRecord, ocrError, rawText, null, null, anchor, false, confirmTimestamp);
+                ShowResult(generation, ocrRecord, ocrError, rawText, null, null, anchor, false, confirmTimestamp, sourceWindow);
                 return;
             }
 
@@ -507,11 +599,26 @@ namespace ScreenDict.App
             WordEntry entry = null;
             string sentence = null;
 
+            Task<LookupResult<string>> sentenceTask = null;
+            Task<LookupResult<WordEntry>> wordTask = null;
             try
             {
-                if (isSentence)
+                LookupCoordinator coordinator = EnsureCoordinator();
+                // Starting the new request joins the same-key flight (subscribers 1 -> 2) or
+                // cancels the old one for a different key, before the old token is cancelled.
+                if (isSentence) sentenceTask = coordinator.TranslateSentenceAsync(rawText, ct);
+                else wordTask = coordinator.LookupWordAsync(rawText, ct);
+            }
+            catch (Exception) { error = ErrorCode.Network; }
+
+            // The hand-over is done: the superseded generations may now stop waiting.
+            CancelSupersededLookups(false);
+
+            try
+            {
+                if (sentenceTask != null)
                 {
-                    LookupResult<string> result = await EnsureCoordinator().TranslateSentenceAsync(rawText, ct);
+                    LookupResult<string> result = await sentenceTask;
                     if (result != null)
                     {
                         error = result.Error;
@@ -522,9 +629,9 @@ namespace ScreenDict.App
                     }
                     else error = ErrorCode.Parse;
                 }
-                else
+                else if (wordTask != null)
                 {
-                    LookupResult<WordEntry> result = await EnsureCoordinator().LookupWordAsync(rawText, ct);
+                    LookupResult<WordEntry> result = await wordTask;
                     if (result != null)
                     {
                         error = result.Error;
@@ -535,6 +642,7 @@ namespace ScreenDict.App
                     }
                     else error = ErrorCode.Parse;
                 }
+                else error = ErrorCode.Network;
             }
             catch (OperationCanceledException) { DropResult(generation); return; }
             catch (Exception) { error = ErrorCode.Network; }
@@ -563,7 +671,7 @@ namespace ScreenDict.App
                 Error = error
             };
 
-            ShowResult(generation, record, error, rawText, entry, sentence, anchor, isSentence, confirmTimestamp);
+            ShowResult(generation, record, error, rawText, entry, sentence, anchor, isSentence, confirmTimestamp, sourceWindow);
         }
 
         // A round that ends without a card must not leave the pre-show Esc hook installed.
@@ -573,7 +681,8 @@ namespace ScreenDict.App
         }
 
         private void ShowResult(int generation, TimingRecord record, ErrorCode error, string rawText,
-            WordEntry entry, string sentence, Rectangle anchor, bool isSentence, long confirmTimestamp)
+            WordEntry entry, string sentence, Rectangle anchor, bool isSentence, long confirmTimestamp,
+            IntPtr sourceWindow)
         {
             PopupForm popup = EnsurePopupForm();
 
@@ -591,18 +700,18 @@ namespace ScreenDict.App
             {
                 if (error != ErrorCode.None)
                 {
-                    popup.ShowError(error, FormatError(error), _currentRawContext, anchor);
+                    popup.ShowError(error, FormatError(error), _currentRawContext, anchor, sourceWindow);
                 }
                 else if (isSentence)
                 {
-                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source);
+                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source, sourceWindow);
                 }
                 else
                 {
                     bool alreadySaved = false;
                     try { alreadySaved = _store.Get(entry.Word) != null; }
                     catch (Exception) { }
-                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source);
+                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source, sourceWindow);
                 }
             }
             catch (Exception ex)
@@ -610,6 +719,9 @@ namespace ScreenDict.App
                 _pending = null;
                 CrashLog.Write(_dataDir, ex);
             }
+
+            // The popup drops the result when the user moved to another window meanwhile.
+            if (!popup.Visible) _pending = null;
         }
 
         private void OnFirstResultPainted(object sender, long paintedTimestamp)
@@ -647,6 +759,9 @@ namespace ScreenDict.App
 
             string key = TextRules.NormalizeWordKey(entry.Word);
             if (string.IsNullOrEmpty(key)) key = entry.Word;
+            // A receipt that arrives after another lookup must not paint that newer card.
+            int savedGeneration = _generation;
+            string savedKey = key;
 
             var item = new VocabItem
             {
@@ -664,8 +779,7 @@ namespace ScreenDict.App
                     _hotkey.Post(delegate
                     {
                         if (_shuttingDown) return;
-                        PopupForm current = _popup;
-                        if (current != null) current.SetSavedState(true);
+                        if (IsPopupShowingWord(savedKey, savedGeneration)) _popup.SetSavedState(true);
                         RefreshDue();
                     });
                 }
@@ -674,27 +788,42 @@ namespace ScreenDict.App
                     string message = ex.Message;
                     _hotkey.Post(delegate
                     {
-                        PopupForm current = _popup;
-                        if (current != null) current.SetStatusMessage("保存失败: " + message);
+                        if (_shuttingDown) return;
+                        if (IsPopupShowingWord(savedKey, savedGeneration)) _popup.SetStatusMessage("保存失败: " + message);
                     });
                 }
             });
         }
 
+        /// <summary>True only while the popup still shows the same word in the same generation.</summary>
+        private bool IsPopupShowingWord(string key, int generation)
+        {
+            PopupForm current = _popup;
+            if (current == null || !current.Visible || generation != _generation) return false;
+            if (string.IsNullOrEmpty(key)) return false;
+            WordEntry word = current.CurrentWord;
+            if (word == null) return false;
+            return string.Equals(TextRules.NormalizeWordKey(word.Word), key, StringComparison.Ordinal);
+        }
+
         private void OnPopupAudioRequested(object sender, EventArgs e)
         {
             WordEntry entry = _popup != null ? _popup.CurrentWord : null;
-            PlayAudio(entry != null ? entry.Word : null);
+            if (entry == null) return;
+            // Bind the status to the card that asked for the audio.
+            PlayAudio(entry.Word, false, _generation);
         }
 
         private void OnReviewAudioRequested(object sender, string word)
         {
-            PlayAudio(word);
+            PlayAudio(word, true, 0);
         }
 
-        private void PlayAudio(string word)
+        private void PlayAudio(string word, bool fromReview, int generation)
         {
             if (_shuttingDown || string.IsNullOrEmpty(word)) return;
+            string key = TextRules.NormalizeWordKey(word);
+            if (string.IsNullOrEmpty(key)) key = word;
 
             CancelAudio();
             var cts = new CancellationTokenSource();
@@ -711,7 +840,7 @@ namespace ScreenDict.App
                     LookupResult<string> result = await provider.FetchAsync(word, us, ct);
                     if (result == null || result.Error != ErrorCode.None || string.IsNullOrEmpty(result.Value))
                     {
-                        PostAudioStatus("发音暂不可用");
+                        PostAudioStatus("发音暂不可用", fromReview, generation, key);
                         return;
                     }
                     if (ct.IsCancellationRequested) return;
@@ -720,23 +849,27 @@ namespace ScreenDict.App
                     _hotkey.Post(delegate
                     {
                         if (_shuttingDown || ct.IsCancellationRequested) return;
-                        if (!player.Play(path)) PostAudioStatus("发音暂不可用");
+                        if (!player.Play(path)) PostAudioStatus("发音暂不可用", fromReview, generation, key);
                     });
                 }
                 catch (Exception)
                 {
-                    PostAudioStatus("发音暂不可用");
+                    PostAudioStatus("发音暂不可用", fromReview, generation, key);
                 }
             });
         }
 
-        private void PostAudioStatus(string message)
+        private void PostAudioStatus(string message, bool fromReview, int generation, string key)
         {
             _hotkey.Post(delegate
             {
                 if (_shuttingDown) return;
-                if (_popup != null && _popup.Visible) _popup.SetStatusMessage(message);
-                if (_review != null && _review.Visible) _review.SetAudioStatus(message);
+                if (fromReview)
+                {
+                    if (_review != null && _review.Visible) _review.SetAudioStatus(message);
+                    return;
+                }
+                if (IsPopupShowingWord(key, generation)) _popup.SetStatusMessage(message);
             });
         }
 
@@ -749,9 +882,9 @@ namespace ScreenDict.App
             catch (Exception) { }
         }
 
-        private void OnMciNotify()
+        private void OnMciNotify(int status, int deviceId)
         {
-            try { _mci.Close(); }
+            try { _mci.HandleNotify(status, deviceId); }
             catch (Exception) { }
         }
 
@@ -949,8 +1082,43 @@ namespace ScreenDict.App
                 try { cts.Cancel(); }
                 catch (Exception) { }
             }
+            CancelSupersededLookups(true);
             try { _hotkey.DisarmCancel(); }
             catch (Exception) { }
+        }
+
+        /// <summary>
+        /// Hands the in-flight request of the previous round over without cancelling it yet: the
+        /// coordinator can still attach the new lookup to the same flight while OCR runs.
+        /// </summary>
+        private void SupersedeActiveLookup()
+        {
+            CancellationTokenSource cts = _activeCts;
+            _activeCts = null;
+            _pending = null;
+            if (cts != null) _supersededCts.Add(cts);
+            try { _hotkey.DisarmCancel(); }
+            catch (Exception) { }
+        }
+
+        /// <summary>
+        /// Cancels the tokens of superseded rounds. With <paramref name="cancelCoordinator"/> false the
+        /// coordinator keeps running: the current round already joined (or replaced) the flight.
+        /// </summary>
+        private void CancelSupersededLookups(bool cancelCoordinator)
+        {
+            if (_supersededCts.Count > 0)
+            {
+                CancellationTokenSource[] pending = _supersededCts.ToArray();
+                _supersededCts.Clear();
+                for (int i = 0; i < pending.Length; i++)
+                {
+                    try { pending[i].Cancel(); }
+                    catch (Exception) { }
+                }
+            }
+
+            if (!cancelCoordinator) return;
             try { if (_coordinator != null) _coordinator.CancelAll(); }
             catch (Exception) { }
         }
@@ -998,6 +1166,12 @@ namespace ScreenDict.App
             public int Generation;
             public long RenderStart;
             public long ConfirmTimestamp;
+        }
+
+        private static class NativeMethods
+        {
+            [DllImport("user32.dll")]
+            public static extern IntPtr GetForegroundWindow();
         }
     }
 }
