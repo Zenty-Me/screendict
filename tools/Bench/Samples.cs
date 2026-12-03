@@ -23,7 +23,7 @@ namespace ScreenDict.Bench
         public string CorpusSource;
         public bool CorpusExists;
         public string CorpusMode;
-        public const string SyntheticNote = "synthetic smoke only (corpusExists=false); real 50-item corpus acceptance pending user URLs/PDFs";
+        public const string SyntheticNote = "synthetic smoke only; real 50-item corpus acceptance pending user URLs/PDFs";
         public int CorpusWords;
         public int CorpusSentences;
         public int SyntheticWords;
@@ -57,7 +57,7 @@ namespace ScreenDict.Bench
             var exists = corpusPath.Length > 0 && File.Exists(corpusPath);
             var corpus = exists ? Corpus.Load(corpusPath) : Corpus.Empty();
             info.CorpusExists = exists;
-            info.CorpusMode = exists ? "real" : "synthetic_smoke";
+            info.CorpusMode = (exists && !corpus.Synthetic) ? "real" : "synthetic_smoke";
             info.CorpusSource = exists
                 ? corpusPath + (corpus.Synthetic ? " (synthetic manifest)" : "")
                 : (corpusPath.Length > 0 ? corpusPath + " (missing, synthetic used)" : "synthetic");

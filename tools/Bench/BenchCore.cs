@@ -446,6 +446,14 @@ namespace ScreenDict.Bench
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        /// <summary>Lets the target process take the foreground despite the foreground lock.</summary>
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        /// <summary>Raises a window above everything; SetWindowPos is not blocked by the foreground lock.</summary>
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     }
 
     public static class Log

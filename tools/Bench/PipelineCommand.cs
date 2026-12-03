@@ -52,8 +52,8 @@ namespace ScreenDict.Bench
             SampleBuilder.Build(args.Get("corpus", ""), wordTarget, sentenceTarget, out words, out sentences, out source);
 
             result.AddData(source.ToJson());
-            var corpusTag = source.CorpusExists ? "[real_corpus] " : "[synthetic_smoke] ";
-            if (!source.CorpusExists)
+            var corpusTag = source.CorpusMode == "real" ? "[real_corpus] " : "[synthetic_smoke] ";
+            if (source.CorpusMode != "real")
                 result.Skip("pipeline/corpus_real", SampleSourceInfo.SyntheticNote);
             result.AddData(new Dictionary<string, object>
             {
@@ -121,12 +121,14 @@ namespace ScreenDict.Bench
                 {
                     new[] { "cacheHits", "id", "text", "firstSource", "firstNetMs", "hitSource", "hitMs", "hit" }
                 };
+                coordinator.ClearCache(); // MeasureGroup warmed the cache; 'first' must be a real network call
                 for (var i = 0; i < words.Count && i < 5; i++)
                 {
                     var item = words[i];
                     var first = FixtureSuite.Sync(coordinator.LookupWordAsync(item.Text, CancellationToken.None, true));
                     var second = FixtureSuite.Sync(coordinator.LookupWordAsync(item.Text, CancellationToken.None, true));
-                    var hit = second.Error == ErrorCode.None && second.Source == "cache";
+                    var hit = first.Error == ErrorCode.None && first.Source != "cache" && first.NetMs > 0 &&
+                              second.Error == ErrorCode.None && second.Source == "cache";
                     rows.Add(new[]
                     {
                         "cacheHits", item.Id, item.Text,
@@ -135,11 +137,11 @@ namespace ScreenDict.Bench
                         hit ? "PASS" : "FAIL"
                     });
                     result.Check(hit, "pipeline/cache/" + item.Id,
-                        "second call served from cache (0 ms)",
-                        "second call net=" + second.NetMs + " source=" + second.Source);
+                        "first call hit the network, second served from cache (0 ms)",
+                        "first net=" + first.NetMs + " source=" + first.Source +
+                        " error=" + first.Error + "; second net=" + second.NetMs + " source=" + second.Source);
                 }
                 result.AddTable(rows.ToArray());
-                coordinator.ClearCache();
             }
             else
             {

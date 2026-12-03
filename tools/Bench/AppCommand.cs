@@ -56,8 +56,8 @@ namespace ScreenDict.Bench
             SampleSourceInfo source;
             SampleBuilder.Build(args.Get("corpus", ""), wordTarget, sentenceTarget, out words, out sentences, out source);
             result.AddData(source.ToJson());
-            var corpusTag = source.CorpusExists ? "[real_corpus] " : "[synthetic_smoke] ";
-            if (!source.CorpusExists)
+            var corpusTag = source.CorpusMode == "real" ? "[real_corpus] " : "[synthetic_smoke] ";
+            if (source.CorpusMode != "real")
                 result.Skip("e2e/corpus_real", SampleSourceInfo.SyntheticNote);
 
             var online = network == "on";
@@ -366,10 +366,15 @@ namespace ScreenDict.Bench
                     InputSim.Escape();
                     if (!got)
                     {
-                        result.Fail(id, "no timing record from " + label + " " + area);
+                        result.Fail(id, "no timing record from " + label + " " + area +
+                            " foreground=" + WindowProbe.ForegroundInfo() +
+                            " sampleForeground=" + (Native.GetForegroundWindow() == window.Handle) +
+                            " timingLines=" + driver.CountTimingLines());
                         return;
                     }
                     var failure = ValidateRecord("word", "monitor", record, focusKept);
+                    if (failure != null)
+                        failure += " foreground=" + WindowProbe.ForegroundInfo();
                     result.Check(failure == null, id,
                         label + " " + area + " captured, ocr='monitor', focus kept",
                         label + " " + area + " failed: " + failure);
@@ -573,15 +578,18 @@ namespace ScreenDict.Bench
                     "saved context does not contain 'harbor' (context='" + ProvidersCommand.Shorten(context, 40) + "')");
 
                 // Grade the card through the real ReviewForm: Space reveals, 3 = Good (q=5), Esc closes.
-                driver.OpenReview();
-                Thread.Sleep(600);
-                var reviewVisible = WindowProbe.FindVisible(driver.ProcessId, ReviewTitle).HasValue;
-                InputSim.Key(0x20); // Space: show answer
-                Thread.Sleep(200);
-                InputSim.Key(0x33); // 3: Good
-                Thread.Sleep(500);
-                InputSim.Key(0x1B); // Esc: close review
-                Thread.Sleep(300);
+                bool reviewFocused;
+                var reviewRect = OpenReviewFocused(driver, out reviewFocused);
+                var reviewVisible = reviewRect.HasValue && reviewFocused;
+                if (reviewVisible)
+                {
+                    InputSim.Key(0x20); // Space: show answer
+                    Thread.Sleep(200);
+                    InputSim.Key(0x33); // 3: Good
+                    Thread.Sleep(600);
+                    InputSim.Key(0x1B); // Esc: close review
+                    Thread.Sleep(300);
+                }
 
                 var gradedStore = LoadStore(vocabPath);
                 var graded = gradedStore == null ? null : FindSaved(gradedStore, savedWord);
@@ -595,11 +603,21 @@ namespace ScreenDict.Bench
                 result.Check(gradedOk, "workflow/review_grading",
                     "ReviewForm graded Good: interval=1 reps=1 ease=" + gradedEase.ToString("0.00") + " daily.new=1",
                     "visible=" + reviewVisible + " interval=" + gradedInterval + " reps=" + gradedReps +
-                    " hasBeenGraded=" + (graded != null && graded.HasBeenGraded) + " daily.new=" + daily);
+                    " hasBeenGraded=" + (graded != null && graded.HasBeenGraded) + " daily.new=" + daily +
+                    " windowVisible=" + reviewRect.HasValue + " focus=" + LastFocusInfo);
 
                 // A real duplicate save must keep the graded schedule and the original context.
                 var repeatRecorded = false;
                 var repeatKept = false;
+                if (!gradedOk)
+                {
+                    // Ungraded card: a repeat save would trivially "match" interval=0 and prove nothing.
+                    repeatRecorded = true;
+                    result.Fail("workflow/repeat_save_schedule",
+                        "prerequisite review grading failed: interval=" + gradedInterval + " reps=" + gradedReps +
+                        " daily.new=" + daily + "; repeat save was not attempted");
+                }
+                else
                 using (var image = SyntheticSamples.Render("harbor"))
                 using (var window = new ForegroundSample(image))
                 {
@@ -671,12 +689,15 @@ namespace ScreenDict.Bench
                     int newUsed = -1, reviewUsed = -1;
                     if (reloaded != null) reloaded.GetDailyUsed(DateTime.Now, out newUsed, out reviewUsed);
 
-                    restarted.OpenReview();
-                    Thread.Sleep(500);
-                    var reviewRestartedAlive = restarted.Alive &&
-                                               WindowProbe.FindVisible(restarted.ProcessId, ReviewTitle).HasValue;
-                    InputSim.Key(0x1B);
-                    Thread.Sleep(200);
+                    bool restartedFocus = false;
+                    var restartedReviewRect = restarted.Alive
+                        ? OpenReviewFocused(restarted, out restartedFocus) : (Rectangle?)null;
+                    var reviewRestartedAlive = restarted.Alive && restartedReviewRect.HasValue && restartedFocus;
+                    if (reviewRestartedAlive)
+                    {
+                        InputSim.Key(0x1B);
+                        Thread.Sleep(200);
+                    }
 
                     if (!repeatRecorded)
                         result.Check(restarted.Alive && repeatKept && restartedKept, "workflow/repeat_save_schedule",
@@ -796,6 +817,51 @@ namespace ScreenDict.Bench
             return height.HasValue ? height.Value + "px" : "<none>";
         }
 
+        /// <summary>
+        /// Opens ReviewForm and takes the foreground so injected keys land there: this process is
+        /// background (Windows foreground lock blocks the app's own Activate), and the form can even
+        /// open behind the user's other windows, so raise it first, click the title bar, then verify.
+        /// </summary>
+        private static Rectangle? OpenReviewFocused(AppDriver driver, out bool focused)
+        {
+            focused = false;
+            LastFocusInfo = "";
+            Native.AllowSetForegroundWindow((int)driver.ProcessId);
+            driver.OpenReview();
+            var watch = Stopwatch.StartNew();
+            var hwnd = IntPtr.Zero;
+            while (watch.ElapsedMilliseconds < 1500)
+            {
+                hwnd = WindowProbe.FindVisibleHandle(driver.ProcessId, ReviewTitle);
+                if (hwnd != IntPtr.Zero) break;
+                Thread.Sleep(50);
+            }
+            if (hwnd == IntPtr.Zero) return null;
+
+            // SWP_NOSIZE|SWP_NOMOVE: raise without moving; TOPMOST is the only z-order raise the
+            // foreground lock cannot refuse, and it is reverted right after the click.
+            Native.SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002);
+            Native.SetForegroundWindow(hwnd);
+            Thread.Sleep(120);
+            var rect = WindowProbe.FindVisible(driver.ProcessId, ReviewTitle);
+            if (!rect.HasValue)
+            {
+                Native.SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002);
+                return null;
+            }
+            InputSim.ClickAt(rect.Value.Left + rect.Value.Width / 2, rect.Value.Top + 12);
+            Thread.Sleep(180);
+            focused = WindowProbe.IsForeground(hwnd);
+            var forced = focused || WindowProbe.ForceForeground(hwnd);
+            if (forced) focused = true;
+            Native.SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002);
+            LastFocusInfo = "hwnd=" + hwnd + " focused=" + focused + " forced=" + forced +
+                            " foreground=" + WindowProbe.ForegroundInfo() + " rect=" + rect.Value;
+            return rect;
+        }
+
+        public static string LastFocusInfo = "";
+
         private static Point PickOutsidePoint(Rectangle sample, Rectangle popup)
         {
             var candidates = new[]
@@ -876,7 +942,16 @@ namespace ScreenDict.Bench
 
         public static Rectangle? FindVisible(uint processId, string title)
         {
-            Rectangle? found = null;
+            var hwnd = FindVisibleHandle(processId, title);
+            if (hwnd == IntPtr.Zero) return null;
+            Rect rect;
+            if (!GetWindowRect(hwnd, out rect)) return null;
+            return Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        }
+
+        public static IntPtr FindVisibleHandle(uint processId, string title)
+        {
+            var found = IntPtr.Zero;
             EnumWindows((hWnd, lParam) =>
             {
                 uint pid;
@@ -885,12 +960,64 @@ namespace ScreenDict.Bench
                 var text = new StringBuilder(256);
                 GetWindowText(hWnd, text, text.Capacity);
                 if (text.ToString() != title) return true;
-                Rect rect;
-                if (GetWindowRect(hWnd, out rect))
-                    found = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+                found = hWnd;
                 return false;
             }, IntPtr.Zero);
             return found;
+        }
+
+        public static bool IsForeground(IntPtr hwnd)
+        {
+            return hwnd != IntPtr.Zero && Native.GetForegroundWindow() == hwnd;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint attach, uint to, bool doAttach);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetActiveWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetFocus(IntPtr hWnd);
+
+        public static bool ForceForeground(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            uint pid;
+            var target = GetWindowThreadProcessId(hwnd, out pid);
+            var front = Native.GetForegroundWindow();
+            uint frontPid;
+            var frontThread = front == IntPtr.Zero ? 0 : GetWindowThreadProcessId(front, out frontPid);
+            var current = GetCurrentThreadId();
+            var joined = new List<uint>();
+            Join(current, target, joined);
+            Join(current, frontThread, joined);
+            SetActiveWindow(hwnd);
+            SetFocus(hwnd);
+            Native.SetForegroundWindow(hwnd);
+            var ok = IsForeground(hwnd);
+            foreach (var thread in joined) AttachThreadInput(current, thread, false);
+            return ok;
+        }
+
+        private static void Join(uint current, uint other, List<uint> joined)
+        {
+            if (other == 0 || other == current || joined.Contains(other)) return;
+            if (!AttachThreadInput(current, other, true)) return;
+            joined.Add(other);
+        }
+
+        public static string ForegroundInfo()
+        {
+            var hwnd = Native.GetForegroundWindow();
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            var text = new StringBuilder(256);
+            GetWindowText(hwnd, text, text.Capacity);
+            return "'" + text + "' pid=" + pid;
         }
     }
 
@@ -920,15 +1047,21 @@ namespace ScreenDict.Bench
 
         public void ShowAndActivate()
         {
-            Show();
-            BringToFront();
-            Activate();
-            Native.SetForegroundWindow(Handle);
-            var deadline = Environment.TickCount + 1000;
-            while (Environment.TickCount < deadline)
+            // Another topmost window (a screen-share viewer, say) can take the foreground back and
+            // swallow the injected hotkey or sit over the sample, so verify and raise once more.
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                Application.DoEvents();
-                Thread.Sleep(10);
+                Show();
+                BringToFront();
+                Activate();
+                WindowProbe.ForceForeground(Handle);
+                var deadline = Environment.TickCount + 1000;
+                while (Environment.TickCount < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(10);
+                }
+                if (WindowProbe.IsForeground(Handle)) return;
             }
         }
 
