@@ -256,10 +256,13 @@ namespace ScreenDict.Bench
                     var before = driver.CountTimingLines();
                     InputSim.HotkeyCtrlAltD();
                     Thread.Sleep(400);
-                    InputSim.Drag(window.ScreenRect, 3);
-                    Thread.Sleep(400);
+                    // Esc must land while the marquee is still held; releasing first would confirm the lookup.
+                    InputSim.BeginDragWithoutRelease(window.ScreenRect, 3);
+                    Thread.Sleep(150);
                     InputSim.Escape();
-                    Thread.Sleep(1500);
+                    Thread.Sleep(100);
+                    InputSim.ReleaseMouseLeft();
+                    Thread.Sleep(1000);
                     var after = driver.CountTimingLines();
                     result.Check(after <= before, id,
                         "Esc closed the overlay without a lookup record",
@@ -392,10 +395,14 @@ namespace ScreenDict.Bench
                     "context restored from screen: " + ProvidersCommand.Shorten(context, 40),
                     "saved card has empty context");
 
-                driver.Dispose();
+                // Keep the data dir across the restart, otherwise vocab.json is deleted with the temp dir.
+                var dataDir = driver.DataDir;
+                driver.Stop(false);
                 string restartError;
-                using (var restarted = AppDriver.Start(driver.Exe, "", 20000, out restartError))
+                AppDriver restarted = null;
+                try
                 {
+                    restarted = AppDriver.Start(driver.Exe, "", 20000, out restartError, dataDir);
                     if (restarted == null)
                     {
                         result.Fail("workflow/repeat_save_schedule", "restart failed: " + restartError);
@@ -407,20 +414,30 @@ namespace ScreenDict.Bench
                     var afterRestart = FindSaved(reloaded, savedWord);
                     if (afterRestart == null)
                     {
-                        result.Fail("workflow/repeat_save_schedule", "card lost after restart");
+                        result.Fail("workflow/repeat_save_schedule", "card lost after restart (alive=" + restarted.Alive + ")");
                         result.Fail("workflow/grading_quota_restart", "card lost after restart");
                     }
                     else
                     {
-                        result.Check(afterRestart.Context == context, "workflow/repeat_save_schedule",
-                            "context and schedule survived restart (interval=" + afterRestart.Interval + ")",
-                            "context changed after restart: '" + afterRestart.Context + "' != '" + context + "'");
+                        var kept = afterRestart.Context == context &&
+                                   afterRestart.Interval == interval && afterRestart.Reps == reps;
+                        result.Check(restarted.Alive && kept, "workflow/repeat_save_schedule",
+                            "context and schedule survived restart (interval=" + afterRestart.Interval +
+                            ", reps=" + afterRestart.Reps + ")",
+                            "alive=" + restarted.Alive + " context='" + afterRestart.Context + "' interval=" +
+                            afterRestart.Interval + " reps=" + afterRestart.Reps + " expected interval=" +
+                            interval + " reps=" + reps);
 
                         int newUsed, reviewUsed;
                         reloaded.GetDailyUsed(DateTime.Now, out newUsed, out reviewUsed);
                         result.Skip("workflow/grading_quota_restart",
                             "grading keys are not part of the W3 CLI contract; SM-2 and quota covered by offline/core_store_sm2");
                     }
+                }
+                finally
+                {
+                    if (restarted != null) restarted.Dispose();
+                    else TempWorkspace.DeleteQuietly(dataDir);
                 }
             }
             catch (Exception ex)
@@ -518,19 +535,23 @@ namespace ScreenDict.Bench
         private Process _process;
         private EventWaitHandle _exit;
         private bool _disposed;
+        private bool _stopped;
 
         public string Exe { get; private set; }
         public string DataDir { get; private set; }
         public string TimingPath { get { return Path.Combine(DataDir, "timing.jsonl"); } }
         public bool Alive { get { return _process != null && !_process.HasExited; } }
 
-        public static AppDriver Start(string exe, string extraArgs, int readyTimeoutMs, out string error)
+        public static AppDriver Start(string exe, string extraArgs, int readyTimeoutMs, out string error,
+            string existingDataDir = null)
         {
             error = null;
             var driver = new AppDriver
             {
                 Exe = exe,
-                DataDir = Path.Combine(Path.GetTempPath(), "sd-bench-app-" + Guid.NewGuid().ToString("N").Substring(0, 8))
+                DataDir = string.IsNullOrEmpty(existingDataDir)
+                    ? Path.Combine(Path.GetTempPath(), "sd-bench-app-" + Guid.NewGuid().ToString("N").Substring(0, 8))
+                    : existingDataDir
             };
             Directory.CreateDirectory(driver.DataDir);
 
@@ -650,6 +671,14 @@ namespace ScreenDict.Bench
         {
             if (_disposed) return;
             _disposed = true;
+            Stop(true);
+        }
+
+        /// <summary>Stops the app; the data dir survives only when <paramref name="deleteDataDir"/> is false.</summary>
+        public void Stop(bool deleteDataDir)
+        {
+            if (_stopped) return;
+            _stopped = true;
             try
             {
                 if (_exit != null) _exit.Set();
@@ -658,6 +687,7 @@ namespace ScreenDict.Bench
                     if (!_process.WaitForExit(8000))
                     {
                         try { _process.Kill(); } catch { }
+                        try { _process.WaitForExit(2000); } catch { }
                     }
                 }
             }
@@ -667,9 +697,9 @@ namespace ScreenDict.Bench
             }
             finally
             {
-                if (_process != null) _process.Dispose();
-                if (_exit != null) _exit.Dispose();
-                TempWorkspace.DeleteQuietly(DataDir);
+                if (_process != null) { _process.Dispose(); _process = null; }
+                if (_exit != null) { _exit.Dispose(); _exit = null; }
+                if (deleteDataDir) TempWorkspace.DeleteQuietly(DataDir);
             }
         }
     }
@@ -725,6 +755,15 @@ namespace ScreenDict.Bench
 
         public static void Drag(Rectangle rect, int inset)
         {
+            if (rect.Width <= 2 * inset || rect.Height <= 2 * inset) return;
+            BeginDragWithoutRelease(rect, inset);
+            Thread.Sleep(120);
+            ReleaseMouseLeft();
+        }
+
+        /// <summary>Presses the left button and drags to the corner without releasing, so a caller can cancel mid-drag.</summary>
+        public static void BeginDragWithoutRelease(Rectangle rect, int inset)
+        {
             var left = rect.Left + inset;
             var top = rect.Top + inset;
             var right = rect.Right - inset;
@@ -741,7 +780,10 @@ namespace ScreenDict.Bench
                 SetCursorPos(left + (right - left) * i / steps, top + (bottom - top) * i / steps);
                 Thread.Sleep(20);
             }
-            Thread.Sleep(120);
+        }
+
+        public static void ReleaseMouseLeft()
+        {
             mouse_event(MouseLeftUp, 0, 0, 0, UIntPtr.Zero);
         }
     }
