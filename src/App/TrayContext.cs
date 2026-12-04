@@ -791,14 +791,17 @@ namespace ScreenDict.App
         }
 
         /// <summary>
-        /// True while the sampled source window (or one of our own windows) still owns the
-        /// foreground; a zero source means the round was never bound to a window.
+        /// True while the sampled source window (or the popup itself) still owns the foreground; a
+        /// zero source means the round was never bound to a window. Must match PopupForm.ShowInternal:
+        /// other in-process windows such as review or settings would otherwise hide the loading card
+        /// silently and let the lookup run on, so a late result could still pop up.
         /// </summary>
         private bool IsSourceForeground(IntPtr sourceWindow)
         {
             if (sourceWindow == IntPtr.Zero) return true;
             IntPtr foreground = NativeMethods.GetForegroundWindow();
-            return foreground == IntPtr.Zero || foreground == sourceWindow || IsOwnWindow(foreground);
+            if (foreground == IntPtr.Zero || foreground == sourceWindow) return true;
+            return _popup != null && _popup.IsHandleCreated && foreground == _popup.Handle;
         }
 
         // A round that ends without a card must not leave the pre-show Esc hook installed.
