@@ -13,7 +13,6 @@ namespace ScreenDict.Core
     {
         private const long MaxBytes = 1000000;
         private const string TimeFormat = "o";
-        private static readonly TimeSpan DisposeTimeout = TimeSpan.FromSeconds(5);
 
         private readonly object _gate = new object();
         private readonly object _jsonGate = new object();
@@ -23,12 +22,14 @@ namespace ScreenDict.Core
         private readonly Queue<byte[]> _queue = new Queue<byte[]>();
         private readonly AutoResetEvent _signal = new AutoResetEvent(false);
         private readonly Thread _writer;
+        private readonly Func<Action, bool> _tryPost;
 
-        private long _fileBytes;
-        private long _queuedBytes;
         private bool _writing;
         private bool _stopping;
         private bool _disposed;
+
+        [ThreadStatic]
+        private static bool _inPostedWrite;
 
         public TimingLog()
             : this(DefaultPath())
@@ -36,24 +37,29 @@ namespace ScreenDict.Core
         }
 
         public TimingLog(string filePath)
+            : this(filePath, null)
+        {
+        }
+
+        /// <summary>
+        /// When tryPost is supplied every write is serialized on that single-writer queue and
+        /// no private writer thread is started; the standalone constructor keeps its thread.
+        /// </summary>
+        public TimingLog(string filePath, Func<Action, bool> tryPost)
         {
             if (string.IsNullOrEmpty(filePath)) throw new ArgumentException("filePath is required.", "filePath");
             FilePath = Path.GetFullPath(filePath);
-            try
-            {
-                _fileBytes = File.Exists(FilePath) ? new FileInfo(FilePath).Length : 0;
-            }
-            catch (Exception)
-            {
-                _fileBytes = 0;
-            }
+            _tryPost = tryPost;
 
-            _writer = new Thread(WriteLoop)
+            if (tryPost == null)
             {
-                IsBackground = true,
-                Name = "ScreenDict.TimingLog"
-            };
-            _writer.Start();
+                _writer = new Thread(WriteLoop)
+                {
+                    IsBackground = true,
+                    Name = "ScreenDict.TimingLog"
+                };
+                _writer.Start();
+            }
         }
 
         public string FilePath { get; private set; }
@@ -67,12 +73,13 @@ namespace ScreenDict.Core
         }
 
         /// <summary>
-        /// Serializes the record and enqueues it for the background writer. Returns false when
-        /// the record cannot be serialized or the log has been disposed.
+        /// Serializes the record and queues it for the writer. Returns false when the record
+        /// cannot be serialized, the log has been disposed, or the queue rejected the write.
         /// </summary>
         public bool Append(TimingRecord record)
         {
             if (record == null) return false;
+            if (_disposed) return false;
 
             byte[] bytes;
             try
@@ -89,28 +96,41 @@ namespace ScreenDict.Core
                 return false;
             }
 
-            bool crossRotation;
+            var post = _tryPost;
+            if (post != null)
+            {
+                try
+                {
+                    return post(delegate { WritePosted(bytes); });
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            }
+
             lock (_gate)
             {
                 if (_disposed) return false;
                 _queue.Enqueue(bytes);
-                _queuedBytes += bytes.Length;
-                crossRotation = _fileBytes + _queuedBytes > MaxBytes;
                 Monitor.PulseAll(_gate);
             }
-            _signal.Set();
-
-            // The rotation boundary stays observable on the calling thread: once the log is
-            // over its size limit, the writer has already rotated it.
-            if (crossRotation) Flush();
+            try { _signal.Set(); }
+            catch (ObjectDisposedException) { }
             return true;
         }
 
         /// <summary>
-        /// Blocks until every queued record has been written and rotated as needed.
+        /// Blocks until every record queued before this call has reached the file.
         /// </summary>
         public void Flush()
         {
+            if (_tryPost != null)
+            {
+                FlushPosted();
+                return;
+            }
+
             lock (_gate)
             {
                 while (!_disposed && (_queue.Count > 0 || _writing))
@@ -129,11 +149,21 @@ namespace ScreenDict.Core
                 _stopping = true;
                 Monitor.PulseAll(_gate);
             }
-            _signal.Set();
+            try { _signal.Set(); }
+            catch (ObjectDisposedException) { }
 
-            if (Thread.CurrentThread != _writer)
+            if (_tryPost != null)
             {
-                try { _writer.Join(DisposeTimeout); }
+                // Posted work belongs to the shared queue, which drains itself on dispose.
+                try { _signal.Dispose(); }
+                catch (Exception) { }
+                return;
+            }
+
+            var writer = _writer;
+            if (writer != null && !ReferenceEquals(Thread.CurrentThread, writer))
+            {
+                try { writer.Join(); }
                 catch (ThreadStateException) { }
             }
 
@@ -147,47 +177,97 @@ namespace ScreenDict.Core
             return (endTimestamp - startTimestamp) * 1000.0 / Stopwatch.Frequency;
         }
 
+        private void FlushPosted()
+        {
+            if (_inPostedWrite) return;
+
+            var done = new ManualResetEventSlim(false);
+            bool posted;
+            try { posted = _tryPost(delegate { done.Set(); }); }
+            catch (Exception) { posted = false; }
+
+            if (posted)
+            {
+                try { done.Wait(); }
+                catch (Exception) { }
+            }
+            done.Dispose();
+        }
+
+        private void WritePosted(byte[] bytes)
+        {
+            _inPostedWrite = true;
+            try
+            {
+                WriteLines(new[] { bytes });
+            }
+            catch (Exception)
+            {
+                // Telemetry must never take the app down; drop the line.
+            }
+            finally
+            {
+                _inPostedWrite = false;
+            }
+        }
+
         private void WriteLoop()
         {
             var batch = new List<byte[]>();
             while (true)
             {
-                bool hasWork;
-                lock (_gate)
+                try
                 {
-                    hasWork = _queue.Count > 0;
-                    if (hasWork)
+                    bool hasWork;
+                    lock (_gate)
                     {
-                        batch.Clear();
-                        while (_queue.Count > 0) batch.Add(_queue.Dequeue());
-                        _queuedBytes = 0;
-                        _writing = true;
+                        hasWork = _queue.Count > 0;
+                        if (hasWork)
+                        {
+                            batch.Clear();
+                            while (_queue.Count > 0) batch.Add(_queue.Dequeue());
+                            _writing = true;
+                        }
+                        else
+                        {
+                            Monitor.PulseAll(_gate);
+                            if (_stopping) return;
+                        }
                     }
-                    else
+
+                    if (!hasWork)
                     {
+                        try { _signal.WaitOne(); }
+                        catch (Exception) { return; }
+                        continue;
+                    }
+
+                    WriteLines(batch);
+
+                    lock (_gate)
+                    {
+                        _writing = false;
                         Monitor.PulseAll(_gate);
-                        if (_stopping) return;
                     }
                 }
-
-                if (!hasWork)
+                catch (Exception)
                 {
-                    try { _signal.WaitOne(); }
-                    catch (ObjectDisposedException) { return; }
-                    continue;
-                }
-
-                WriteBatch(batch);
-
-                lock (_gate)
-                {
-                    _writing = false;
-                    Monitor.PulseAll(_gate);
+                    try
+                    {
+                        lock (_gate)
+                        {
+                            _writing = false;
+                            Monitor.PulseAll(_gate);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                    }
                 }
             }
         }
 
-        private void WriteBatch(List<byte[]> batch)
+        private void WriteLines(IList<byte[]> lines)
         {
             lock (_writeGate)
             {
@@ -195,43 +275,47 @@ namespace ScreenDict.Core
                 {
                     var directory = Path.GetDirectoryName(FilePath);
                     if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+                }
+                catch (Exception)
+                {
+                    // A missing directory is retried on the next line; never throw.
+                }
 
-                    foreach (var bytes in batch)
+                foreach (var bytes in lines)
+                {
+                    try
                     {
-                        try
+                        if (File.Exists(FilePath) && new FileInfo(FilePath).Length + bytes.Length > MaxBytes)
                         {
-                            if (File.Exists(FilePath) && new FileInfo(FilePath).Length + bytes.Length > MaxBytes)
-                            {
-                                Rotate();
-                            }
-
-                            using (var stream = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read))
-                            {
-                                stream.Write(bytes, 0, bytes.Length);
-                                stream.Flush(true);
-                            }
+                            Rotate();
                         }
-                        catch (Exception)
+
+                        using (var stream = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read))
                         {
-                            // Telemetry must never take the app down; drop the line.
+                            stream.Write(bytes, 0, bytes.Length);
+                            stream.Flush(true);
                         }
                     }
-                }
-                finally
-                {
-                    long length = 0;
-                    try { length = File.Exists(FilePath) ? new FileInfo(FilePath).Length : 0; }
-                    catch (Exception) { }
-                    lock (_gate) { _fileBytes = length; }
+                    catch (Exception)
+                    {
+                        // Telemetry must never take the app down; drop the line.
+                    }
                 }
             }
         }
 
         private void Rotate()
         {
-            var backup = FilePath + ".1";
-            if (File.Exists(backup)) File.Delete(backup);
-            File.Move(FilePath, backup);
+            try
+            {
+                var backup = FilePath + ".1";
+                if (File.Exists(backup)) File.Delete(backup);
+                File.Move(FilePath, backup);
+            }
+            catch (Exception)
+            {
+                // Rotation failure only means the active file keeps growing.
+            }
         }
 
         private static Dictionary<string, object> ToLine(TimingRecord record)
@@ -251,9 +335,7 @@ namespace ScreenDict.Core
                 { "chars", record.Chars },
                 { "ok", record.Ok },
                 { "source", record.Source ?? "" },
-                { "error", record.Error.ToString() },
-                { "stale", record.IsStale },
-                { "retries", record.RetryCount }
+                { "error", record.Error.ToString() }
             };
         }
     }

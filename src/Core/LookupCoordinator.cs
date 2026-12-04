@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -7,33 +8,42 @@ namespace ScreenDict.Core
 {
     public sealed class LookupCoordinator
     {
+        private const int TotalBudgetMs = 4000;
+        private const int RetryMinRemainingMs = 1800;
+        private const int RetryBackoffMs = 250;
+
         private readonly object _gate = new object();
         private readonly ILookupProvider _wordProvider;
         private readonly ISentenceProvider _sentenceProvider;
         private readonly int _cacheCapacity;
-        private readonly IStaleCache _staleCache;
-        private readonly Func<bool> _allowStaleCache;
+        private readonly FileLookupCache _staleCache;
         private readonly Dictionary<string, LinkedListNode<CacheEntry>> _cacheIndex =
             new Dictionary<string, LinkedListNode<CacheEntry>>(StringComparer.Ordinal);
         private readonly LinkedList<CacheEntry> _cacheOrder = new LinkedList<CacheEntry>();
 
         private Flight _current;
-        private volatile bool _allowStaleCacheValue = true;
+        private volatile bool _allowStaleCache = true;
 
         public LookupCoordinator(
             ILookupProvider wordProvider,
             ISentenceProvider sentenceProvider,
-            int cacheCapacity = 200,
-            IStaleCache staleCache = null,
-            Func<bool> allowStaleCache = null)
+            int cacheCapacity = 200)
+            : this(wordProvider, sentenceProvider, null, cacheCapacity)
+        {
+        }
+
+        public LookupCoordinator(
+            ILookupProvider wordProvider,
+            ISentenceProvider sentenceProvider,
+            FileLookupCache staleCache,
+            int cacheCapacity = 200)
         {
             if (wordProvider == null) throw new ArgumentNullException("wordProvider");
             if (sentenceProvider == null) throw new ArgumentNullException("sentenceProvider");
             _wordProvider = wordProvider;
             _sentenceProvider = sentenceProvider;
-            _cacheCapacity = cacheCapacity;
             _staleCache = staleCache;
-            _allowStaleCache = allowStaleCache;
+            _cacheCapacity = cacheCapacity;
         }
 
         /// <summary>
@@ -42,41 +52,28 @@ namespace ScreenDict.Core
         /// </summary>
         public bool AllowStaleCache
         {
-            get { return _allowStaleCacheValue; }
-            set { _allowStaleCacheValue = value; }
+            get { return _allowStaleCache; }
+            set { _allowStaleCache = value; }
         }
 
-        public async Task<LookupResult<WordEntry>> LookupWordAsync(string rawText, CancellationToken ct, bool useCache = true)
+        public Task<LookupResult<WordEntry>> LookupWordAsync(string rawText, CancellationToken ct, bool useCache = true)
         {
             var text = rawText ?? "";
             var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text));
 
-            LookupResult<WordEntry> result;
-            try
-            {
-                result = await LookupAsync<WordEntry>(
-                    key, useCache, ct,
-                    token => _wordProvider.LookupAsync(text, token),
-                    (k, entry) => RememberWord(k, entry)).ConfigureAwait(false);
-            }
-            finally
-            {
-            }
-
-            return FallbackToStaleWord(key, result, ct);
+            return LookupAsync<WordEntry>(
+                key, useCache, ct,
+                token => _wordProvider.LookupAsync(text, token));
         }
 
-        public async Task<LookupResult<string>> TranslateSentenceAsync(string rawText, CancellationToken ct, bool useCache = true)
+        public Task<LookupResult<string>> TranslateSentenceAsync(string rawText, CancellationToken ct, bool useCache = true)
         {
             var text = rawText ?? "";
             var key = TextRules.MakeCacheKey(true, TextRules.NormalizeSentenceKey(text));
 
-            var result = await LookupAsync<string>(
+            return LookupAsync<string>(
                 key, useCache, ct,
-                token => _sentenceProvider.TranslateAsync(text, token),
-                (k, translation) => RememberSentence(k, translation)).ConfigureAwait(false);
-
-            return FallbackToStaleSentence(key, result, ct);
+                token => _sentenceProvider.TranslateAsync(text, token));
         }
 
         public void CancelAll()
@@ -102,8 +99,7 @@ namespace ScreenDict.Core
             string key,
             bool useCache,
             CancellationToken ct,
-            Func<CancellationToken, Task<LookupResult<T>>> start,
-            Action<string, T> remember)
+            Func<CancellationToken, Task<LookupResult<T>>> start) where T : class
         {
             ct.ThrowIfCancellationRequested();
 
@@ -121,9 +117,7 @@ namespace ScreenDict.Core
                     {
                         Error = ErrorCode.None,
                         Value = (T)node.Value.Value,
-                        Source = "cache",
-                        NetMs = 0,
-                        DecodeMs = 0
+                        Source = "cache"
                     };
                 }
                 else
@@ -145,55 +139,45 @@ namespace ScreenDict.Core
 
                         flight = new Flight<T> { Key = key, Cts = new CancellationTokenSource(), Subscribers = 1 };
                         _current = flight;
-                        flight.Pending = ExecuteAsync(flight, start, remember);
+                        flight.Pending = ExecuteAsync(flight, start);
                     }
                 }
             }
 
             if (cached != null) return cached;
 
+            LookupResult<T> shared;
             try
             {
-                return await AwaitWithCancellation(flight.Pending, ct).ConfigureAwait(false);
+                shared = await AwaitWithCancellation(flight.Pending, ct).ConfigureAwait(false);
             }
             finally
             {
                 Detach(flight);
             }
+
+            // useCache == false bypasses both the LRU read above and the persistent stale fallback.
+            if (!useCache) return shared;
+            return await WithStaleFallbackAsync(key, shared, ct).ConfigureAwait(false);
         }
 
-        private async Task<LookupResult<T>> ExecuteAsync<T>(
-            Flight<T> flight,
-            Func<CancellationToken, Task<LookupResult<T>>> start,
-            Action<string, T> remember)
+        private async Task<LookupResult<T>> WithStaleFallbackAsync<T>(
+            string key,
+            LookupResult<T> shared,
+            CancellationToken ct) where T : class
         {
+            if (shared == null || !CanFallback(shared)) return shared;
+            if (!AllowStaleCache) return shared;
+
+            var cache = _staleCache;
+            if (cache == null) return shared;
+
+            ct.ThrowIfCancellationRequested();
+
+            T stale;
             try
             {
-                var pending = start(flight.Cts.Token);
-                if (pending == null) return new LookupResult<T> { Error = ErrorCode.Parse, Source = "error" };
-
-                LookupResult<T> result;
-                try
-                {
-                    result = await AwaitWithCancellation(pending, flight.Cts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    Observe(pending);
-                    throw;
-                }
-
-                if (result == null) return new LookupResult<T> { Error = ErrorCode.Parse, Source = "error" };
-                if (result.Error == ErrorCode.None)
-                {
-                    AddToCache(flight.Key, result.Value);
-                    if (!flight.CancelRequested && HasValue(result.Value))
-                    {
-                        try { remember(flight.Key, result.Value); }
-                        catch (Exception) { }
-                    }
-                }
-                return result;
+                stale = await cache.ReadAsync<T>(key, DateTime.UtcNow, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -201,7 +185,78 @@ namespace ScreenDict.Core
             }
             catch (Exception)
             {
-                return new LookupResult<T> { Error = ErrorCode.Network, Source = "error" };
+                return shared;
+            }
+
+            if (!HasValue(stale)) return shared;
+            ct.ThrowIfCancellationRequested();
+            if (!AllowStaleCache) return shared;
+
+            return new LookupResult<T>
+            {
+                Error = ErrorCode.None,
+                Value = stale,
+                Source = "stale",
+                NetMs = shared.NetMs,
+                DecodeMs = shared.DecodeMs
+            };
+        }
+
+        private async Task<LookupResult<T>> ExecuteAsync<T>(
+            Flight<T> flight,
+            Func<CancellationToken, Task<LookupResult<T>>> start) where T : class
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var netMs = 0.0;
+            var decodeMs = 0.0;
+
+            try
+            {
+                for (var attempt = 0; attempt < 2; attempt++)
+                {
+                    var remaining = TotalBudgetMs - (int)stopwatch.ElapsedMilliseconds;
+                    if (remaining <= 0) return Failure<T>(ErrorCode.Timeout, netMs, decodeMs);
+
+                    var result = await RunAttemptAsync(flight, start, remaining).ConfigureAwait(false);
+                    if (result == null) result = Failure<T>(ErrorCode.Parse, 0, 0);
+
+                    netMs += result.NetMs;
+                    decodeMs += result.DecodeMs;
+
+                    if (attempt == 0)
+                    {
+                        var retryable = result.Error == ErrorCode.Network || result.Error == ErrorCode.RateLimited;
+                        var left = TotalBudgetMs - (int)stopwatch.ElapsedMilliseconds;
+                        if (retryable && left > RetryMinRemainingMs)
+                        {
+                            await Task.Delay(RetryBackoffMs, flight.Cts.Token).ConfigureAwait(false);
+
+                            if (TotalBudgetMs - (int)stopwatch.ElapsedMilliseconds <= 0)
+                                return Failure<T>(ErrorCode.Timeout, netMs, decodeMs);
+                            continue;
+                        }
+                    }
+
+                    result.NetMs = netMs;
+                    result.DecodeMs = decodeMs;
+
+                    if (result.Error == ErrorCode.None && HasValue(result.Value) && !IsAbandoned(flight))
+                    {
+                        AddToCache(flight.Key, result.Value);
+                        RememberStale(flight.Key, result.Value);
+                    }
+                    return result;
+                }
+
+                return Failure<T>(ErrorCode.Timeout, netMs, decodeMs);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return Failure<T>(ErrorCode.Network, netMs, decodeMs);
             }
             finally
             {
@@ -213,93 +268,100 @@ namespace ScreenDict.Core
             }
         }
 
-        private void RememberWord(string key, WordEntry entry)
+        /// <summary>
+        /// One provider call bounded by the remaining total budget: a provider that ignores the
+        /// cancellation token can never hold a subscriber past the deadline.
+        /// </summary>
+        private static async Task<LookupResult<T>> RunAttemptAsync<T>(
+            Flight<T> flight,
+            Func<CancellationToken, Task<LookupResult<T>>> start,
+            int budgetMs) where T : class
         {
-            var cache = _staleCache;
-            if (cache == null || entry == null) return;
-            cache.PutWord(key, entry, NowMs());
-        }
+            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flight.Cts.Token);
+            var delayCts = new CancellationTokenSource();
 
-        private void RememberSentence(string key, string translation)
-        {
-            var cache = _staleCache;
-            if (cache == null || string.IsNullOrEmpty(translation)) return;
-            cache.PutSentence(key, translation, NowMs());
-        }
-
-        private LookupResult<WordEntry> FallbackToStaleWord(string key, LookupResult<WordEntry> fresh, CancellationToken ct)
-        {
-            if (!CanFallback(fresh)) return fresh;
-            ct.ThrowIfCancellationRequested();
-            if (!StaleAllowed()) return fresh;
-
-            var cache = _staleCache;
-            if (cache == null) return fresh;
-
-            WordEntry entry = null;
             try
             {
-                if (!cache.TryGetWord(key, NowMs(), out entry)) return fresh;
+                Task<LookupResult<T>> pending;
+                try
+                {
+                    pending = start(attemptCts.Token);
+                }
+                catch (Exception)
+                {
+                    return Failure<T>(ErrorCode.Network, 0, 0);
+                }
+                if (pending == null) return Failure<T>(ErrorCode.Parse, 0, 0);
+
+                var completed = await Task.WhenAny(pending, Task.Delay(budgetMs, delayCts.Token)).ConfigureAwait(false);
+                if (completed != pending && !pending.IsCompleted)
+                {
+                    var canceled = flight.Cts.IsCancellationRequested;
+                    Cancel(attemptCts);
+                    Observe(pending);
+                    if (canceled) throw new OperationCanceledException(flight.Cts.Token);
+                    return Failure<T>(ErrorCode.Timeout, 0, 0);
+                }
+
+                try { delayCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+
+                try
+                {
+                    return await pending.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (flight.Cts.IsCancellationRequested) throw new OperationCanceledException(flight.Cts.Token);
+                    return Failure<T>(ErrorCode.Timeout, 0, 0);
+                }
+                catch (Exception)
+                {
+                    return Failure<T>(ErrorCode.Network, 0, 0);
+                }
+            }
+            finally
+            {
+                try { delayCts.Dispose(); }
+                catch (Exception) { }
+                try { attemptCts.Dispose(); }
+                catch (Exception) { }
+            }
+        }
+
+        private void RememberStale<T>(string key, T value) where T : class
+        {
+            var cache = _staleCache;
+            if (cache == null) return;
+            try
+            {
+                cache.Remember(key, value, DateTime.UtcNow);
             }
             catch (Exception)
             {
-                return fresh;
+                // The stale cache is best effort only.
             }
-
-            if (!HasValue(entry)) return fresh;
-            ct.ThrowIfCancellationRequested();
-            if (!StaleAllowed()) return fresh;
-
-            return new LookupResult<WordEntry>
-            {
-                Error = ErrorCode.None,
-                Value = entry,
-                Source = "stale",
-                IsStale = true,
-                NetMs = fresh.NetMs,
-                DecodeMs = fresh.DecodeMs,
-                RetryCount = fresh.RetryCount
-            };
         }
 
-        private LookupResult<string> FallbackToStaleSentence(string key, LookupResult<string> fresh, CancellationToken ct)
+        private static bool IsAbandoned(Flight flight)
         {
-            if (!CanFallback(fresh)) return fresh;
-            ct.ThrowIfCancellationRequested();
-            if (!StaleAllowed()) return fresh;
+            return flight.CancelRequested || flight.Cts.IsCancellationRequested;
+        }
 
-            var cache = _staleCache;
-            if (cache == null) return fresh;
-
-            string translation = null;
-            try
+        private static LookupResult<T> Failure<T>(ErrorCode error, double netMs, double decodeMs)
+        {
+            return new LookupResult<T>
             {
-                if (!cache.TryGetSentence(key, NowMs(), out translation)) return fresh;
-            }
-            catch (Exception)
-            {
-                return fresh;
-            }
-
-            if (string.IsNullOrEmpty(translation)) return fresh;
-            ct.ThrowIfCancellationRequested();
-            if (!StaleAllowed()) return fresh;
-
-            return new LookupResult<string>
-            {
-                Error = ErrorCode.None,
-                Value = translation,
-                Source = "stale",
-                IsStale = true,
-                NetMs = fresh.NetMs,
-                DecodeMs = fresh.DecodeMs,
-                RetryCount = fresh.RetryCount
+                Error = error,
+                Source = "error",
+                NetMs = netMs,
+                DecodeMs = decodeMs
             };
         }
 
         /// <summary>
         /// Stale values are allowed only for failures that mean the upstream was unreachable
-        /// or unusable, never for "not found", parse and OCR errors.
+        /// or unusable, never for "not found", rejected, parse and OCR errors.
         /// </summary>
         private static bool CanFallback<T>(LookupResult<T> fresh)
         {
@@ -309,20 +371,11 @@ namespace ScreenDict.Core
                 case ErrorCode.Network:
                 case ErrorCode.Timeout:
                 case ErrorCode.RateLimited:
-                case ErrorCode.ServerError:
                 case ErrorCode.KeyPoisoned:
                     return true;
                 default:
                     return false;
             }
-        }
-
-        private bool StaleAllowed()
-        {
-            var provider = _allowStaleCache;
-            if (provider == null) return _allowStaleCacheValue;
-            try { return provider(); }
-            catch (Exception) { return _allowStaleCacheValue; }
         }
 
         private static bool HasValue(object value)
@@ -333,11 +386,6 @@ namespace ScreenDict.Core
             var word = value as WordEntry;
             if (word != null) return !string.IsNullOrEmpty(word.Word);
             return true;
-        }
-
-        private static long NowMs()
-        {
-            return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
 
         private void Detach(Flight flight)
@@ -356,9 +404,14 @@ namespace ScreenDict.Core
 
         private static void Cancel(Flight flight)
         {
+            Cancel(flight.Cts);
+        }
+
+        private static void Cancel(CancellationTokenSource cts)
+        {
             try
             {
-                flight.Cts.Cancel();
+                cts.Cancel();
             }
             catch (ObjectDisposedException)
             {
