@@ -19,7 +19,8 @@ namespace ScreenDict.UI.Popup
         {
             Word,
             Sentence,
-            Error
+            Error,
+            Loading
         }
 
         private sealed class DrawItem
@@ -51,8 +52,12 @@ namespace ScreenDict.UI.Popup
         private string _errorOriginal = "";
         private string _badge = "";
         private string _status = "";
+        private string _loadingMessage = "";
         private bool _expanded;
         private bool _saved;
+        private bool _isStale;
+        private bool _canRetry;
+        private bool _retryDown;
 
         private Rectangle _anchor;
         private Rectangle _workArea;
@@ -80,6 +85,7 @@ namespace ScreenDict.UI.Popup
         private Rectangle _starRect;
         private Rectangle _audioRect;
         private Rectangle _expandRect;
+        private Rectangle _retryRect;
 
         private PopupFonts _fonts;
         private Bitmap _measureBitmap;
@@ -126,6 +132,9 @@ namespace ScreenDict.UI.Popup
 
         public event EventHandler<long> FirstResultPainted;
 
+        /// <summary>Raised by the error card's retry button; the app starts a new lookup generation.</summary>
+        public event EventHandler RetryRequested;
+
         public bool IsExpanded
         {
             get { return _expanded; }
@@ -142,35 +151,50 @@ namespace ScreenDict.UI.Popup
         }
 
         public void ShowWord(WordEntry entry, string rawContext, Rectangle anchorPhysicalRect, bool alreadySaved,
-            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr), bool isStale = false)
         {
             _mode = Mode.Word;
             _word = entry;
             _rawContext = rawContext ?? "";
             _badge = sourceBadge ?? "";
             _saved = alreadySaved;
+            _isStale = isStale;
+            _canRetry = false;
             _status = "";
             _expanded = false;
             _scroll = 0;
             ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
+        /// <summary>Point-anchored overload: <paramref name="inVocab"/> is the saved-to-vocab flag.</summary>
+        public void ShowWord(WordEntry entry, Point anchor, bool inVocab, bool isStale = false)
+        {
+            ShowWord(entry, "", AtPoint(anchor), inVocab, "", IntPtr.Zero, isStale);
+        }
+
         public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
-            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr), bool isStale = false)
         {
             _mode = Mode.Sentence;
             _word = null;
             _sentenceOriginal = originalText ?? "";
             _sentenceTranslation = translatedText ?? "";
             _badge = sourceBadge ?? "";
+            _isStale = isStale;
+            _canRetry = false;
             _status = "";
             _expanded = false;
             _scroll = 0;
             ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
+        public void ShowSentence(string source, string translation, Point anchor, bool isStale = false)
+        {
+            ShowSentence(source, translation, AtPoint(anchor), "", IntPtr.Zero, isStale);
+        }
+
         public void ShowError(ErrorCode error, string message, string originalText, Rectangle anchorPhysicalRect,
-            IntPtr sourceWindow = default(IntPtr))
+            IntPtr sourceWindow = default(IntPtr), bool canRetry = false)
         {
             _mode = Mode.Error;
             _word = null;
@@ -178,10 +202,53 @@ namespace ScreenDict.UI.Popup
             _errorMessage = message ?? "";
             _errorOriginal = originalText ?? "";
             _badge = "";
+            _isStale = false;
+            _canRetry = canRetry;
+            _retryDown = false;
             _status = "";
             _expanded = false;
             _scroll = 0;
             ShowInternal(anchorPhysicalRect, sourceWindow);
+        }
+
+        public void ShowError(ErrorCode error, string message, Point anchor, bool canRetry = false)
+        {
+            ShowError(error, message, "", AtPoint(anchor), IntPtr.Zero, canRetry);
+        }
+
+        /// <summary>
+        /// Lightweight placeholder shown while OCR/network work is still running. It never raises
+        /// <see cref="FirstResultPainted"/>, so timing only records the card that actually carries a result.
+        /// </summary>
+        public void ShowLoading(Rectangle anchorPhysicalRect, IntPtr sourceWindow = default(IntPtr))
+        {
+            ShowLoadingCore(anchorPhysicalRect, sourceWindow, "正在查询…");
+        }
+
+        public void ShowLoading(Point anchor, string message = "正在查询…")
+        {
+            ShowLoadingCore(AtPoint(anchor), IntPtr.Zero,
+                string.IsNullOrEmpty(message) ? "正在查询…" : message);
+        }
+
+        private void ShowLoadingCore(Rectangle anchor, IntPtr sourceWindow, string message)
+        {
+            _mode = Mode.Loading;
+            _word = null;
+            _loadingMessage = message;
+            _badge = "";
+            _isStale = false;
+            _canRetry = false;
+            _retryDown = false;
+            _status = "";
+            _expanded = false;
+            _scroll = 0;
+            ShowInternal(anchor, sourceWindow);
+        }
+
+        private static Rectangle AtPoint(Point point)
+        {
+            return new Rectangle(point.X, point.Y, 0, 0);
         }
 
         public void SetSavedState(bool saved)
@@ -251,6 +318,9 @@ namespace ScreenDict.UI.Popup
             }
 
             _closePosted = false;
+            _hoverButton = -1;
+            _retryDown = false;
+            Cursor = Cursors.Default;
             EnsureMeasure();
 
             // Results arrive after OCR/network waits. If the user moved to another window meanwhile,
@@ -286,7 +356,7 @@ namespace ScreenDict.UI.Popup
             Reflow();
             PlaceWindow(false);
 
-            _pendingFirstPaint = true;
+            _pendingFirstPaint = _mode != Mode.Loading;
             if (!Visible) Show();
             PlaceWindow(true);
             PopupNative.ExcludeFromCapture(Handle);
@@ -347,6 +417,8 @@ namespace ScreenDict.UI.Popup
                     return 460;
                 case Mode.Error:
                     return 430;
+                case Mode.Loading:
+                    return 240;
                 default:
                     return 400;
             }
@@ -392,12 +464,13 @@ namespace ScreenDict.UI.Popup
             _starRect = Rectangle.Empty;
             _audioRect = Rectangle.Empty;
             _expandRect = Rectangle.Empty;
+            _retryRect = Rectangle.Empty;
 
             if (_mode == Mode.Word)
             {
-                int btnWidth = S(56);
+                int btnWidth = S(30);
                 int btnHeight = S(26);
-                int gap = S(6);
+                int gap = S(4);
                 int buttonTop = S(12);
                 _expandRect = new Rectangle(_clientWidth - pad - btnWidth, buttonTop, btnWidth, btnHeight);
                 _audioRect = new Rectangle(_expandRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
@@ -414,12 +487,26 @@ namespace ScreenDict.UI.Popup
 
                 y = BuildWordContent(g, pad, inner);
             }
+            else if (_mode == Mode.Loading)
+            {
+                // One-row card: indicator + message, no body to measure.
+                _titleTop = S(10);
+                _titleHeight = LineHeight(g, _fonts.Body);
+                _subHeight = 0;
+                _headerHeight = _titleTop * 2 + _titleHeight;
+                y = 0;
+            }
             else
             {
                 _titleTop = S(12);
                 _titleHeight = LineHeight(g, _fonts.Title);
                 _subHeight = 0;
                 _headerHeight = _titleTop + _titleHeight + S(10);
+
+                if (_mode == Mode.Error && _canRetry)
+                {
+                    _retryRect = new Rectangle(_clientWidth - pad - S(58), S(10), S(58), S(26));
+                }
 
                 if (_mode == Mode.Sentence)
                 {
@@ -664,7 +751,7 @@ namespace ScreenDict.UI.Popup
                 case ErrorCode.Network:
                     return "网络连接失败，请检查网络后重试";
                 case ErrorCode.Timeout:
-                    return "请求超时，请稍后重试";
+                    return "请求超时，请重试";
                 case ErrorCode.Parse:
                     return "返回数据解析失败";
                 case ErrorCode.NotFound:
@@ -678,9 +765,9 @@ namespace ScreenDict.UI.Popup
                 case ErrorCode.AudioUnavailable:
                     return "发音暂不可用";
                 case ErrorCode.KeyPoisoned:
-                    return "快捷键注册失败，请在设置中更换";
+                    return "翻译服务校验失败，请稍后重试";
                 default:
-                    return "查询失败，请稍后重试";
+                    return "服务暂时不可用，请重试";
             }
         }
 
@@ -692,6 +779,8 @@ namespace ScreenDict.UI.Popup
                     return _expanded
                         ? "← 收起 · S 收藏 · P 发音 · Esc 关闭"
                         : "S 收藏 · P 发音 · → 展开 · Esc 关闭";
+                case Mode.Loading:
+                    return "Esc 取消";
                 default:
                     return "Esc 关闭";
             }
@@ -780,6 +869,7 @@ namespace ScreenDict.UI.Popup
             PaintFooter(g);
             PaintHeader(g);
             PaintChromeButtons(g);
+            PaintRetryButton(g);
             PaintScrollbar(g);
             PaintBorder(g);
 
@@ -800,9 +890,28 @@ namespace ScreenDict.UI.Popup
         private void PaintHeader(Graphics g)
         {
             int pad = S(14);
+            if (_mode == Mode.Loading)
+            {
+                int ring = S(14);
+                int ringTop = _titleTop + Math.Max(0, (_titleHeight - ring) / 2);
+                PopupTheme.DrawSpinner(g, new RectangleF(pad, ringTop, ring, ring), PopupTheme.Accent);
+
+                int textX = pad + ring + S(9);
+                int textWidth = Math.Max(S(40), _clientWidth - textX - pad);
+                using (var brush = new SolidBrush(PopupTheme.TextPrimary))
+                {
+                    g.DrawString(PopupTheme.Ellipsize(g, _loadingMessage, _fonts.Body, textWidth),
+                        _fonts.Body, brush,
+                        new RectangleF(textX, _titleTop, textWidth, _titleHeight), _formatLeftMiddle);
+                }
+                return;
+            }
+
             if (_mode == Mode.Word)
             {
-                int titleMax = Math.Max(S(40), _starRect.Left - pad - S(8));
+                float rightEdge = _starRect.Width > 0 ? _starRect.Left - S(8) : _clientWidth - pad;
+                float stale = PaintStaleBadge(g, rightEdge);
+                int titleMax = Math.Max(S(40), (int)Math.Round(rightEdge - pad - stale));
                 string title = _word != null && !string.IsNullOrEmpty(_word.Word) ? _word.Word : "未找到";
                 using (var brush = new SolidBrush(PopupTheme.TextPrimary))
                 {
@@ -825,55 +934,82 @@ namespace ScreenDict.UI.Popup
             }
 
             bool isError = _mode == Mode.Error;
+            float headerRight = isError && _retryRect.Width > 0 ? _retryRect.Left - S(8) : _clientWidth - pad;
+            headerRight -= PaintStaleBadge(g, headerRight);
             string header = isError ? "查询失败" : "句子翻译";
+            int headerWidth = Math.Max(S(40), (int)Math.Round(headerRight - pad));
             using (var brush = new SolidBrush(isError ? PopupTheme.Error : PopupTheme.TextPrimary))
             {
                 g.DrawString(header, _fonts.Title, brush,
-                    new RectangleF(pad, _titleTop, _clientWidth - pad * 2, _titleHeight), _formatLeft);
+                    new RectangleF(pad, _titleTop, headerWidth, _titleHeight), _formatLeft);
             }
+        }
+
+        /// <summary>Draws the "可能过期" pill right-aligned at <paramref name="rightEdge"/>; returns its width.</summary>
+        private float PaintStaleBadge(Graphics g, float rightEdge)
+        {
+            if (!_isStale) return 0f;
+
+            const string text = "可能过期";
+            int padX = S(8);
+            float width = PopupTheme.Measure(g, text, _fonts.Badge) + padX * 2;
+            float height = S(18);
+            float top = _titleTop + Math.Max(0f, (_titleHeight - height) / 2f);
+            var pill = new Rectangle((int)Math.Round(rightEdge - width), (int)Math.Round(top),
+                (int)Math.Round(width), (int)Math.Round(height));
+
+            PopupTheme.FillRoundRect(g, pill, (int)Math.Round(height / 2f), PopupTheme.AccentSoft);
+            using (var brush = new SolidBrush(PopupTheme.Accent))
+            {
+                g.DrawString(text, _fonts.Badge, brush, pill, _formatCenter);
+            }
+            return width + S(6);
         }
 
         private void PaintChromeButtons(Graphics g)
         {
             if (_mode != Mode.Word) return;
-            PaintIconButton(g, _starRect, 0, _saved ? PopupTheme.Star : PopupTheme.TextSecondary, "S");
-            PaintIconButton(g, _audioRect, 1, PopupTheme.TextSecondary, "P");
-            PaintIconButton(g, _expandRect, 2, PopupTheme.TextSecondary, "");
+            PaintIconButton(g, _starRect, 0, _saved ? PopupTheme.Star : PopupTheme.TextSecondary);
+            PaintIconButton(g, _audioRect, 1, PopupTheme.TextSecondary);
+            PaintIconButton(g, _expandRect, 2, PopupTheme.TextSecondary);
         }
 
-        private void PaintIconButton(Graphics g, Rectangle rect, int kind, Color iconColor, string letter)
+        private void PaintIconButton(Graphics g, Rectangle rect, int kind, Color iconColor)
         {
             if (rect.Width <= 0 || rect.Height <= 0) return;
             Color fill = _hoverButton == kind ? PopupTheme.ButtonHover : PopupTheme.ButtonBackground;
             PopupTheme.FillRoundRect(g, rect, S(6), fill);
 
-            int iconSize = S(14);
-            float iconY = rect.Y + (rect.Height - iconSize) / 2f;
-            var iconBox = new RectangleF(rect.X + S(8), iconY, iconSize, iconSize);
+            int iconSize = S(15);
+            int iconX = rect.X + (rect.Width - iconSize) / 2;
+            int iconY = rect.Y + (rect.Height - iconSize) / 2;
+            var iconBox = new RectangleF(iconX, iconY, iconSize, iconSize);
 
-            if (kind == 0)
+            switch (kind)
             {
-                PopupTheme.DrawStar(g, iconBox, iconColor, _saved);
+                case 0:
+                    PopupTheme.DrawStar(g, iconBox, iconColor, _saved);
+                    break;
+                case 1:
+                    PopupTheme.DrawSpeaker(g, iconBox, iconColor);
+                    break;
+                default:
+                    PopupTheme.DrawArrow(g, iconBox, iconColor, _expanded);
+                    break;
             }
-            else if (kind == 1)
-            {
-                PopupTheme.DrawSpeaker(g, iconBox, iconColor);
-            }
-            else
-            {
-                var arrowBox = new RectangleF(rect.X + (rect.Width - S(16)) / 2f,
-                    rect.Y + (rect.Height - S(12)) / 2f, S(16), S(12));
-                PopupTheme.DrawArrow(g, arrowBox, iconColor, _expanded);
-            }
+        }
 
-            if (letter.Length > 0)
+        private void PaintRetryButton(Graphics g)
+        {
+            if (!_canRetry || _retryRect.Width <= 0) return;
+
+            Color fill = _retryDown ? PopupTheme.AccentPressed
+                : _hoverButton == 3 ? PopupTheme.AccentHover
+                : PopupTheme.Accent;
+            PopupTheme.FillRoundRect(g, _retryRect, S(6), fill);
+            using (var brush = new SolidBrush(Color.White))
             {
-                using (var brush = new SolidBrush(PopupTheme.TextSecondary))
-                {
-                    g.DrawString(letter, _fonts.Hint, brush,
-                        new RectangleF(rect.X + S(27), rect.Y, rect.Width - S(30), rect.Height),
-                        _formatLeftMiddle);
-                }
+                g.DrawString("重试", _fonts.Button, brush, _retryRect, _formatCenter);
             }
         }
 
@@ -992,6 +1128,15 @@ namespace ScreenDict.UI.Popup
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            if (_mode == Mode.Error && _canRetry)
+            {
+                if (_retryRect.Contains(e.Location))
+                {
+                    _retryDown = true;
+                    Invalidate(_retryRect);
+                }
+                return;
+            }
             if (_mode != Mode.Word) return;
             if (_starRect.Contains(e.Location))
             {
@@ -1007,6 +1152,16 @@ namespace ScreenDict.UI.Popup
             }
         }
 
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!_retryDown) return;
+            _retryDown = false;
+            bool inside = _retryRect.Contains(e.Location);
+            Invalidate(_retryRect);
+            if (inside) RaiseRetryRequested();
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
@@ -1016,6 +1171,10 @@ namespace ScreenDict.UI.Popup
                 if (_starRect.Contains(e.Location)) hover = 0;
                 else if (_audioRect.Contains(e.Location)) hover = 1;
                 else if (_expandRect.Contains(e.Location)) hover = 2;
+            }
+            else if (_mode == Mode.Error && _canRetry && _retryRect.Contains(e.Location))
+            {
+                hover = 3;
             }
             if (hover != _hoverButton)
             {
@@ -1028,9 +1187,10 @@ namespace ScreenDict.UI.Popup
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (_hoverButton != -1)
+            if (_hoverButton != -1 || _retryDown)
             {
                 _hoverButton = -1;
+                _retryDown = false;
                 Cursor = Cursors.Default;
                 Invalidate();
             }
@@ -1136,6 +1296,12 @@ namespace ScreenDict.UI.Popup
             if (handler != null) handler(this, EventArgs.Empty);
         }
 
+        private void RaiseRetryRequested()
+        {
+            EventHandler handler = RetryRequested;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
         private void RaiseDismissed()
         {
             EventHandler handler = Dismissed;
@@ -1151,6 +1317,7 @@ namespace ScreenDict.UI.Popup
             _pendingFirstPaint = false;
             _closePosted = false;
             _hoverButton = -1;
+            _retryDown = false;
             if (IsHandleCreated) Hide();
             _scroll = 0;
             if (wasVisible && userInitiated) RaiseDismissed();
@@ -1236,6 +1403,14 @@ namespace ScreenDict.UI.Popup
                 bool ours = foreground == _sourceForeground || foreground == Handle;
                 if (ours && !HasModifier())
                 {
+                    if (key == PopupNative.VK_ESCAPE && _mode == Mode.Loading)
+                    {
+                        // The loading card owns no visible result: hide it here and let the same
+                        // press reach the app's cancel hook, instead of swallowing it twice.
+                        HideInternal(true);
+                        return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+                    }
+
                     if (key == PopupNative.VK_ESCAPE)
                     {
                         // Hide from the posted action, but keep the keyboard hook installed so key

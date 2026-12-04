@@ -16,7 +16,10 @@ namespace ScreenDict.UI.Popup
         public static readonly Color TextPrimary = Color.FromArgb(27, 31, 36);
         public static readonly Color TextSecondary = Color.FromArgb(104, 112, 122);
         public static readonly Color Hint = Color.FromArgb(152, 159, 168);
-        public static readonly Color Accent = Color.FromArgb(47, 111, 235);
+        public static readonly Color Accent = Color.FromArgb(79, 70, 229); // #4F46E5
+        public static readonly Color AccentHover = Color.FromArgb(67, 56, 202);
+        public static readonly Color AccentPressed = Color.FromArgb(55, 48, 163);
+        public static readonly Color AccentSoft = Color.FromArgb(238, 239, 253);
         public static readonly Color Star = Color.FromArgb(240, 168, 40);
         public static readonly Color Error = Color.FromArgb(214, 69, 69);
         public static readonly Color ButtonBackground = Color.FromArgb(239, 242, 246);
@@ -188,11 +191,26 @@ namespace ScreenDict.UI.Popup
             return best;
         }
 
+        /// <summary>Stroke width in device pixels, rounded so DPI-scaled icons keep an even weight.</summary>
+        public static float StrokeFor(float size)
+        {
+            float stroke = size * 0.10f;
+            return stroke < 1.25f ? 1f : (float)Math.Round(stroke);
+        }
+
+        private static RectangleF CenteredSquare(RectangleF box, float size)
+        {
+            return new RectangleF(box.X + (box.Width - size) / 2f, box.Y + (box.Height - size) / 2f, size, size);
+        }
+
         public static void DrawStar(Graphics g, RectangleF box, Color color, bool filled)
         {
-            float cx = box.X + box.Width / 2f;
-            float cy = box.Y + box.Height / 2f;
-            float outer = Math.Min(box.Width, box.Height) / 2f;
+            float size = Math.Min(box.Width, box.Height);
+            RectangleF square = CenteredSquare(box, size);
+            float stroke = StrokeFor(size);
+            float cx = square.X + size / 2f;
+            float cy = square.Y + size / 2f;
+            float outer = size / 2f - stroke / 2f;
             float inner = outer * 0.46f;
             var points = new PointF[10];
             for (int i = 0; i < 10; i++)
@@ -206,60 +224,76 @@ namespace ScreenDict.UI.Popup
             if (filled)
             {
                 using (var brush = new SolidBrush(color)) g.FillPolygon(brush, points);
+                return;
             }
-            else
+            using (var pen = new Pen(color, stroke))
             {
-                using (var pen = new Pen(color, Math.Max(1f, outer * 0.16f)))
-                {
-                    pen.LineJoin = LineJoin.Round;
-                    g.DrawPolygon(pen, points);
-                }
+                pen.LineJoin = LineJoin.Round;
+                g.DrawPolygon(pen, points);
             }
         }
 
         public static void DrawSpeaker(Graphics g, RectangleF box, Color color)
         {
-            float w = box.Width;
-            float h = box.Height;
+            float size = Math.Min(box.Width, box.Height);
+            RectangleF square = CenteredSquare(box, size);
+            float stroke = StrokeFor(size);
+            float x = square.X;
+            float y = square.Y;
             var cone = new[]
             {
-                new PointF(box.X + w * 0.10f, box.Y + h * 0.38f),
-                new PointF(box.X + w * 0.32f, box.Y + h * 0.38f),
-                new PointF(box.X + w * 0.54f, box.Y + h * 0.16f),
-                new PointF(box.X + w * 0.54f, box.Y + h * 0.84f),
-                new PointF(box.X + w * 0.32f, box.Y + h * 0.62f),
-                new PointF(box.X + w * 0.10f, box.Y + h * 0.62f)
+                new PointF(x + size * 0.10f, y + size * 0.37f),
+                new PointF(x + size * 0.31f, y + size * 0.37f),
+                new PointF(x + size * 0.53f, y + size * 0.15f),
+                new PointF(x + size * 0.53f, y + size * 0.85f),
+                new PointF(x + size * 0.31f, y + size * 0.63f),
+                new PointF(x + size * 0.10f, y + size * 0.63f)
             };
             using (var brush = new SolidBrush(color)) g.FillPolygon(brush, cone);
-            using (var pen = new Pen(color, Math.Max(1f, h * 0.09f)))
+            using (var pen = new Pen(color, stroke))
             {
-                g.DrawArc(pen, box.X + w * 0.54f, box.Y + h * 0.30f, w * 0.30f, h * 0.40f, -55f, 110f);
-                g.DrawArc(pen, box.X + w * 0.50f, box.Y + h * 0.12f, w * 0.56f, h * 0.76f, -55f, 110f);
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawArc(pen, x + size * 0.53f, y + size * 0.31f, size * 0.28f, size * 0.38f, -52f, 104f);
+                g.DrawArc(pen, x + size * 0.51f, y + size * 0.13f, size * 0.52f, size * 0.74f, -52f, 104f);
             }
         }
 
+        /// <summary>Chevron used by the expand/collapse button; <paramref name="left"/> points it left.</summary>
         public static void DrawArrow(Graphics g, RectangleF box, Color color, bool left)
         {
-            float midY = box.Y + box.Height / 2f;
-            float x1 = box.X + box.Width * 0.15f;
-            float x2 = box.X + box.Width * 0.85f;
-            float head = box.Height * 0.30f;
-            using (var pen = new Pen(color, Math.Max(1f, box.Height * 0.10f)))
+            float size = Math.Min(box.Width, box.Height);
+            RectangleF square = CenteredSquare(box, size);
+            float stroke = StrokeFor(size);
+            float cx = square.X + size / 2f;
+            float cy = square.Y + size / 2f;
+            float half = size * 0.27f;
+            float reach = size * 0.20f;
+            using (var pen = new Pen(color, stroke))
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
                 pen.LineJoin = LineJoin.Round;
-                g.DrawLine(pen, x1, midY, x2, midY);
-                if (left)
-                {
-                    g.DrawLine(pen, x2, midY, x2 - head, midY - head);
-                    g.DrawLine(pen, x2, midY, x2 - head, midY + head);
-                }
-                else
-                {
-                    g.DrawLine(pen, x1, midY, x1 + head, midY - head);
-                    g.DrawLine(pen, x1, midY, x1 + head, midY + head);
-                }
+                float tip = left ? cx - reach : cx + reach;
+                float tail = left ? cx + reach : cx - reach;
+                g.DrawLine(pen, tail, cy - half, tip, cy);
+                g.DrawLine(pen, tip, cy, tail, cy + half);
+            }
+        }
+
+        /// <summary>Static arc used as the loading indicator; no animation keeps paint cheap.</summary>
+        public static void DrawSpinner(Graphics g, RectangleF box, Color color)
+        {
+            float size = Math.Min(box.Width, box.Height);
+            RectangleF square = CenteredSquare(box, size);
+            float stroke = Math.Max(1.5f, (float)Math.Round(size * 0.17f));
+            float inset = stroke / 2f;
+            var arc = new RectangleF(square.X + inset, square.Y + inset, size - stroke, size - stroke);
+            using (var pen = new Pen(color, stroke))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawArc(pen, arc, -90f, 285f);
             }
         }
     }
