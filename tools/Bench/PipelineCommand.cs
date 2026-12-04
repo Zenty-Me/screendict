@@ -21,6 +21,8 @@ namespace ScreenDict.Bench
         // add bounded work on the same flight; the sentence gate stays at 900 ms.
         private const double WordBudgetP95Ms = 600.0;
         private const double SentenceBudgetP95Ms = 900.0;
+        // Approved global budget over every successful sample of both groups.
+        private const double GlobalBudgetP99Ms = 1500.0;
 
         public static int Run(string[] argv)
         {
@@ -78,6 +80,7 @@ namespace ScreenDict.Bench
                 result.Skip("pipeline/sentence", "no OCR language pack installed");
                 result.Skip("pipeline/budget/word", "no OCR language pack installed");
                 result.Skip("pipeline/budget/sentence", "no OCR language pack installed");
+                result.Skip("pipeline/budget/global_p99", "no OCR language pack installed");
                 SampleBuilder.DisposeAll(words);
                 SampleBuilder.DisposeAll(sentences);
                 return Program.Finish(result, outDir, "pipeline");
@@ -154,12 +157,18 @@ namespace ScreenDict.Bench
 
                 var wordP95 = wordRun.P95("total");
                 var sentenceP95 = sentenceRun.P95("total");
+                var allTotals = new List<double>(wordRun.Successes.Count + sentenceRun.Successes.Count);
+                foreach (var t in wordRun.Successes) allTotals.Add(t.Total);
+                foreach (var t in sentenceRun.Successes) allTotals.Add(t.Total);
+                var globalP99 = Stats.NearestRank(Stats.Sorted(allTotals), 0.99);
                 if (online && network != "off")
                 {
                     var wordOk = wordRun.Successes.Count >= wordTarget && wordRun.FailCount == 0 &&
                                  wordP95 >= 0 && wordP95 <= WordBudgetP95Ms;
                     var sentenceOk = sentenceRun.Successes.Count >= sentenceTarget && sentenceRun.FailCount == 0 &&
                                      sentenceP95 >= 0 && sentenceP95 <= SentenceBudgetP95Ms;
+                    var globalOk = wordRun.FailCount == 0 && sentenceRun.FailCount == 0 &&
+                                   allTotals.Count > 0 && globalP99 <= GlobalBudgetP99Ms;
                     result.Check(wordOk, "pipeline/budget/word",
                         corpusTag + wordRun.Successes.Count + " ok, p95=" + wordP95.ToString("0.0") + "ms <= " + WordBudgetP95Ms,
                         corpusTag + "ok=" + wordRun.Successes.Count + " fail=" + wordRun.FailCount +
@@ -168,6 +177,12 @@ namespace ScreenDict.Bench
                         corpusTag + sentenceRun.Successes.Count + " ok, p95=" + sentenceP95.ToString("0.0") + "ms <= " + SentenceBudgetP95Ms,
                         corpusTag + "ok=" + sentenceRun.Successes.Count + " fail=" + sentenceRun.FailCount +
                         " p95=" + sentenceP95.ToString("0.0") + "ms budget=" + SentenceBudgetP95Ms);
+                    result.Check(globalOk, "pipeline/budget/global_p99",
+                        corpusTag + allTotals.Count + " ok, p99=" + globalP99.ToString("0.0") + "ms <= " +
+                        GlobalBudgetP99Ms,
+                        corpusTag + "ok=" + allTotals.Count + " wordFail=" + wordRun.FailCount +
+                        " sentenceFail=" + sentenceRun.FailCount + " p99=" + globalP99.ToString("0.0") +
+                        "ms budget=" + GlobalBudgetP99Ms);
                 }
                 else
                 {
@@ -176,6 +191,7 @@ namespace ScreenDict.Bench
                         : "offline (" + probeDetail + "); online acceptance SKIP pending connectivity";
                     result.Skip("pipeline/budget/word", corpusTag + reason);
                     result.Skip("pipeline/budget/sentence", corpusTag + reason);
+                    result.Skip("pipeline/budget/global_p99", corpusTag + reason);
                 }
 
                 if (transport != null) transport.Dispose();

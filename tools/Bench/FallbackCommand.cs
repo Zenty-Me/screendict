@@ -88,6 +88,8 @@ namespace ScreenDict.Bench
                 new FixtureCase { Name = "http_429" },
                 new FixtureCase { Name = "http_500" },
                 new FixtureCase { Name = "http_500_persistent" },
+                new FixtureCase { Name = "fast_disconnect" },
+                new FixtureCase { Name = "fast_disconnect_persistent" },
                 new FixtureCase { Name = "http_400" },
                 new FixtureCase { Name = "http_403" },
                 new FixtureCase { Name = "slow_first_attempt" },
@@ -348,6 +350,20 @@ namespace ScreenDict.Bench
                         // Outage stays down: one bounded retry, then Network (or stale).
                         FixtureServer.RespondAfter(ctx, 120, 500, "text/plain", Bytes("internal error"));
                         return;
+                    case "fast_disconnect":
+                        // A real TCP reset on attempt one; the bounded retry must recover fresh.
+                        if (attempt == 1)
+                        {
+                            Abort(ctx);
+                            return;
+                        }
+                        FixtureServer.RespondAfter(ctx, 60, 200, "application/json",
+                            Bytes(FixturePayloads.WordJsonObjects));
+                        return;
+                    case "fast_disconnect_persistent":
+                        // The connection never completes: one bounded retry, then Network (or stale).
+                        Abort(ctx);
+                        return;
                     case "http_400":
                         FixtureServer.RespondAfter(ctx, 60, 400, "text/plain", Bytes("bad request"));
                         return;
@@ -422,6 +438,13 @@ namespace ScreenDict.Bench
                     return usesStale
                         ? Expectation.Stale(2, 300, 1600, 230, 900)
                         : Expectation.Failure(ErrorCode.Network, 2, 300, 1600, 230, 900);
+                case "fast_disconnect":
+                    // A transport-level reset maps to Network and takes the same single bounded retry.
+                    return Expectation.Fresh(2, 250, 1400, 230, 900);
+                case "fast_disconnect_persistent":
+                    return usesStale
+                        ? Expectation.Stale(2, 250, 1600, 230, 900)
+                        : Expectation.Failure(ErrorCode.Network, 2, 250, 1600, 230, 900);
                 case "http_400":
                 case "http_403":
                     // Definitive rejection: never retried and never masked by stale.
@@ -754,8 +777,12 @@ namespace ScreenDict.Bench
                                 if (outcome.Error != ErrorCode.None)
                                 {
                                     fail++;
+                                    // Only an unreachable/unusable upstream is a missed stale rescue; a
+                                    // definitive HttpRejected/NotFound/Parse is the correct answer.
                                     bool wasWarmed;
-                                    if (warmed.TryGetValue(KeyOf(item), out wasWarmed) && wasWarmed) failWarmed++;
+                                    if (IsFallbackEligible(outcome.Error) &&
+                                        warmed.TryGetValue(KeyOf(item), out wasWarmed) && wasWarmed)
+                                        failWarmed++;
                                 }
                                 else if (outcome.Source == "stale") staleHits++;
                                 else ok++;
@@ -799,6 +826,25 @@ namespace ScreenDict.Bench
 
             result.AddTable(table.ToArray());
             return Program.Finish(result, outDir, "fallback");
+        }
+
+        /// <summary>Mirrors LookupCoordinator.CanFallback: stale may mask only an unreachable upstream.</summary>
+        private static bool IsFallbackEligible(ErrorCode error)
+        {
+            return error == ErrorCode.Network || error == ErrorCode.Timeout ||
+                   error == ErrorCode.RateLimited || error == ErrorCode.KeyPoisoned;
+        }
+
+        /// <summary>Drops the connection with no response, so the client sees a transport failure.</summary>
+        private static void Abort(HttpListenerContext ctx)
+        {
+            try
+            {
+                ctx.Response.Abort();
+            }
+            catch (Exception)
+            {
+            }
         }
 
         private static LookupCoordinator BuildLive(Strategy strategy, WinHttpTransport transport, string[] modes,
