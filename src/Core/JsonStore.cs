@@ -77,7 +77,7 @@ namespace ScreenDict.Core
                         if (daily == null)
                             throw new InvalidDataException("vocab.json 'daily' must be an object.");
 
-                        day = JsonValues.GetString(daily, "day");
+                        day = ReadDailyDay(daily);
                         newUsed = ReadDailyCounter(daily, "new");
                         reviewUsed = ReadDailyCounter(daily, "review");
                     }
@@ -289,6 +289,23 @@ namespace ScreenDict.Core
             return root;
         }
 
+        private static string ReadDailyDay(Dictionary<string, object> daily)
+        {
+            object value;
+            if (!daily.TryGetValue("day", out value) || value == null) return "";
+
+            var text = value as string;
+            if (text == null || (text.Length > 0 && !IsDayString(text)))
+                throw new InvalidDataException("vocab.json 'daily.day' must be a yyyy-MM-dd date string.");
+            return text;
+        }
+
+        private static bool IsDayString(string text)
+        {
+            DateTime parsed;
+            return DateTime.TryParseExact(text, DayFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed);
+        }
+
         private static int ReadDailyCounter(Dictionary<string, object> daily, string key)
         {
             object value;
@@ -326,26 +343,94 @@ namespace ScreenDict.Core
             if (word.Length == 0)
                 throw new InvalidDataException("vocab.json contains a word entry without 'w'.");
 
-            var addedAt = JsonValues.GetDate(node, "addedAt", DateTime.UtcNow);
-            var item = new VocabItem
+            var addedAt = ReadOptionalDate(node, "addedAt", DateTime.UtcNow);
+            var reps = ReadOptionalCount(node, "reps");
+            var lapses = ReadOptionalCount(node, "lapses");
+            return new VocabItem
             {
                 Word = word,
-                Phone = JsonValues.GetString(node, "phone"),
+                Phone = ReadOptionalString(node, "phone"),
                 Definitions = ParseDefinitions(node),
-                Context = JsonValues.GetString(node, "ctx"),
+                Context = ReadOptionalString(node, "ctx"),
                 AddedAt = addedAt,
-                Ease = Math.Max(1.3, JsonValues.GetDouble(node, "ease", 2.5)),
-                Interval = Math.Max(0, JsonValues.GetInt(node, "interval", 0)),
-                Due = JsonValues.GetDate(node, "due", addedAt),
-                Reps = Math.Max(0, JsonValues.GetInt(node, "reps", 0)),
-                Lapses = Math.Max(0, JsonValues.GetInt(node, "lapses", 0))
+                Ease = ReadOptionalEase(node),
+                Interval = ReadOptionalCount(node, "interval"),
+                Due = ReadOptionalDate(node, "due", addedAt),
+                Reps = reps,
+                Lapses = lapses,
+                HasBeenGraded = ReadOptionalBool(node, "hasBeenGraded", reps > 0 || lapses > 0)
             };
+        }
 
-            object graded;
-            item.HasBeenGraded = node.TryGetValue("hasBeenGraded", out graded) && graded != null
-                ? Convert.ToBoolean(graded, CultureInfo.InvariantCulture)
-                : item.Reps > 0 || item.Lapses > 0;
-            return item;
+        private static string ReadOptionalString(Dictionary<string, object> node, string key)
+        {
+            object value;
+            if (!node.TryGetValue(key, out value) || value == null) return "";
+
+            var text = value as string;
+            if (text == null)
+                throw new InvalidDataException("vocab.json '" + key + "' must be a string.");
+            return text;
+        }
+
+        private static DateTime ReadOptionalDate(Dictionary<string, object> node, string key, DateTime fallback)
+        {
+            object value;
+            if (!node.TryGetValue(key, out value) || value == null) return fallback;
+
+            var text = value as string;
+            DateTime parsed;
+            if (text == null || !DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed))
+                throw new InvalidDataException("vocab.json '" + key + "' must be a valid timestamp string.");
+
+            if (parsed.Kind == DateTimeKind.Utc) return parsed;
+            if (parsed.Kind == DateTimeKind.Unspecified) return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
+            return parsed.ToUniversalTime();
+        }
+
+        private static double ReadOptionalEase(Dictionary<string, object> node)
+        {
+            object value;
+            if (!node.TryGetValue("ease", out value) || value == null) return 2.5;
+
+            double ease;
+            if (value is int) ease = (int)value;
+            else if (value is long) ease = (long)value;
+            else if (value is double) ease = (double)value;
+            else if (value is decimal) ease = (double)(decimal)value;
+            else throw new InvalidDataException("vocab.json 'ease' must be a finite number >= 1.3.");
+
+            if (double.IsNaN(ease) || double.IsInfinity(ease) || ease < 1.3)
+                throw new InvalidDataException("vocab.json 'ease' must be a finite number >= 1.3.");
+            return ease;
+        }
+
+        private static int ReadOptionalCount(Dictionary<string, object> node, string key)
+        {
+            object value;
+            if (!node.TryGetValue(key, out value) || value == null) return 0;
+
+            if (value is int)
+            {
+                var number = (int)value;
+                if (number >= 0) return number;
+            }
+            else if (value is long)
+            {
+                var wide = (long)value;
+                if (wide >= 0 && wide <= int.MaxValue) return (int)wide;
+            }
+
+            throw new InvalidDataException("vocab.json '" + key + "' must be a non-negative integer.");
+        }
+
+        private static bool ReadOptionalBool(Dictionary<string, object> node, string key, bool fallback)
+        {
+            object value;
+            if (!node.TryGetValue(key, out value) || value == null) return fallback;
+
+            if (value is bool) return (bool)value;
+            throw new InvalidDataException("vocab.json '" + key + "' must be a boolean.");
         }
 
         private void UpsertCore(VocabItem item)
