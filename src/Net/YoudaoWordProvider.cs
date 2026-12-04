@@ -131,8 +131,8 @@ namespace ScreenDict.Net
         private int RemainingMs(Stopwatch stopwatch)
         {
             long left = _totalTimeoutMs - (long)stopwatch.Elapsed.TotalMilliseconds;
-            if (left <= 0) return 0;
-            return left > int.MaxValue ? int.MaxValue : (int)left;
+            int local = left <= 0 ? 0 : (left > int.MaxValue ? int.MaxValue : (int)left);
+            return LookupBudget.ClampRemainingMs(local);
         }
 
         private static Dictionary<string, string> BuildHeaders()
