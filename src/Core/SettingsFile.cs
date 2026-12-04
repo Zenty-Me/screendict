@@ -61,7 +61,9 @@ namespace ScreenDict.Core
                     DailyNewLimit = JsonValues.GetInt(root, "dailyNewLimit", 100),
                     DailyReviewLimit = JsonValues.GetInt(root, "dailyReviewLimit", 100),
                     UsAudio = JsonValues.GetBool(root, "usAudio", true),
-                    OutfoxSearchUserId = JsonValues.GetString(root, "outfoxSearchUserId")
+                    OutfoxSearchUserId = JsonValues.GetString(root, "outfoxSearchUserId"),
+                    // Missing or null means the user never turned the cache off.
+                    AllowStaleCache = JsonValues.GetBool(root, "allowStaleCache", true)
                 };
 
                 if (settings.DailyNewLimit < 0)
@@ -85,6 +87,7 @@ namespace ScreenDict.Core
                 { "dailyNewLimit", settings.DailyNewLimit },
                 { "dailyReviewLimit", settings.DailyReviewLimit },
                 { "usAudio", settings.UsAudio },
+                { "allowStaleCache", settings.AllowStaleCache },
                 { "outfoxSearchUserId", settings.OutfoxSearchUserId ?? "" }
             };
 

@@ -38,6 +38,7 @@ namespace ScreenDict.App
         private readonly NotifyIcon _tray;
         private ToolStripMenuItem _dueItem;
         private ToolStripMenuItem _hotkeyItem;
+        private ToolStripMenuItem _staleItem;
 
         private SelectionForm _selection;
         private PopupForm _popup;
@@ -66,6 +67,14 @@ namespace ScreenDict.App
         private bool _ocrUnavailableNotified;
         private bool _shuttingDown;
         private int _generation;
+
+        private StaleCacheStore _staleCache;
+        private Icon _extractedIcon;
+        // Generation whose loading placeholder is on screen; -1 when none is.
+        private int _loadingGeneration = -1;
+        // Generation that already produced a card (result or error); -1 when none is.
+        private int _settledGeneration = -1;
+        private RetryContext _retry;
 
         public TrayContext(AppOptions options)
         {
@@ -203,6 +212,9 @@ namespace ScreenDict.App
 
             // drains every write already posted, then stops the writer thread
             if (_storage != null) _storage.Dispose();
+            // Stops the timing writer after draining it, before the process goes away.
+            if (_timing != null) { try { _timing.Dispose(); } catch (Exception) { } }
+            if (_staleCache != null) { try { _staleCache.Dispose(); } catch (Exception) { } _staleCache = null; }
             if (_transport != null) { try { _transport.Dispose(); } catch (Exception) { } _transport = null; }
 
             if (_tray != null)
@@ -215,6 +227,8 @@ namespace ScreenDict.App
                     try { Font font = menu.Font; menu.Dispose(); if (font != null) font.Dispose(); } catch (Exception) { }
                 }
                 try { _tray.Dispose(); } catch (Exception) { }
+                // Only the icon extracted from our own executable is owned here.
+                if (_extractedIcon != null) { try { _extractedIcon.Dispose(); } catch (Exception) { } _extractedIcon = null; }
             }
             try { _hotkey.Dispose(); } catch (Exception) { }
 
@@ -233,11 +247,27 @@ namespace ScreenDict.App
         private NotifyIcon BuildTray()
         {
             var tray = new NotifyIcon();
-            tray.Icon = SystemIcons.Application;
+            tray.Icon = LoadTrayIcon();
             tray.Text = "ScreenDict";
             tray.Visible = true;
             tray.DoubleClick += delegate { ShowReview(); };
             return tray;
+        }
+
+        /// <summary>Uses the executable icon so the tray matches the shortcut; disposed on exit.</summary>
+        private Icon LoadTrayIcon()
+        {
+            try
+            {
+                Icon icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (icon != null)
+                {
+                    _extractedIcon = icon;
+                    return icon;
+                }
+            }
+            catch (Exception) { }
+            return SystemIcons.Application;
         }
 
         private void BuildMenu()
@@ -263,6 +293,14 @@ namespace ScreenDict.App
             _hotkeyItem = new ToolStripMenuItem("修改快捷键…");
             _hotkeyItem.Click += delegate { EditHotkey(); };
             menu.Items.Add(_hotkeyItem);
+
+            _staleItem = new ToolStripMenuItem("允许使用缓存结果")
+            {
+                CheckOnClick = true,
+                Checked = _settings.AllowStaleCache
+            };
+            _staleItem.Click += delegate { ApplyStaleCacheSetting(); };
+            menu.Items.Add(_staleItem);
             menu.Items.Add(new ToolStripSeparator());
 
             var openDir = new ToolStripMenuItem("打开数据目录");
@@ -285,6 +323,19 @@ namespace ScreenDict.App
         private void UpdateHotkeyCaption()
         {
             if (_hotkeyItem != null) _hotkeyItem.Text = "修改快捷键…  (" + DescribeHotkey(_settings.HotkeyModifiers, _settings.HotkeyVk) + ")";
+        }
+
+        /// <summary>Tray toggle for the stale fallback: persists at once, applies to the next lookup.</summary>
+        private void ApplyStaleCacheSetting()
+        {
+            if (_staleItem == null) return;
+            _settings.AllowStaleCache = _staleItem.Checked;
+            if (_settingsReadOnly) return;
+            _storage.Post(delegate
+            {
+                try { _settingsFile.Save(_settings); }
+                catch (Exception) { }
+            });
         }
 
         private void RegisterHotkeys()
@@ -530,6 +581,9 @@ namespace ScreenDict.App
             double ocrMs = 0;
             LookupResult<string> ocr = null;
 
+            // Starts with the pipeline, not after OCR: the user waits for both stages.
+            StartLoadingHint(generation, ct, anchor, sourceWindow);
+
             try
             {
                 IOcrService service = null;
@@ -592,10 +646,33 @@ namespace ScreenDict.App
             }
 
             bool isSentence = TextRules.IsSentence(rawText, forceSentence);
+            try
+            {
+                await RunLookupAsync(generation, rawText, isSentence, anchor, sourceWindow, captureMs, ocrMs,
+                    confirmTimestamp, ct, true);
+            }
+            catch (Exception ex)
+            {
+                // RunPipeline is async void: a leak here would end the process.
+                _pending = null;
+                CrashLog.Write(_dataDir, ex);
+            }
+        }
+
+        /// <summary>
+        /// Lookup stage shared by a fresh round (after OCR) and a manual retry: one single-flight
+        /// request. The caller owns the loading hint.
+        /// </summary>
+        private async Task RunLookupAsync(int generation, string rawText, bool isSentence, Rectangle anchor,
+            IntPtr sourceWindow, double captureMs, double ocrMs, long confirmTimestamp, CancellationToken ct,
+            bool useCache)
+        {
             ErrorCode error = ErrorCode.None;
             string source = "";
             double netMs = 0;
             double decodeMs = 0;
+            bool isStale = false;
+            int retryCount = 0;
             WordEntry entry = null;
             string sentence = null;
 
@@ -606,8 +683,8 @@ namespace ScreenDict.App
                 LookupCoordinator coordinator = EnsureCoordinator();
                 // Starting the new request joins the same-key flight (subscribers 1 -> 2) or
                 // cancels the old one for a different key, before the old token is cancelled.
-                if (isSentence) sentenceTask = coordinator.TranslateSentenceAsync(rawText, ct);
-                else wordTask = coordinator.LookupWordAsync(rawText, ct);
+                if (isSentence) sentenceTask = coordinator.TranslateSentenceAsync(rawText, ct, useCache);
+                else wordTask = coordinator.LookupWordAsync(rawText, ct, useCache);
             }
             catch (Exception) { error = ErrorCode.Network; }
 
@@ -626,6 +703,8 @@ namespace ScreenDict.App
                         netMs = result.NetMs;
                         decodeMs = result.DecodeMs;
                         sentence = result.Value;
+                        isStale = result.IsStale;
+                        retryCount = result.RetryCount;
                     }
                     else error = ErrorCode.Parse;
                 }
@@ -639,6 +718,8 @@ namespace ScreenDict.App
                         netMs = result.NetMs;
                         decodeMs = result.DecodeMs;
                         entry = result.Value;
+                        isStale = result.IsStale;
+                        retryCount = result.RetryCount;
                     }
                     else error = ErrorCode.Parse;
                 }
@@ -668,16 +749,41 @@ namespace ScreenDict.App
                 Decode = decodeMs,
                 Ok = error == ErrorCode.None,
                 Source = source ?? "",
-                Error = error
+                Error = error,
+                IsStale = isStale,
+                RetryCount = retryCount
             };
 
             ShowResult(generation, record, error, rawText, entry, sentence, anchor, isSentence, confirmTimestamp, sourceWindow);
         }
 
+        /// <summary>
+        /// Shows "正在查询…" only when the round is still pending after 120 ms, so a memory cache
+        /// hit or a fast lookup never flashes a placeholder. Generation, cancellation and the
+        /// settled marker drop it once the round is over.
+        /// </summary>
+        private async void StartLoadingHint(int generation, CancellationToken ct, Rectangle anchor, IntPtr sourceWindow)
+        {
+            try { await Task.Delay(120, ct).ConfigureAwait(false); }
+            catch (Exception) { return; }
+
+            _hotkey.Post(delegate
+            {
+                if (_shuttingDown || generation != _generation || ct.IsCancellationRequested) return;
+                if (generation == _settledGeneration) return; // card already on screen or pending
+                _loadingGeneration = generation;
+                try { EnsurePopupForm().ShowLoading(anchor, sourceWindow); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+            });
+        }
+
         // A round that ends without a card must not leave the pre-show Esc hook installed.
         private void DropResult(int generation)
         {
-            if (generation == _generation) _hotkey.DisarmCancel();
+            if (generation != _generation) return;
+            _settledGeneration = generation;
+            _loadingGeneration = -1;
+            _hotkey.DisarmCancel();
         }
 
         private void ShowResult(int generation, TimingRecord record, ErrorCode error, string rawText,
@@ -687,7 +793,21 @@ namespace ScreenDict.App
             PopupForm popup = EnsurePopupForm();
 
             _hotkey.DisarmCancel();
+            _settledGeneration = generation;
+            _loadingGeneration = -1;
             _currentRawContext = rawText ?? "";
+            // Only a retryable failure keeps enough context for the inline "重试" button.
+            _retry = IsRetryableError(error) && !string.IsNullOrEmpty(_currentRawContext)
+                ? new RetryContext
+                {
+                    Text = _currentRawContext,
+                    IsSentence = isSentence,
+                    Anchor = anchor,
+                    SourceWindow = sourceWindow,
+                    CaptureMs = record.Capture,
+                    OcrMs = record.Ocr
+                }
+                : null;
             _pending = new PendingPaint
             {
                 Record = record,
@@ -700,18 +820,18 @@ namespace ScreenDict.App
             {
                 if (error != ErrorCode.None)
                 {
-                    popup.ShowError(error, FormatError(error), _currentRawContext, anchor, sourceWindow);
+                    popup.ShowError(error, FormatError(error), _currentRawContext, anchor, sourceWindow, _retry != null);
                 }
                 else if (isSentence)
                 {
-                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source, sourceWindow);
+                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source, sourceWindow, record.IsStale);
                 }
                 else
                 {
                     bool alreadySaved = false;
                     try { alreadySaved = _store.Get(entry.Word) != null; }
                     catch (Exception) { }
-                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source, sourceWindow);
+                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source, sourceWindow, record.IsStale);
                 }
             }
             catch (Exception ex)
@@ -722,6 +842,40 @@ namespace ScreenDict.App
 
             // The popup drops the result when the user moved to another window meanwhile.
             if (!popup.Visible) _pending = null;
+        }
+
+        /// <summary>`重试` on an error card: a new generation replays the saved text, mode and anchor.</summary>
+        private void OnRetryRequested(object sender, EventArgs e)
+        {
+            if (_shuttingDown) return;
+            RetryContext retry = _retry;
+            if (retry == null || string.IsNullOrEmpty(retry.Text)) return;
+
+            _generation++;
+            int generation = _generation;
+            CancelActiveLookup();
+            ReleaseFrame();
+
+            var cts = new CancellationTokenSource();
+            _activeCts = cts;
+            _hotkey.ArmCancel();
+            RetryLookup(generation, retry, cts);
+        }
+
+        private async void RetryLookup(int generation, RetryContext retry, CancellationTokenSource cts)
+        {
+            try
+            {
+                // Capture and OCR do not run again; the original costs stay in the timing record.
+                StartLoadingHint(generation, cts.Token, retry.Anchor, retry.SourceWindow);
+                await RunLookupAsync(generation, retry.Text, retry.IsSentence, retry.Anchor, retry.SourceWindow,
+                    retry.CaptureMs, retry.OcrMs, Stopwatch.GetTimestamp(), cts.Token, false);
+            }
+            catch (Exception ex)
+            {
+                _pending = null;
+                CrashLog.Write(_dataDir, ex);
+            }
         }
 
         private void OnFirstResultPainted(object sender, long paintedTimestamp)
@@ -742,6 +896,12 @@ namespace ScreenDict.App
         private void OnPopupDismissed(object sender, EventArgs e)
         {
             _pending = null;
+            if (_loadingGeneration != _generation) return;
+            // The placeholder was closed (Esc, click away or source window lost): the late result
+            // must not reopen the popup.
+            _loadingGeneration = -1;
+            _generation++;
+            CancelActiveLookup();
         }
 
         private void OnSaveRequested(object sender, EventArgs e)
@@ -990,6 +1150,7 @@ namespace ScreenDict.App
                     created.AudioRequested += OnPopupAudioRequested;
                     created.Dismissed += OnPopupDismissed;
                     created.FirstResultPainted += OnFirstResultPainted;
+                    created.RetryRequested += OnRetryRequested;
                     _popup = created;
                 }
                 return _popup;
@@ -1042,10 +1203,25 @@ namespace ScreenDict.App
                         new YoudaoWordProvider(transport),
                         new YoudaoSentenceProvider(transport,
                             delegate { return _settings.OutfoxSearchUserId; },
-                            OnUserIdChanged));
+                            OnUserIdChanged),
+                        cacheCapacity: 200,
+                        staleCache: EnsureStaleCache(),
+                        allowStaleCache: delegate { return _settings.AllowStaleCache; });
                 }
                 return _coordinator;
             }
+        }
+
+        /// <summary>Lazy on purpose: startup must not touch the cache file or start its writer.</summary>
+        private StaleCacheStore EnsureStaleCache()
+        {
+            if (_staleCache == null)
+            {
+                _staleCache = new StaleCacheStore(
+                    Path.Combine(_dataDir, "cache.json"),
+                    onError: delegate(string message) { CrashLog.Write(_dataDir, new InvalidOperationException(message)); });
+            }
+            return _staleCache;
         }
 
         private YoudaoAudioProvider EnsureAudioProvider()
@@ -1076,6 +1252,7 @@ namespace ScreenDict.App
             CancellationTokenSource cts = _activeCts;
             _activeCts = null;
             _pending = null;
+            _loadingGeneration = -1;
             if (cts != null)
             {
                 // Cancelled, not disposed: an await may still be registering on the token.
@@ -1096,6 +1273,7 @@ namespace ScreenDict.App
             CancellationTokenSource cts = _activeCts;
             _activeCts = null;
             _pending = null;
+            _loadingGeneration = -1;
             if (cts != null) _supersededCts.Add(cts);
             try { _hotkey.DisarmCancel(); }
             catch (Exception) { }
@@ -1147,17 +1325,44 @@ namespace ScreenDict.App
         {
             switch (error)
             {
-                case ErrorCode.Network: return "网络不可用，请检查连接后重试。";
-                case ErrorCode.Timeout: return "请求超时，请重试。";
+                case ErrorCode.Network: return "网络不可用，请检查连接后重试";
+                case ErrorCode.Timeout: return "请求超时，请重试";
                 case ErrorCode.Parse: return "返回内容无法解析。";
                 case ErrorCode.NotFound: return "未找到该词。";
-                case ErrorCode.RateLimited: return "请求过于频繁，请稍后再试。";
+                case ErrorCode.RateLimited: return "请求过于频繁，请稍后重试";
                 case ErrorCode.OcrEmpty: return "未识别到文字，请重新框选。";
                 case ErrorCode.OcrUnavailable: return "OCR 语言包不可用，请在 Windows 设置中安装英文识别。";
                 case ErrorCode.AudioUnavailable: return "发音暂不可用。";
-                case ErrorCode.KeyPoisoned: return "翻译服务密钥异常，请稍后再试。";
+                case ErrorCode.KeyPoisoned: return "翻译服务校验失败，请稍后重试";
+                case ErrorCode.ServerError: return "服务暂时不可用，请重试";
                 default: return "查询失败。";
             }
+        }
+
+        /// <summary>Only failures that a second attempt can plausibly fix offer the retry button.</summary>
+        private static bool IsRetryableError(ErrorCode error)
+        {
+            switch (error)
+            {
+                case ErrorCode.Network:
+                case ErrorCode.Timeout:
+                case ErrorCode.RateLimited:
+                case ErrorCode.ServerError:
+                case ErrorCode.KeyPoisoned:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private sealed class RetryContext
+        {
+            public string Text;
+            public bool IsSentence;
+            public Rectangle Anchor;
+            public IntPtr SourceWindow;
+            public double CaptureMs;
+            public double OcrMs;
         }
 
         private sealed class PendingPaint
