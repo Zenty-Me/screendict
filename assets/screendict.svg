@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">ScreenDict</title>
+  <desc id="desc">Rounded square tile with a white magnifying glass and the glyph 文 inside the lens. Geometry mirrors tools/gen-icon.ps1 (256 px profile). The hidden icon-16px-simplified layer documents the 16 px tray/taskbar variant, which drops the glyph and thickens the lens and handle.</desc>
+
+  <defs>
+    <!-- Brand base is #4F46E5; gen-icon.ps1 shades it top-to-bottom. -->
+    <linearGradient id="tile-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5A55ED"/>
+      <stop offset="0.5" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#443AD5"/>
+    </linearGradient>
+  </defs>
+
+  <g id="icon-256">
+    <!-- Rounded tile: full bleed, 22.5% corner radius -->
+    <rect id="tile" width="256" height="256" rx="57.6" ry="57.6" fill="url(#tile-fill)"/>
+
+    <!-- Lens: cx/cy/r/stroke from profiles[256] -->
+    <circle id="lens" cx="113.92" cy="110.08" r="62.72" fill="none" stroke="#FFFFFF" stroke-width="18.432"/>
+
+    <!-- Handle: starts at 0.92r on the 45° diagonal, tip fixed at (0.795, 0.790) -->
+    <path id="handle" d="M154.722 150.882L203.52 202.24" fill="none" stroke="#FFFFFF" stroke-width="25.088" stroke-linecap="round"/>
+
+    <!-- 文: Microsoft YaHei UI Bold outline, glyph box fitted to min(innerR*1.32/W, innerR*1.34/H) and centred on the lens -->
+    <path id="glyph-wen" fill="#FFFFFF" fill-rule="evenodd" d="M79.391 85.981L109.15 85.981C108.414 83.56 107.418 80.57 106.16 77.01L117.053 74.803C118.832 79.526 120.185 83.251 121.111 85.981L148.236 85.981L148.236 95.592L137.664 95.592C134.08 106.366 128.918 115.467 122.179 122.895C129.488 127.95 138.506 131.806 149.233 134.464C145.293 139.258 142.683 142.747 141.401 144.93C130.556 141.299 121.348 136.505 113.778 130.549C106.16 136.292 96.809 141.228 85.727 145.357C83.164 141.228 80.791 137.787 78.607 135.034C89.263 131.711 98.186 127.606 105.377 122.717C98.542 115.099 93.701 106.058 90.853 95.592L79.391 95.592ZM125.56 95.592L101.853 95.592C104.297 103.376 108.26 110.104 113.742 115.776C119.272 110.08 123.211 103.352 125.56 95.592Z"/>
+  </g>
+
+  <!--
+    16 px simplified graphic (tray / taskbar): no 文, larger lens, thicker strokes.
+    Drawn in 16-unit space and scaled to the 256 canvas; hidden from normal rendering.
+    Toggle display to preview it over the primary icon.
+  -->
+  <g id="icon-16px-simplified" display="none" transform="scale(16)">
+    <title>16 px simplified icon (glyph omitted)</title>
+    <rect id="tile-16" width="16" height="16" rx="3.6" ry="3.6" fill="url(#tile-fill)"/>
+    <circle id="lens-16" cx="7.12" cy="6.88" r="4.352" fill="none" stroke="#FFFFFF" stroke-width="1.52"/>
+    <path id="handle-16" d="M9.951 9.711L12.72 12.64" fill="none" stroke="#FFFFFF" stroke-width="2.32" stroke-linecap="round"/>
+  </g>
+</svg>
