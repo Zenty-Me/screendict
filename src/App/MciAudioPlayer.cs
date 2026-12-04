@@ -60,8 +60,10 @@ namespace ScreenDict.App
         /// <summary>
         /// Handles MM_MCINOTIFY. A late notification of a superseded alias must never close the
         /// alias that plays now. The device ID cannot tell them apart: every alias of the shared
-        /// MPEGVideo device reports the same ID. The status can: replacing an alias posts ABORTED
-        /// for it at the moment the next one starts, while only a real end reports SUCCESSFUL.
+        /// MPEGVideo device reports the same ID. The status narrows it down: replacing an alias
+        /// posts ABORTED for it at the moment the next one starts, while only a real end reports
+        /// SUCCESSFUL. A SUCCESSFUL of the old alias can still sit in the queue and arrive after
+        /// the next Play(), so the alias that plays now is asked for its mode first.
         /// </summary>
         public void HandleNotify(int status, int deviceId)
         {
@@ -71,6 +73,9 @@ namespace ScreenDict.App
                 if (_alias == null || _deviceId == 0) return;
                 if (unchecked((uint)deviceId) != _deviceId) return;
                 if (status != NotifySuccessful) return;
+                string mode = Query("status " + _alias + " mode");
+                if (string.Equals(mode, "playing", StringComparison.OrdinalIgnoreCase)) return;
+                if (string.Equals(mode, "seeking", StringComparison.OrdinalIgnoreCase)) return;
                 CloseCore();
             }
         }
@@ -99,6 +104,13 @@ namespace ScreenDict.App
         private static int Send(string command, IntPtr callbackWindow)
         {
             return NativeMethods.MciSendString(command, null, 0, callbackWindow);
+        }
+
+        private static string Query(string command)
+        {
+            StringBuilder sb = new StringBuilder(64);
+            if (NativeMethods.MciSendString(command, sb, sb.Capacity, IntPtr.Zero) != 0) return null;
+            return sb.ToString().Trim();
         }
 
         private static class NativeMethods
