@@ -152,7 +152,13 @@ namespace ScreenDict.UI.Popup
         }
 
         public void ShowWord(WordEntry entry, string rawContext, Rectangle anchorPhysicalRect, bool alreadySaved,
-            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr), bool isStale = false)
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
+        {
+            ShowWord(entry, rawContext, anchorPhysicalRect, alreadySaved, sourceBadge, sourceWindow, false);
+        }
+
+        public void ShowWord(WordEntry entry, string rawContext, Rectangle anchorPhysicalRect, bool alreadySaved,
+            string sourceBadge, IntPtr sourceWindow, bool isStale)
         {
             _mode = Mode.Word;
             _word = entry;
@@ -168,13 +174,24 @@ namespace ScreenDict.UI.Popup
         }
 
         /// <summary>Point-anchored overload: <paramref name="inVocab"/> is the saved-to-vocab flag.</summary>
-        public void ShowWord(WordEntry entry, Point anchor, bool inVocab, bool isStale = false)
+        public void ShowWord(WordEntry entry, Point anchor, bool inVocab)
+        {
+            ShowWord(entry, anchor, inVocab, false);
+        }
+
+        public void ShowWord(WordEntry entry, Point anchor, bool inVocab, bool isStale)
         {
             ShowWord(entry, "", AtPoint(anchor), inVocab, "", IntPtr.Zero, isStale);
         }
 
         public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
-            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr), bool isStale = false)
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
+        {
+            ShowSentence(originalText, translatedText, anchorPhysicalRect, sourceBadge, sourceWindow, false);
+        }
+
+        public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
+            string sourceBadge, IntPtr sourceWindow, bool isStale)
         {
             _mode = Mode.Sentence;
             _word = null;
@@ -189,13 +206,24 @@ namespace ScreenDict.UI.Popup
             ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
-        public void ShowSentence(string source, string translation, Point anchor, bool isStale = false)
+        public void ShowSentence(string source, string translation, Point anchor)
+        {
+            ShowSentence(source, translation, anchor, false);
+        }
+
+        public void ShowSentence(string source, string translation, Point anchor, bool isStale)
         {
             ShowSentence(source, translation, AtPoint(anchor), "", IntPtr.Zero, isStale);
         }
 
         public void ShowError(ErrorCode error, string message, string originalText, Rectangle anchorPhysicalRect,
-            IntPtr sourceWindow = default(IntPtr), bool canRetry = false)
+            IntPtr sourceWindow = default(IntPtr))
+        {
+            ShowError(error, message, originalText, anchorPhysicalRect, sourceWindow, false);
+        }
+
+        public void ShowError(ErrorCode error, string message, string originalText, Rectangle anchorPhysicalRect,
+            IntPtr sourceWindow, bool canRetry)
         {
             _mode = Mode.Error;
             _word = null;
@@ -212,7 +240,12 @@ namespace ScreenDict.UI.Popup
             ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
-        public void ShowError(ErrorCode error, string message, Point anchor, bool canRetry = false)
+        public void ShowError(ErrorCode error, string message, Point anchor)
+        {
+            ShowError(error, message, anchor, false);
+        }
+
+        public void ShowError(ErrorCode error, string message, Point anchor, bool canRetry)
         {
             ShowError(error, message, "", AtPoint(anchor), IntPtr.Zero, canRetry);
         }
