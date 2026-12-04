@@ -68,7 +68,7 @@ namespace ScreenDict.App
         private bool _shuttingDown;
         private int _generation;
 
-        private StaleCacheStore _staleCache;
+        private FileLookupCache _lookupCache;
         private Icon _extractedIcon;
         // Generation whose loading placeholder is on screen; -1 when none is.
         private int _loadingGeneration = -1;
@@ -92,8 +92,9 @@ namespace ScreenDict.App
             try { _store.Load(); }
             catch (Exception) { _vocabReadOnly = true; }
 
-            _timing = new TimingLog(Path.Combine(_dataDir, "timing.jsonl"));
+            // One writer for every durable store: timing, settings and the lookup cache all post here.
             _storage = new StorageQueue();
+            _timing = new TimingLog(Path.Combine(_dataDir, "timing.jsonl"), _storage.TryPost);
             _hotkey = new HotkeyWindow();
             _hotkey.HotkeyPressed += OnHotkeyPressed;
             _hotkey.CancelRequested += OnCancelRequested;
@@ -210,11 +211,10 @@ namespace ScreenDict.App
             if (_popup != null) { try { _popup.Dispose(); } catch (Exception) { } _popup = null; }
             if (_selection != null) { try { _selection.Dispose(); } catch (Exception) { } _selection = null; }
 
-            // drains every write already posted, then stops the writer thread
+            // drains every cache/settings/timing write already posted, then stops the writer thread
             if (_storage != null) _storage.Dispose();
-            // Stops the timing writer after draining it, before the process goes away.
+            // Only releases the log's own signal: the posted writes were drained above.
             if (_timing != null) { try { _timing.Dispose(); } catch (Exception) { } }
-            if (_staleCache != null) { try { _staleCache.Dispose(); } catch (Exception) { } _staleCache = null; }
             if (_transport != null) { try { _transport.Dispose(); } catch (Exception) { } _transport = null; }
 
             if (_tray != null)
@@ -330,6 +330,8 @@ namespace ScreenDict.App
         {
             if (_staleItem == null) return;
             _settings.AllowStaleCache = _staleItem.Checked;
+            LookupCoordinator coordinator = _coordinator;
+            if (coordinator != null) coordinator.AllowStaleCache = _settings.AllowStaleCache;
             if (_settingsReadOnly) return;
             _storage.Post(delegate
             {
@@ -582,7 +584,7 @@ namespace ScreenDict.App
             LookupResult<string> ocr = null;
 
             // Starts with the pipeline, not after OCR: the user waits for both stages.
-            StartLoadingHint(generation, ct, anchor, sourceWindow);
+            StartLoadingHint(generation, ct, anchor, sourceWindow, confirmTimestamp);
 
             try
             {
@@ -671,8 +673,6 @@ namespace ScreenDict.App
             string source = "";
             double netMs = 0;
             double decodeMs = 0;
-            bool isStale = false;
-            int retryCount = 0;
             WordEntry entry = null;
             string sentence = null;
 
@@ -703,8 +703,6 @@ namespace ScreenDict.App
                         netMs = result.NetMs;
                         decodeMs = result.DecodeMs;
                         sentence = result.Value;
-                        isStale = result.IsStale;
-                        retryCount = result.RetryCount;
                     }
                     else error = ErrorCode.Parse;
                 }
@@ -718,8 +716,6 @@ namespace ScreenDict.App
                         netMs = result.NetMs;
                         decodeMs = result.DecodeMs;
                         entry = result.Value;
-                        isStale = result.IsStale;
-                        retryCount = result.RetryCount;
                     }
                     else error = ErrorCode.Parse;
                 }
@@ -749,32 +745,60 @@ namespace ScreenDict.App
                 Decode = decodeMs,
                 Ok = error == ErrorCode.None,
                 Source = source ?? "",
-                Error = error,
-                IsStale = isStale,
-                RetryCount = retryCount
+                Error = error
             };
 
             ShowResult(generation, record, error, rawText, entry, sentence, anchor, isSentence, confirmTimestamp, sourceWindow);
         }
 
         /// <summary>
-        /// Shows "正在查询…" only when the round is still pending after 120 ms, so a memory cache
-        /// hit or a fast lookup never flashes a placeholder. Generation, cancellation and the
-        /// settled marker drop it once the round is over.
+        /// Shows "正在查询…" only when the whole round is still pending 120 ms after the selection
+        /// was confirmed (crop + OCR included), so a memory cache hit or a fast lookup never flashes
+        /// a placeholder. Generation, cancellation and the settled marker drop it once the round is over.
         /// </summary>
-        private async void StartLoadingHint(int generation, CancellationToken ct, Rectangle anchor, IntPtr sourceWindow)
+        private async void StartLoadingHint(int generation, CancellationToken ct, Rectangle anchor,
+            IntPtr sourceWindow, long confirmTimestamp)
         {
-            try { await Task.Delay(120, ct).ConfigureAwait(false); }
-            catch (Exception) { return; }
+            // Measured from the confirm click, not from this call: OCR may already have spent the budget.
+            double elapsed = TimingLog.ElapsedMs(confirmTimestamp, Stopwatch.GetTimestamp());
+            if (elapsed < 120)
+            {
+                int remaining = (int)Math.Ceiling(120 - elapsed);
+                if (remaining < 1) remaining = 1;
+                try { await Task.Delay(remaining, ct).ConfigureAwait(false); }
+                catch (Exception) { return; }
+            }
 
             _hotkey.Post(delegate
             {
                 if (_shuttingDown || generation != _generation || ct.IsCancellationRequested) return;
                 if (generation == _settledGeneration) return; // card already on screen or pending
+
+                // The user switched to another window meanwhile. The popup would silently hide
+                // and let the lookup run on, so a late result could still pop up after the user
+                // came back to the source window. Kill the round here instead.
+                if (!IsSourceForeground(sourceWindow))
+                {
+                    _generation++;
+                    CancelActiveLookup();
+                    return;
+                }
+
                 _loadingGeneration = generation;
                 try { EnsurePopupForm().ShowLoading(anchor, sourceWindow); }
                 catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
             });
+        }
+
+        /// <summary>
+        /// True while the sampled source window (or one of our own windows) still owns the
+        /// foreground; a zero source means the round was never bound to a window.
+        /// </summary>
+        private bool IsSourceForeground(IntPtr sourceWindow)
+        {
+            if (sourceWindow == IntPtr.Zero) return true;
+            IntPtr foreground = NativeMethods.GetForegroundWindow();
+            return foreground == IntPtr.Zero || foreground == sourceWindow || IsOwnWindow(foreground);
         }
 
         // A round that ends without a card must not leave the pre-show Esc hook installed.
@@ -803,9 +827,7 @@ namespace ScreenDict.App
                     Text = _currentRawContext,
                     IsSentence = isSentence,
                     Anchor = anchor,
-                    SourceWindow = sourceWindow,
-                    CaptureMs = record.Capture,
-                    OcrMs = record.Ocr
+                    SourceWindow = sourceWindow
                 }
                 : null;
             _pending = new PendingPaint
@@ -820,18 +842,19 @@ namespace ScreenDict.App
             {
                 if (error != ErrorCode.None)
                 {
-                    popup.ShowError(error, FormatError(error), _currentRawContext, anchor, sourceWindow, _retry != null);
+                    // All wording comes from PopupForm.ErrorText: one mapping, one wording.
+                    popup.ShowError(error, "", _currentRawContext, anchor, sourceWindow, _retry != null);
                 }
                 else if (isSentence)
                 {
-                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source, sourceWindow, record.IsStale);
+                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source, sourceWindow);
                 }
                 else
                 {
                     bool alreadySaved = false;
                     try { alreadySaved = _store.Get(entry.Word) != null; }
                     catch (Exception) { }
-                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source, sourceWindow, record.IsStale);
+                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source, sourceWindow);
                 }
             }
             catch (Exception ex)
@@ -848,8 +871,15 @@ namespace ScreenDict.App
         private void OnRetryRequested(object sender, EventArgs e)
         {
             if (_shuttingDown) return;
+            // Capture and clear at once: a second click must not queue another generation.
             RetryContext retry = _retry;
+            _retry = null;
             if (retry == null || string.IsNullOrEmpty(retry.Text)) return;
+
+            // Clear the old error card silently (no Dismissed event), so nothing can abort the
+            // retry generation that is about to start; the loading hint or the new card replaces it.
+            try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
+            catch (Exception) { }
 
             _generation++;
             int generation = _generation;
@@ -866,10 +896,11 @@ namespace ScreenDict.App
         {
             try
             {
-                // Capture and OCR do not run again; the original costs stay in the timing record.
-                StartLoadingHint(generation, cts.Token, retry.Anchor, retry.SourceWindow);
+                // Capture and OCR do not run again, so they cost nothing on this attempt.
+                long started = Stopwatch.GetTimestamp();
+                StartLoadingHint(generation, cts.Token, retry.Anchor, retry.SourceWindow, started);
                 await RunLookupAsync(generation, retry.Text, retry.IsSentence, retry.Anchor, retry.SourceWindow,
-                    retry.CaptureMs, retry.OcrMs, Stopwatch.GetTimestamp(), cts.Token, false);
+                    0, 0, started, cts.Token, false);
             }
             catch (Exception ex)
             {
@@ -1204,24 +1235,23 @@ namespace ScreenDict.App
                         new YoudaoSentenceProvider(transport,
                             delegate { return _settings.OutfoxSearchUserId; },
                             OnUserIdChanged),
-                        cacheCapacity: 200,
-                        staleCache: EnsureStaleCache(),
-                        allowStaleCache: delegate { return _settings.AllowStaleCache; });
+                        EnsureLookupCache(),
+                        cacheCapacity: 200);
+                    _coordinator.AllowStaleCache = _settings.AllowStaleCache;
                 }
                 return _coordinator;
             }
         }
 
         /// <summary>Lazy on purpose: startup must not touch the cache file or start its writer.</summary>
-        private StaleCacheStore EnsureStaleCache()
+        private FileLookupCache EnsureLookupCache()
         {
-            if (_staleCache == null)
+            if (_lookupCache == null)
             {
-                _staleCache = new StaleCacheStore(
-                    Path.Combine(_dataDir, "cache.json"),
-                    onError: delegate(string message) { CrashLog.Write(_dataDir, new InvalidOperationException(message)); });
+                // Same single-writer queue as settings and timing: never two writers on one file.
+                _lookupCache = new FileLookupCache(Path.Combine(_dataDir, "lookup-cache.json"), _storage.TryPost);
             }
-            return _staleCache;
+            return _lookupCache;
         }
 
         private YoudaoAudioProvider EnsureAudioProvider()
@@ -1321,24 +1351,6 @@ namespace ScreenDict.App
             return text.ToString();
         }
 
-        private static string FormatError(ErrorCode error)
-        {
-            switch (error)
-            {
-                case ErrorCode.Network: return "网络不可用，请检查连接后重试";
-                case ErrorCode.Timeout: return "请求超时，请重试";
-                case ErrorCode.Parse: return "返回内容无法解析。";
-                case ErrorCode.NotFound: return "未找到该词。";
-                case ErrorCode.RateLimited: return "请求过于频繁，请稍后重试";
-                case ErrorCode.OcrEmpty: return "未识别到文字，请重新框选。";
-                case ErrorCode.OcrUnavailable: return "OCR 语言包不可用，请在 Windows 设置中安装英文识别。";
-                case ErrorCode.AudioUnavailable: return "发音暂不可用。";
-                case ErrorCode.KeyPoisoned: return "翻译服务校验失败，请稍后重试";
-                case ErrorCode.ServerError: return "服务暂时不可用，请重试";
-                default: return "查询失败。";
-            }
-        }
-
         /// <summary>Only failures that a second attempt can plausibly fix offer the retry button.</summary>
         private static bool IsRetryableError(ErrorCode error)
         {
@@ -1347,7 +1359,7 @@ namespace ScreenDict.App
                 case ErrorCode.Network:
                 case ErrorCode.Timeout:
                 case ErrorCode.RateLimited:
-                case ErrorCode.ServerError:
+                case ErrorCode.HttpRejected:
                 case ErrorCode.KeyPoisoned:
                     return true;
                 default:
@@ -1361,8 +1373,6 @@ namespace ScreenDict.App
             public bool IsSentence;
             public Rectangle Anchor;
             public IntPtr SourceWindow;
-            public double CaptureMs;
-            public double OcrMs;
         }
 
         private sealed class PendingPaint

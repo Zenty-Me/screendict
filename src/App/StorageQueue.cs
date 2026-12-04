@@ -27,9 +27,19 @@ namespace ScreenDict.App
 
         public void Post(Action work)
         {
-            if (work == null || _disposed) return;
-            try { _queue.Add(work); }
-            catch (InvalidOperationException) { /* queue already completed */ }
+            TryPost(work);
+        }
+
+        /// <summary>
+        /// Queues <paramref name="work"/> on the writer thread. Returns false when there is
+        /// nothing to run or the queue already stopped accepting work.
+        /// </summary>
+        public bool TryPost(Action work)
+        {
+            if (work == null || _disposed) return false;
+            try { _queue.Add(work); return true; }
+            // InvalidOperationException also covers ObjectDisposedException: the queue is finished.
+            catch (InvalidOperationException) { return false; }
         }
 
         private void Loop()
