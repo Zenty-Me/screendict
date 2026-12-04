@@ -120,6 +120,10 @@ $lines.Add('-platform:x64')
 $lines.Add("-target:$asmKind")
 $lines.Add(('"-out:{0}"' -f $outFile))
 if ($manifest) { $lines.Add(('"-win32manifest:{0}"' -f (Join-Path $repoRoot 'app.manifest'))) }
+if ($Target -eq 'App') {
+    $iconPath = Join-Path $repoRoot 'assets\screendict.ico'
+    if (Test-Path -LiteralPath $iconPath) { $lines.Add(('"-win32icon:{0}"' -f $iconPath)) }
+}
 if ($DebugBuild) {
     $lines.Add('-debug:portable')
     $lines.Add(('"-pdb:{0}"' -f $pdbPath))
