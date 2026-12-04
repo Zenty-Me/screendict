@@ -22,6 +22,7 @@ namespace ScreenDict.Core
         private readonly LinkedList<CacheEntry> _cacheOrder = new LinkedList<CacheEntry>();
 
         private Flight _current;
+        private CancellationTokenSource _cancelAllCts = new CancellationTokenSource();
         private volatile bool _allowStaleCache = true;
 
         public LookupCoordinator(
@@ -78,12 +79,23 @@ namespace ScreenDict.Core
 
         public void CancelAll()
         {
+            Flight current;
+            CancellationTokenSource previous;
+
             lock (_gate)
             {
-                if (_current == null || _current.Completed) return;
-                _current.CancelRequested = true;
-                Cancel(_current);
+                previous = _cancelAllCts;
+                _cancelAllCts = new CancellationTokenSource();
+
+                current = _current;
+                if (current != null && !current.Completed) current.CancelRequested = true;
             }
+
+            // Both cancels run outside the lock: their callbacks wake subscribers.
+            if (current != null && !current.Completed) Cancel(current);
+            Cancel(previous);
+            try { previous.Dispose(); }
+            catch (Exception) { }
         }
 
         public void ClearCache()
@@ -105,6 +117,8 @@ namespace ScreenDict.Core
 
             Flight<T> flight = null;
             LookupResult<T> cached = null;
+            CancellationTokenSource linkedCts = null;
+            var linkedToken = ct;
 
             lock (_gate)
             {
@@ -142,23 +156,38 @@ namespace ScreenDict.Core
                         flight.Pending = ExecuteAsync(flight, start);
                     }
                 }
+
+                if (cached == null)
+                {
+                    // Linked under the lock so CancelAll can never dispose the source first.
+                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancelAllCts.Token);
+                    linkedToken = linkedCts.Token;
+                }
             }
 
             if (cached != null) return cached;
 
-            LookupResult<T> shared;
             try
             {
-                shared = await AwaitWithCancellation(flight.Pending, ct).ConfigureAwait(false);
+                LookupResult<T> shared;
+                try
+                {
+                    shared = await AwaitWithCancellation(flight.Pending, linkedToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Detach(flight);
+                }
+
+                // useCache == false bypasses both the LRU read above and the persistent stale fallback.
+                if (!useCache) return shared;
+                return await WithStaleFallbackAsync(key, shared, linkedToken).ConfigureAwait(false);
             }
             finally
             {
-                Detach(flight);
+                try { linkedCts.Dispose(); }
+                catch (Exception) { }
             }
-
-            // useCache == false bypasses both the LRU read above and the persistent stale fallback.
-            if (!useCache) return shared;
-            return await WithStaleFallbackAsync(key, shared, ct).ConfigureAwait(false);
         }
 
         private async Task<LookupResult<T>> WithStaleFallbackAsync<T>(
@@ -209,6 +238,8 @@ namespace ScreenDict.Core
             var stopwatch = Stopwatch.StartNew();
             var netMs = 0.0;
             var decodeMs = 0.0;
+            var deadlineTimestamp = Stopwatch.GetTimestamp() +
+                (long)(TotalBudgetMs * (Stopwatch.Frequency / 1000.0));
 
             try
             {
@@ -217,7 +248,7 @@ namespace ScreenDict.Core
                     var remaining = TotalBudgetMs - (int)stopwatch.ElapsedMilliseconds;
                     if (remaining <= 0) return Failure<T>(ErrorCode.Timeout, netMs, decodeMs);
 
-                    var result = await RunAttemptAsync(flight, start, remaining).ConfigureAwait(false);
+                    var result = await RunAttemptAsync(flight, start, remaining, deadlineTimestamp).ConfigureAwait(false);
                     if (result == null) result = Failure<T>(ErrorCode.Parse, 0, 0);
 
                     netMs += result.NetMs;
@@ -240,10 +271,13 @@ namespace ScreenDict.Core
                     result.NetMs = netMs;
                     result.DecodeMs = decodeMs;
 
-                    if (result.Error == ErrorCode.None && HasValue(result.Value) && !IsAbandoned(flight))
+                    if (result.Error == ErrorCode.None && HasValue(result.Value))
                     {
-                        AddToCache(flight.Key, result.Value);
-                        RememberStale(flight.Key, result.Value);
+                        // Validity check, LRU commit and flight completion are one critical section:
+                        // a cancel racing with this can never pollute the cache or schedule a write.
+                        bool committed;
+                        lock (_gate) committed = CommitLocked(flight, result.Value);
+                        if (committed) RememberStale(flight.Key, result.Value);
                     }
                     return result;
                 }
@@ -275,17 +309,27 @@ namespace ScreenDict.Core
         private static async Task<LookupResult<T>> RunAttemptAsync<T>(
             Flight<T> flight,
             Func<CancellationToken, Task<LookupResult<T>>> start,
-            int budgetMs) where T : class
+            int budgetMs,
+            long deadlineTimestamp) where T : class
         {
             var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flight.Cts.Token);
-            var delayCts = new CancellationTokenSource();
+            // Linked so CancelAll wakes the delay immediately, even when the provider ignores its token.
+            var delayCts = CancellationTokenSource.CreateLinkedTokenSource(flight.Cts.Token);
 
             try
             {
                 Task<LookupResult<T>> pending;
                 try
                 {
-                    pending = start(attemptCts.Token);
+                    // Never call the provider on the caller's thread or under _gate: a provider
+                    // that blocks synchronously must not delay arming the budget deadline.
+                    pending = Task.Run<LookupResult<T>>(async () =>
+                    {
+                        using (LookupBudget.Enter(deadlineTimestamp))
+                        {
+                            return await start(attemptCts.Token).ConfigureAwait(false);
+                        }
+                    });
                 }
                 catch (Exception)
                 {
@@ -306,9 +350,10 @@ namespace ScreenDict.Core
                 try { delayCts.Cancel(); }
                 catch (ObjectDisposedException) { }
 
+                LookupResult<T> value;
                 try
                 {
-                    return await pending.ConfigureAwait(false);
+                    value = await pending.ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -319,6 +364,10 @@ namespace ScreenDict.Core
                 {
                     return Failure<T>(ErrorCode.Network, 0, 0);
                 }
+
+                // A late success after CancelAll must not be handed back as a fresh result.
+                if (flight.Cts.IsCancellationRequested) throw new OperationCanceledException(flight.Cts.Token);
+                return value;
             }
             finally
             {
@@ -418,31 +467,42 @@ namespace ScreenDict.Core
             }
         }
 
-        private void AddToCache(string key, object value)
+        private void AddToCacheLocked(string key, object value)
         {
-            lock (_gate)
+            if (_cacheCapacity <= 0) return;
+
+            LinkedListNode<CacheEntry> existing;
+            if (_cacheIndex.TryGetValue(key, out existing))
             {
-                if (_cacheCapacity <= 0) return;
-
-                LinkedListNode<CacheEntry> existing;
-                if (_cacheIndex.TryGetValue(key, out existing))
-                {
-                    existing.Value.Value = value;
-                    _cacheOrder.Remove(existing);
-                    _cacheOrder.AddFirst(existing);
-                    return;
-                }
-
-                var node = _cacheOrder.AddFirst(new CacheEntry { Key = key, Value = value });
-                _cacheIndex[key] = node;
-                while (_cacheIndex.Count > _cacheCapacity)
-                {
-                    var last = _cacheOrder.Last;
-                    if (last == null) break;
-                    _cacheOrder.RemoveLast();
-                    _cacheIndex.Remove(last.Value.Key);
-                }
+                existing.Value.Value = value;
+                _cacheOrder.Remove(existing);
+                _cacheOrder.AddFirst(existing);
+                return;
             }
+
+            var node = _cacheOrder.AddFirst(new CacheEntry { Key = key, Value = value });
+            _cacheIndex[key] = node;
+            while (_cacheIndex.Count > _cacheCapacity)
+            {
+                var last = _cacheOrder.Last;
+                if (last == null) break;
+                _cacheOrder.RemoveLast();
+                _cacheIndex.Remove(last.Value.Key);
+            }
+        }
+
+        /// <summary>
+        /// Caller holds _gate. Commits only while the flight is still live, so an abandoned
+        /// result never enters the LRU or the persistent cache.
+        /// </summary>
+        private bool CommitLocked(Flight flight, object value)
+        {
+            if (IsAbandoned(flight)) return false;
+
+            AddToCacheLocked(flight.Key, value);
+            flight.Completed = true;
+            if (ReferenceEquals(_current, flight)) _current = null;
+            return true;
         }
 
         private static async Task<T> AwaitWithCancellation<T>(Task<T> task, CancellationToken ct)

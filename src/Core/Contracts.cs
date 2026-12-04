@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Threading;
 using System.Threading.Tasks;
@@ -114,5 +115,53 @@ namespace ScreenDict.Core
         void Upsert(VocabItem item);
         VocabItem[] Due(DateTime now, int limit);
         void Grade(string word, int q, DateTime now);
+    }
+
+    /// <summary>
+    /// Ambient whole-flight deadline shared with providers, so a retry inside a provider
+    /// cannot outlive the coordinator's total budget. Stored as a Stopwatch timestamp;
+    /// 0 means unset. Only the innermost scope is restored on dispose, and nested scopes
+    /// keep the earlier deadline.
+    /// </summary>
+    public static class LookupBudget
+    {
+        private static readonly AsyncLocal<long> _deadline = new AsyncLocal<long>();
+
+        public static IDisposable Enter(long deadlineTimestamp)
+        {
+            var previous = _deadline.Value;
+            if (previous == 0 || deadlineTimestamp < previous) _deadline.Value = deadlineTimestamp;
+            return new Scope(previous);
+        }
+
+        public static int ClampRemainingMs(int localRemainingMs)
+        {
+            var deadline = _deadline.Value;
+            if (deadline == 0) return localRemainingMs;
+
+            var remainingTicks = deadline - Stopwatch.GetTimestamp();
+            if (remainingTicks <= 0) return 0;
+
+            var ambientRemainingMs = (int)Math.Floor(remainingTicks * 1000.0 / Stopwatch.Frequency);
+            return Math.Min(localRemainingMs, ambientRemainingMs);
+        }
+
+        private sealed class Scope : IDisposable
+        {
+            private readonly long _previous;
+            private bool _disposed;
+
+            public Scope(long previous)
+            {
+                _previous = previous;
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _deadline.Value = _previous;
+            }
+        }
     }
 }
