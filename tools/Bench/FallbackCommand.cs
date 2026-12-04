@@ -35,6 +35,8 @@ namespace ScreenDict.Bench
         private const int InjectedNetworkMs = 600;
         private const int InjectedRateLimitedMs = 350;
 
+        // Offline, the real providers own the bounded retry (RetryPolicy); the strategy axis
+        // only switches the stale cache there, so retry and baseline must produce identical rows.
         private static readonly Strategy[] MatrixStrategies =
         {
             Strategy.Baseline, Strategy.Stale, Strategy.Retry, Strategy.StaleRetry
@@ -83,6 +85,7 @@ namespace ScreenDict.Bench
                 new FixtureCase { Name = "timeout", TotalMs = 1500 },
                 new FixtureCase { Name = "http_429" },
                 new FixtureCase { Name = "http_500" },
+                new FixtureCase { Name = "http_500_persistent" },
                 new FixtureCase { Name = "key_poison", Sentence = true },
                 new FixtureCase { Name = "not_found" },
                 new FixtureCase { Name = "parse" }
@@ -93,7 +96,7 @@ namespace ScreenDict.Bench
                 new[]
                 {
                     "scenario", "target", "strategy", "n", "ok", "stale", "fail", "p50", "p95",
-                    "requests", "budget", "expected", "verdict"
+                    "requests", "retries", "budget", "expected", "verdict"
                 }
             };
             var storeNotes = new List<string>();
@@ -149,6 +152,7 @@ namespace ScreenDict.Bench
                             var staleHits = 0;
                             var fail = 0;
                             var maxRequests = 0;
+                            var maxRetries = 0;
                             var problems = new HashSet<string>(StringComparer.Ordinal);
 
                             for (var r = 0; r < repeat; r++)
@@ -161,6 +165,7 @@ namespace ScreenDict.Bench
 
                                 times.Add(outcome.Ms);
                                 maxRequests = Math.Max(maxRequests, attempts.Value);
+                                maxRetries = Math.Max(maxRetries, outcome.RetryCount);
                                 if (outcome.Error != ErrorCode.None) fail++;
                                 else if (outcome.IsStale) staleHits++;
                                 else ok++;
@@ -180,6 +185,7 @@ namespace ScreenDict.Bench
                                 Stats.NearestRank(times, 0.50).ToString("0.0", CultureInfo.InvariantCulture),
                                 Stats.NearestRank(times, 0.95).ToString("0.0", CultureInfo.InvariantCulture),
                                 maxRequests.ToString(CultureInfo.InvariantCulture),
+                                maxRetries.ToString(CultureInfo.InvariantCulture),
                                 scenario.TotalMs.ToString(CultureInfo.InvariantCulture) + "ms",
                                 expect.Text,
                                 problems.Count == 0 ? "pass" : "fail"
@@ -206,16 +212,12 @@ namespace ScreenDict.Bench
             WinHttpTransport transport, IStaleCache store, WordEntry warmWord, string warmSentence)
         {
             var usesStale = strategy == Strategy.Stale || strategy == Strategy.StaleRetry;
-            var usesRetry = strategy == Strategy.Retry || strategy == Strategy.StaleRetry;
 
+            // The providers retry transient faults themselves; an external wrapper here would
+            // double the request count and hide the real merged behavior.
             ILookupProvider word = new YoudaoWordProvider(transport, baseUrl, FixtureConnectMs, scenario.TotalMs);
             ISentenceProvider sentence = new YoudaoSentenceProvider(transport, null, null, baseUrl,
                 FixtureConnectMs, scenario.TotalMs);
-            if (usesRetry)
-            {
-                word = new RetryingWordProvider(word);
-                sentence = new RetryingSentenceProvider(sentence);
-            }
 
             // A fresh coordinator per run keeps the LRU from hiding the network path.
             var coordinator = new LookupCoordinator(word, sentence, 8, usesStale ? store : null);
@@ -301,6 +303,10 @@ namespace ScreenDict.Bench
                             FixtureServer.RespondAfter(ctx, 60, 200, "application/json",
                                 Bytes(FixturePayloads.WordJsonObjects));
                         return;
+                    case "http_500_persistent":
+                        // Outage stays down: one bounded retry, then ServerError (or stale).
+                        FixtureServer.RespondAfter(ctx, 120, 500, "text/plain", Bytes("internal error"));
+                        return;
                     case "key_poison":
                         // The call and the provider's own key refresh both see a poisoned body.
                         FixtureServer.Respond(ctx, 200, "text/html",
@@ -326,27 +332,29 @@ namespace ScreenDict.Bench
             };
         }
 
-        /// <summary>Frozen decision table: retry recovers transient failures, stale only covers unreachable upstreams.</summary>
+        /// <summary>Frozen decision table: the providers' own retry recovers transient failures, stale only covers unreachable upstreams.</summary>
         private static Expectation Expected(string scenario, Strategy strategy)
         {
             var usesStale = strategy == Strategy.Stale || strategy == Strategy.StaleRetry;
-            var usesRetry = strategy == Strategy.Retry || strategy == Strategy.StaleRetry;
             switch (scenario)
             {
                 case "healthy":
                 case "slow_1500":
                     return Expectation.Fresh(1, 0);
                 case "timeout":
-                    // The frozen policy never re-sends a timed-out call, so only stale can rescue it.
+                    // The policy never re-sends a timed-out call, so only stale can rescue it.
                     return usesStale ? Expectation.StaleHit(1, 0) : Expectation.Failure(ErrorCode.Timeout, 1, 0);
                 case "http_429":
-                    if (usesRetry) return Expectation.Fresh(2, 1);
-                    return usesStale
-                        ? Expectation.StaleHit(1, 0)
-                        : Expectation.Failure(ErrorCode.RateLimited, 1, 0);
+                    // Transient 429: the provider's own backoff retry recovers on request two.
+                    return Expectation.Fresh(2, 1);
                 case "http_500":
-                    if (usesRetry) return Expectation.Fresh(2, 1);
-                    return usesStale ? Expectation.StaleHit(1, 0) : Expectation.Failure(ErrorCode.Network, 1, 0);
+                    // Transient 5xx: classified ServerError, retried once, request two succeeds.
+                    return Expectation.Fresh(2, 1);
+                case "http_500_persistent":
+                    // Persistent 5xx: one bounded retry, then ServerError; only stale can rescue it.
+                    return usesStale
+                        ? Expectation.StaleHit(2, 1)
+                        : Expectation.Failure(ErrorCode.ServerError, 2, 1);
                 case "key_poison":
                 {
                     // The provider's own key refresh makes two posts; KeyPoisoned is never re-sent.
