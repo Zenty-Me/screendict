@@ -55,9 +55,10 @@ namespace ScreenDict.UI.Popup
         private string _loadingMessage = "";
         private bool _expanded;
         private bool _saved;
-        private bool _isStale;
+        private bool _stale;
         private bool _canRetry;
         private bool _retryDown;
+        private bool _retrySubmitted;
 
         private Rectangle _anchor;
         private Rectangle _workArea;
@@ -158,7 +159,7 @@ namespace ScreenDict.UI.Popup
             _rawContext = rawContext ?? "";
             _badge = sourceBadge ?? "";
             _saved = alreadySaved;
-            _isStale = isStale;
+            _stale = isStale || IsStaleBadge(_badge);
             _canRetry = false;
             _status = "";
             _expanded = false;
@@ -180,7 +181,7 @@ namespace ScreenDict.UI.Popup
             _sentenceOriginal = originalText ?? "";
             _sentenceTranslation = translatedText ?? "";
             _badge = sourceBadge ?? "";
-            _isStale = isStale;
+            _stale = isStale || IsStaleBadge(_badge);
             _canRetry = false;
             _status = "";
             _expanded = false;
@@ -202,7 +203,7 @@ namespace ScreenDict.UI.Popup
             _errorMessage = message ?? "";
             _errorOriginal = originalText ?? "";
             _badge = "";
-            _isStale = false;
+            _stale = false;
             _canRetry = canRetry;
             _retryDown = false;
             _status = "";
@@ -237,7 +238,7 @@ namespace ScreenDict.UI.Popup
             _word = null;
             _loadingMessage = message;
             _badge = "";
-            _isStale = false;
+            _stale = false;
             _canRetry = false;
             _retryDown = false;
             _status = "";
@@ -320,6 +321,7 @@ namespace ScreenDict.UI.Popup
             _closePosted = false;
             _hoverButton = -1;
             _retryDown = false;
+            _retrySubmitted = false;
             Cursor = Cursors.Default;
             EnsureMeasure();
 
@@ -731,6 +733,12 @@ namespace ScreenDict.UI.Popup
             return phone.Length == 0 ? "" : "/" + phone.Trim('/') + "/";
         }
 
+        /// <summary>The app reports a stale cache hit as sourceBadge "stale"; it maps to the 可能过期 pill.</summary>
+        private static bool IsStaleBadge(string badge)
+        {
+            return string.Equals(badge, "stale", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static string BuildCompactForms(WordEntry word)
         {
             if (word == null || word.Forms == null || word.Forms.Length == 0) return "";
@@ -765,7 +773,9 @@ namespace ScreenDict.UI.Popup
                 case ErrorCode.AudioUnavailable:
                     return "发音暂不可用";
                 case ErrorCode.KeyPoisoned:
-                    return "翻译服务校验失败，请稍后重试";
+                    return "翻译服务密钥异常，请稍后重试";
+                case ErrorCode.HttpRejected:
+                    return "翻译服务拒绝了请求";
                 default:
                     return "服务暂时不可用，请重试";
             }
@@ -948,7 +958,7 @@ namespace ScreenDict.UI.Popup
         /// <summary>Draws the "可能过期" pill right-aligned at <paramref name="rightEdge"/>; returns its width.</summary>
         private float PaintStaleBadge(Graphics g, float rightEdge)
         {
-            if (!_isStale) return 0f;
+            if (!_stale) return 0f;
 
             const string text = "可能过期";
             int padX = S(8);
@@ -1029,7 +1039,7 @@ namespace ScreenDict.UI.Popup
 
             int pad = S(14);
             float badgeWidth = 0f;
-            if (!string.IsNullOrEmpty(_badge))
+            if (!string.IsNullOrEmpty(_badge) && !IsStaleBadge(_badge))
             {
                 string badgeText = PopupTheme.Ellipsize(g, _badge, _fonts.Badge, S(140));
                 badgeWidth = PopupTheme.Measure(g, badgeText, _fonts.Badge) + S(14);
@@ -1128,7 +1138,7 @@ namespace ScreenDict.UI.Popup
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (_mode == Mode.Error && _canRetry)
+            if (_mode == Mode.Error && _canRetry && !_retrySubmitted)
             {
                 if (_retryRect.Contains(e.Location))
                 {
@@ -1157,7 +1167,14 @@ namespace ScreenDict.UI.Popup
             base.OnMouseUp(e);
             if (!_retryDown) return;
             _retryDown = false;
-            bool inside = _retryRect.Contains(e.Location);
+            bool inside = _retryRect.Contains(e.Location) && !_retrySubmitted;
+            if (inside)
+            {
+                // One shot: a double click must not queue a second retry generation.
+                _retrySubmitted = true;
+                _hoverButton = -1;
+                Cursor = Cursors.Default;
+            }
             Invalidate(_retryRect);
             if (inside) RaiseRetryRequested();
         }
@@ -1172,7 +1189,7 @@ namespace ScreenDict.UI.Popup
                 else if (_audioRect.Contains(e.Location)) hover = 1;
                 else if (_expandRect.Contains(e.Location)) hover = 2;
             }
-            else if (_mode == Mode.Error && _canRetry && _retryRect.Contains(e.Location))
+            else if (_mode == Mode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(e.Location))
             {
                 hover = 3;
             }
@@ -1252,6 +1269,8 @@ namespace ScreenDict.UI.Popup
             switch (key)
             {
                 case PopupNative.VK_ESCAPE:
+                    // The loading placeholder never owns Esc: HotkeyWindow's cancel hook does.
+                    if (_mode == Mode.Loading) return false;
                     HideInternal(true);
                     return true;
                 case PopupNative.VK_S:
@@ -1405,9 +1424,9 @@ namespace ScreenDict.UI.Popup
                 {
                     if (key == PopupNative.VK_ESCAPE && _mode == Mode.Loading)
                     {
-                        // The loading card owns no visible result: hide it here and let the same
-                        // press reach the app's cancel hook, instead of swallowing it twice.
-                        HideInternal(true);
+                        // HotkeyWindow's armed cancel hook owns Esc while the placeholder is up.
+                        // Hiding here would raise Dismissed -> cancel before that hook sees the
+                        // press, leaking the rest of the press into the app below; let it through.
                         return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
                     }
 
@@ -1488,7 +1507,7 @@ namespace ScreenDict.UI.Popup
             switch (key)
             {
                 case PopupNative.VK_ESCAPE:
-                    return true;
+                    return _mode != Mode.Loading;
                 case PopupNative.VK_S:
                 case PopupNative.VK_P:
                     return _mode == Mode.Word;
