@@ -8,7 +8,9 @@ namespace ScreenDict.Core
     public enum ErrorCode
     {
         None, Network, Timeout, Parse, NotFound, RateLimited,
-        OcrEmpty, OcrUnavailable, AudioUnavailable, KeyPoisoned
+        OcrEmpty, OcrUnavailable, AudioUnavailable, KeyPoisoned,
+        // Appended last so the numeric values of the codes above stay stable.
+        ServerError
     }
 
     public sealed class LookupResult<T>
@@ -18,6 +20,8 @@ namespace ScreenDict.Core
         public string Source { get; set; } = "";
         public double NetMs { get; set; }
         public double DecodeMs { get; set; }
+        public bool IsStale { get; set; }
+        public int RetryCount { get; set; }
     }
 
     public sealed class TextPair
@@ -61,6 +65,9 @@ namespace ScreenDict.Core
         public int DailyReviewLimit { get; set; } = 100;
         public bool UsAudio { get; set; } = true;
         public string OutfoxSearchUserId { get; set; } = "";
+
+        // Defaults to true when settings.json has no allowStaleCache key.
+        public bool AllowStaleCache { get; set; } = true;
     }
 
     public sealed class TimingRecord
@@ -78,6 +85,8 @@ namespace ScreenDict.Core
         public bool Ok { get; set; }
         public string Source { get; set; } = "";
         public ErrorCode Error { get; set; }
+        public bool IsStale { get; set; }
+        public int RetryCount { get; set; }
     }
 
     public interface ILookupProvider
@@ -88,6 +97,18 @@ namespace ScreenDict.Core
     public interface ISentenceProvider
     {
         Task<LookupResult<string>> TranslateAsync(string text, CancellationToken ct);
+    }
+
+    /// <summary>
+    /// Persistent stale-value cache used only when a fresh network lookup fails.
+    /// Implementations must never throw from these members.
+    /// </summary>
+    public interface IStaleCache : IDisposable
+    {
+        bool TryGetWord(string key, long nowUnixMs, out WordEntry entry);
+        bool TryGetSentence(string key, long nowUnixMs, out string translation);
+        void PutWord(string key, WordEntry entry, long nowUnixMs);
+        void PutSentence(string key, string translation, long nowUnixMs);
     }
 
     public interface IAudioProvider
