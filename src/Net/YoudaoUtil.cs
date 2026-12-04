@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
+using ScreenDict.Core;
 
 namespace ScreenDict.Net
 {
@@ -132,6 +133,28 @@ namespace ScreenDict.Net
             int offset = 0;
             if (body.Length >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF) offset = 3;
             return Encoding.UTF8.GetString(body, offset, body.Length - offset);
+        }
+    }
+
+    /// <summary>
+    /// Single mapping from a raw transport outcome to the frozen error contract:
+    /// a spent budget stays Timeout, a failure that never reached a status line is Network,
+    /// 429 is RateLimited, 5xx is a transient Network, and every other non-2xx status
+    /// (400, 403, 404, 3xx, ...) is a definitive HttpRejected.
+    /// </summary>
+    internal static class HttpOutcome
+    {
+        public static ErrorCode Classify(HttpResponseData response)
+        {
+            if (response == null) return ErrorCode.Network;
+            if (response.Error == ErrorCode.Timeout) return ErrorCode.Timeout;
+
+            int status = response.StatusCode;
+            if (status == 429) return ErrorCode.RateLimited;
+            if (status >= 500 && status <= 599) return ErrorCode.Network;
+            if (status >= 300) return ErrorCode.HttpRejected;
+
+            return response.Error;
         }
     }
 
