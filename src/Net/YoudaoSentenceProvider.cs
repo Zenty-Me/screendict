@@ -67,6 +67,7 @@ namespace ScreenDict.Net
             double decodeMs = 0;
             string userId = EnsureUserId();
             bool refreshed = false;
+            int retryCount = 0;
 
             while (true)
             {
@@ -83,7 +84,15 @@ namespace ScreenDict.Net
 
                 if (keyFetch.Key == null)
                 {
-                    result.Error = keyFetch.Error;
+                    ErrorCode keyError = keyFetch.Error;
+                    if (IsHardClientRejection(keyFetch.StatusCode)) { result.Error = keyError; break; }
+                    if (RetryPolicy.CanRetry(keyError, retryCount, RemainingMs(stopwatch)))
+                    {
+                        await Task.Delay(RetryPolicy.BackoffMs, ct).ConfigureAwait(false);
+                        retryCount++;
+                        continue;
+                    }
+                    result.Error = keyError;
                     break;
                 }
 
@@ -100,6 +109,19 @@ namespace ScreenDict.Net
 
                 if (post.TransportError != ErrorCode.None)
                 {
+                    // One short retry for transient transport faults, inside the same budget.
+                    // A definitive 4xx rejection is deterministic, so it is never repeated.
+                    if (IsHardClientRejection(post.StatusCode))
+                    {
+                        result.Error = post.TransportError;
+                        break;
+                    }
+                    if (RetryPolicy.CanRetry(post.TransportError, retryCount, RemainingMs(stopwatch)))
+                    {
+                        await Task.Delay(RetryPolicy.BackoffMs, ct).ConfigureAwait(false);
+                        retryCount++;
+                        continue;
+                    }
                     result.Error = post.TransportError;
                     break;
                 }
@@ -112,11 +134,19 @@ namespace ScreenDict.Net
                 }
                 if (post.RateLimited)
                 {
+                    // Server-side business throttling is transient too, same gate applies.
+                    if (RetryPolicy.CanRetry(ErrorCode.RateLimited, retryCount, RemainingMs(stopwatch)))
+                    {
+                        await Task.Delay(RetryPolicy.BackoffMs, ct).ConfigureAwait(false);
+                        retryCount++;
+                        continue;
+                    }
                     result.Error = ErrorCode.RateLimited;
                     break;
                 }
 
                 // Poisoned key: drop it, refresh once inside the same budget, retry once.
+                // Never treated as a fast retry: the refresh loop is the only recourse.
                 InvalidateKeyCache();
                 if (refreshed)
                 {
@@ -128,6 +158,7 @@ namespace ScreenDict.Net
 
             result.NetMs = netMs;
             result.DecodeMs = decodeMs;
+            result.RetryCount = retryCount;
             return result;
         }
 
@@ -198,9 +229,10 @@ namespace ScreenDict.Net
                 remainingMs, ct).ConfigureAwait(false);
 
             fetch.NetMs = response.NetMs;
+            fetch.StatusCode = response.StatusCode;
             if (response.Error != ErrorCode.None)
             {
-                fetch.Error = response.Error;
+                fetch.Error = MapHttpError(response);
                 return fetch;
             }
 
@@ -272,9 +304,10 @@ namespace ScreenDict.Net
                 Math.Min(_connectTimeoutMs, remainingMs), remainingMs, ct).ConfigureAwait(false);
 
             outcome.NetMs = response.NetMs;
+            outcome.StatusCode = response.StatusCode;
             if (response.Error != ErrorCode.None)
             {
-                outcome.TransportError = response.Error;
+                outcome.TransportError = MapHttpError(response);
                 return outcome;
             }
 
@@ -469,6 +502,24 @@ namespace ScreenDict.Net
             };
         }
 
+        /// <summary>
+        /// The transport collapses every HTTP rejection into Network; keep 5xx distinct so
+        /// the retry gate can tell a transient outage from a client error.
+        /// </summary>
+        private static ErrorCode MapHttpError(HttpResponseData response)
+        {
+            if (response.Error != ErrorCode.Network && response.Error != ErrorCode.RateLimited)
+                return response.Error;
+            if (response.StatusCode <= 0) return response.Error;
+            return RetryPolicy.ClassifyHttpStatus(response.StatusCode);
+        }
+
+        /// <summary>4xx means the request itself was rejected; only 429 is worth repeating.</summary>
+        private static bool IsHardClientRejection(int statusCode)
+        {
+            return statusCode >= 400 && statusCode <= 499 && statusCode != 429;
+        }
+
         private sealed class KeyData
         {
             public string AesKey = "";
@@ -481,6 +532,7 @@ namespace ScreenDict.Net
         {
             public KeyData Key;
             public ErrorCode Error = ErrorCode.Network;
+            public int StatusCode;
             public double NetMs;
             public double DecodeMs;
         }
@@ -490,6 +542,7 @@ namespace ScreenDict.Net
             public ErrorCode TransportError = ErrorCode.None;
             public bool Success;
             public bool RateLimited;
+            public int StatusCode;
             public string Text = "";
             public double NetMs;
             public double DecodeMs;

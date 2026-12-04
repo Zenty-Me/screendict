@@ -46,13 +46,20 @@ namespace ScreenDict.Net
             var stopwatch = Stopwatch.StartNew();
             double netMs = 0;
             double decodeMs = 0;
+            int retryCount = 0;
 
             ErrorCode primaryError = ErrorCode.Timeout;
             WordEntry entry = null;
 
-            int remaining = RemainingMs(stopwatch);
-            if (remaining > 0)
+            while (true)
             {
+                int remaining = RemainingMs(stopwatch);
+                if (remaining <= 0)
+                {
+                    primaryError = ErrorCode.Timeout;
+                    break;
+                }
+
                 HttpResponseData response = await _transport.SendAsync(
                     "GET",
                     _baseUrl + "/jsonapi?q=" + Uri.EscapeDataString(query),
@@ -66,7 +73,7 @@ namespace ScreenDict.Net
 
                 if (response.Error != ErrorCode.None)
                 {
-                    primaryError = response.Error;
+                    primaryError = MapHttpError(response);
                 }
                 else
                 {
@@ -74,6 +81,15 @@ namespace ScreenDict.Net
                     primaryError = ParseJsonApi(response.Body, query, out entry);
                     decodeMs += decodeWatch.Elapsed.TotalMilliseconds;
                 }
+
+                if (primaryError == ErrorCode.None) break;
+
+                // One short retry for transient transport faults, sharing this total budget.
+                // A definitive 4xx rejection is deterministic, so it is never repeated.
+                if (IsHardClientRejection(response)) break;
+                if (!RetryPolicy.CanRetry(primaryError, retryCount, RemainingMs(stopwatch))) break;
+                await Task.Delay(RetryPolicy.BackoffMs, ct).ConfigureAwait(false);
+                retryCount++;
             }
 
             if (primaryError == ErrorCode.None)
@@ -83,6 +99,7 @@ namespace ScreenDict.Net
                 result.Source = "jsonapi";
                 result.NetMs = netMs;
                 result.DecodeMs = decodeMs;
+                result.RetryCount = retryCount;
                 return result;
             }
 
@@ -123,6 +140,7 @@ namespace ScreenDict.Net
                             result.Source = "suggest";
                             result.NetMs = netMs;
                             result.DecodeMs = decodeMs;
+                            result.RetryCount = retryCount;
                             return result;
                         }
                     }
@@ -133,6 +151,7 @@ namespace ScreenDict.Net
                     result.Source = "suggest";
                     result.NetMs = netMs;
                     result.DecodeMs = decodeMs;
+                    result.RetryCount = retryCount;
                     return result;
                 }
             }
@@ -141,7 +160,27 @@ namespace ScreenDict.Net
             result.Source = "jsonapi";
             result.NetMs = netMs;
             result.DecodeMs = decodeMs;
+            result.RetryCount = retryCount;
             return result;
+        }
+
+        /// <summary>
+        /// The transport collapses every HTTP rejection into Network; keep 5xx distinct so
+        /// the network policy can tell a transient outage from a client error.
+        /// </summary>
+        private static ErrorCode MapHttpError(HttpResponseData response)
+        {
+            if (response.Error != ErrorCode.Network && response.Error != ErrorCode.RateLimited)
+                return response.Error;
+            if (response.StatusCode <= 0) return response.Error;
+            return RetryPolicy.ClassifyHttpStatus(response.StatusCode);
+        }
+
+        /// <summary>4xx means the request itself was rejected; only 429 is worth repeating.</summary>
+        private static bool IsHardClientRejection(HttpResponseData response)
+        {
+            int status = response.StatusCode;
+            return status >= 400 && status <= 499 && status != 429;
         }
 
         private int RemainingMs(Stopwatch stopwatch)
