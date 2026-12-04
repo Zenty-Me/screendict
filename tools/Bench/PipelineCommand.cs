@@ -17,7 +17,9 @@ namespace ScreenDict.Bench
     public static class PipelineCommand
     {
         private const string Base = "https://dict.youdao.com";
-        private const double WordBudgetP95Ms = 400.0;
+        // User-approved Q3 budget: the word gate allows 600 ms because retry and stale rescue
+        // add bounded work on the same flight; the sentence gate stays at 900 ms.
+        private const double WordBudgetP95Ms = 600.0;
         private const double SentenceBudgetP95Ms = 900.0;
 
         public static int Run(string[] argv)

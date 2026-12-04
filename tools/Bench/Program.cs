@@ -159,6 +159,9 @@ namespace ScreenDict.Bench
                  [--scale 2.0] [--network auto|off|on] --out <dir>
   Bench startup (--probe | --app <exe>) [--runs 10] --out <dir>
   Bench offline [--corpus <manifest.json>] --out <dir>
+  Bench fallback [--network off|on] [--corpus <manifest.json>] [--words 20] [--sentences 20]
+                 [--faults network,timeout,rate_limited,server_error] [--fault-rate 0.3]
+                 [--repeat 2] --out <dir>
   Bench e2e --app <exe> [--corpus <manifest.json>] [--words 20] [--sentences 20]
             [--cache off] [--network auto|off|on] --out <dir>
   Bench workflow --app <exe> [--network auto|off|on] --out <dir>
@@ -208,6 +211,7 @@ Exit codes: 0 = no FAIL, 1 = at least one FAIL, 2 = usage error.
                 case "pipeline": return PipelineCommand.Run(argv);
                 case "startup": return StartupCommand.Run(argv);
                 case "offline": return OfflineCommand.Run(argv);
+                case "fallback": return FallbackCommand.Run(argv);
                 case "e2e": return AppCommand.RunE2E(argv);
                 case "workflow": return AppCommand.RunWorkflow(argv);
                 default:
