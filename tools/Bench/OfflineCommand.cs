@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -242,20 +242,23 @@ namespace ScreenDict.Bench
                 Case(result, "offline/core_store_sm2/timing_log_rotation", delegate
                 {
                     var path = Path.Combine(root, "timing.jsonl");
-                    var log = new TimingLog(path);
                     var text = new string('x', 900);
                     var appended = 0;
-                    for (var i = 0; i < 1300; i++)
+                    using (var log = new TimingLog(path))
                     {
-                        if (!log.Append(new TimingRecord
+                        for (var i = 0; i < 1300; i++)
                         {
-                            Ts = DateTime.UtcNow,
-                            Kind = "bench",
-                            Text = text,
-                            Total = i,
-                            Ok = true
-                        })) return "append failed at " + i;
-                        appended++;
+                            if (!log.Append(new TimingRecord
+                            {
+                                Ts = DateTime.UtcNow,
+                                Kind = "bench",
+                                Text = text,
+                                Total = i,
+                                Ok = true
+                            })) return "append failed at " + i;
+                            appended++;
+                        }
+                        log.Flush();
                     }
                     if (!File.Exists(path)) return "timing log missing";
                     if (!File.Exists(path + ".1")) return "rotated .1 missing after " + appended + " appends";
@@ -270,130 +273,119 @@ namespace ScreenDict.Bench
                     return null;
                 });
 
-                Case(result, "offline/core_store_sm2/stale_cache_roundtrip", delegate
+                Case(result, "offline/core_store_sm2/file_cache_roundtrip", delegate
                 {
                     var path = Path.Combine(root, "stale-roundtrip.json");
-                    var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    var notes = new List<string>();
-                    using (var store = new StaleCacheStore(path, 86400000L, 10, notes.Add))
+                    var stamp = DateTime.UtcNow;
+                    var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey("apple"));
+                    var sentenceKey = TextRules.MakeCacheKey(true, TextRules.NormalizeSentenceKey("The quick fox."));
+                    using (var queue = new BenchSerialQueue("bench-file-cache-roundtrip"))
                     {
-                        store.PutWord("W:apple", new WordEntry
+                        var cache = new FileLookupCache(path, queue.TryPost);
+                        cache.Remember(key, new WordEntry
                         {
                             Word = "apple",
                             UsPhone = "ˈæpl",
                             Definitions = new[] { "苹果", "苹果树" },
                             Forms = new[] { new TextPair { Text = "复数", Meaning = "apples" } }
-                        }, nowMs);
-                        store.PutSentence("S:fox", "敏捷的棕色狐狸", nowMs);
+                        }, stamp);
+                        cache.Remember(sentenceKey, "敏捷的棕色狐狸", stamp);
+                        cache.Remember(key + "-null", (WordEntry)null, stamp);
+                        cache.Remember(sentenceKey + "-empty", "", stamp);
 
-                        WordEntry word;
-                        if (!store.TryGetWord("W:apple", nowMs, out word)) return "word miss";
+                        var word = FixtureSuite.Sync(cache.ReadAsync<WordEntry>(key, stamp, CancellationToken.None));
+                        if (word == null) return "word miss";
                         if (word.Word != "apple" || word.Definitions.Length != 2 || word.Definitions[1] != "苹果树")
                             return "word value changed";
-                        if (word.Forms.Length != 1 || word.Forms[0].Meaning != "apples") return "word forms changed";
+                        if (word.Forms.Length != 1 || word.Forms[0].Meaning != "apples") return "word forms lost";
 
-                        string sentence;
-                        if (!store.TryGetSentence("S:fox", nowMs, out sentence) || sentence != "敏捷的棕色狐狸")
-                            return "sentence miss";
+                        var sentence = FixtureSuite.Sync(cache.ReadAsync<string>(sentenceKey, stamp, CancellationToken.None));
+                        if (sentence != "敏捷的棕色狐狸") return "sentence miss";
 
-                        store.PutWord("W:null", null, nowMs);
-                        store.PutSentence("S:empty", "", nowMs);
-                        if (store.TryGetWord("W:null", nowMs, out word)) return "null word was stored";
-                        if (store.TryGetSentence("S:empty", nowMs, out sentence)) return "empty sentence was stored";
-                        store.Flush();
+                        if (FixtureSuite.Sync(cache.ReadAsync<WordEntry>(key + "-null", stamp, CancellationToken.None)) != null)
+                            return "null word was stored";
+                        if (FixtureSuite.Sync(cache.ReadAsync<string>(sentenceKey + "-empty", stamp, CancellationToken.None)) != null)
+                            return "empty sentence was stored";
+                        if (FixtureSuite.Sync(cache.ReadAsync<string>(key, stamp, CancellationToken.None)) != null)
+                            return "a word entry answered a string read";
+                    }
 
-                        // A second instance reads both entries back from disk.
-                        using (var reloaded = new StaleCacheStore(path, 86400000L, 10, notes.Add))
-                        {
-                            WordEntry fromDisk;
-                            string sentenceFromDisk;
-                            if (!reloaded.TryGetWord("W:apple", nowMs, out fromDisk) || fromDisk.Word != "apple")
-                                return "word not persisted";
-                            if (fromDisk.Definitions.Length != 2 || fromDisk.Definitions[0] != "苹果")
-                                return "persisted word changed";
-                            if (!reloaded.TryGetSentence("S:fox", nowMs, out sentenceFromDisk) ||
-                                sentenceFromDisk != "敏捷的棕色狐狸") return "sentence not persisted";
-                        }
-                        if (notes.Count != 0) return string.Join("; ", notes.ToArray());
+                    // Dispose drained the writer, so a recreated cache reads what production would read.
+                    using (var queue = new BenchSerialQueue("bench-file-cache-reload"))
+                    {
+                        var reloaded = new FileLookupCache(path, queue.TryPost);
+                        var fromDisk = FixtureSuite.Sync(reloaded.ReadAsync<WordEntry>(key, stamp, CancellationToken.None));
+                        if (fromDisk == null || fromDisk.Word != "apple" || fromDisk.Definitions[0] != "苹果")
+                            return "word not persisted";
+                        var sentenceFromDisk = FixtureSuite.Sync(
+                            reloaded.ReadAsync<string>(sentenceKey, stamp, CancellationToken.None));
+                        if (sentenceFromDisk != "敏捷的棕色狐狸") return "sentence not persisted";
                     }
                     return null;
                 });
 
-                Case(result, "offline/core_store_sm2/stale_cache_ttl", delegate
+                Case(result, "offline/core_store_sm2/file_cache_ttl", delegate
                 {
-                    var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     var path = Path.Combine(root, "stale-ttl.json");
-                    using (var store = new StaleCacheStore(path, 1000L, 10))
+                    var stored = DateTime.UtcNow.AddMinutes(-1);
+                    var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey("ttl"));
+                    var futureKey = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey("future"));
+                    using (var queue = new BenchSerialQueue("bench-file-cache-ttl"))
                     {
-                        store.PutWord("W:ttl", new WordEntry { Word = "ttl", Definitions = new[] { "x" } }, nowMs);
-                        WordEntry hit;
-                        if (!store.TryGetWord("W:ttl", nowMs + 1000, out hit))
-                            return "entry expired exactly at the TTL boundary";
-                        if (store.TryGetWord("W:ttl", nowMs + 1001, out hit)) return "expired entry still served";
+                        var cache = new FileLookupCache(path, queue.TryPost);
+                        cache.Remember(key, new WordEntry { Word = "ttl", Definitions = new[] { "x" } }, stored);
+                        cache.Remember(futureKey, new WordEntry { Word = "future" }, DateTime.UtcNow.AddHours(1));
+
+                        var inside = FixtureSuite.Sync(cache.ReadAsync<WordEntry>(key,
+                            stored.AddMilliseconds(86399999), CancellationToken.None));
+                        if (inside == null) return "an entry inside 24 h was rejected";
+                        if (FixtureSuite.Sync(cache.ReadAsync<WordEntry>(key, stored.AddHours(24),
+                                CancellationToken.None)) != null) return "the exact 24 h boundary was served";
+                        if (FixtureSuite.Sync(cache.ReadAsync<WordEntry>(key, stored.AddHours(25),
+                                CancellationToken.None)) != null) return "an expired entry was served";
+                        if (FixtureSuite.Sync(cache.ReadAsync<WordEntry>(futureKey, DateTime.UtcNow,
+                                CancellationToken.None)) != null) return "a future timestamp was served";
                     }
 
-                    // Entries older than the TTL are dropped by the next load.
-                    var expiredPath = Path.Combine(root, "stale-expired.json");
-                    using (var writer = new StaleCacheStore(expiredPath, 1000L, 10))
+                    // Loading drops a future timestamp instead of resurrecting it later.
+                    using (var queue = new BenchSerialQueue("bench-file-cache-ttl-reload"))
                     {
-                        writer.PutWord("W:old", new WordEntry { Word = "old", Definitions = new[] { "y" } },
-                            nowMs - 5000);
-                        writer.Flush();
-                    }
-                    using (var reader = new StaleCacheStore(expiredPath, 1000L, 10))
-                    {
-                        WordEntry hit;
-                        if (reader.TryGetWord("W:old", nowMs, out hit)) return "expired entry survived a restart";
-                    }
-                    return null;
-                });
-
-                Case(result, "offline/core_store_sm2/stale_cache_eviction", delegate
-                {
-                    var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    var path = Path.Combine(root, "stale-evict.json");
-                    using (var store = new StaleCacheStore(path, 86400000L, 2))
-                    {
-                        store.PutWord("W:a", new WordEntry { Word = "a", Definitions = new[] { "a" } }, nowMs);
-                        store.PutWord("W:b", new WordEntry { Word = "b", Definitions = new[] { "b" } }, nowMs + 1);
-                        store.PutWord("W:c", new WordEntry { Word = "c", Definitions = new[] { "c" } }, nowMs + 2);
-
-                        WordEntry hit;
-                        if (store.TryGetWord("W:a", nowMs + 10, out hit)) return "oldest entry was not evicted";
-                        if (!store.TryGetWord("W:b", nowMs + 10, out hit)) return "middle entry missing";
-                        if (!store.TryGetWord("W:c", nowMs + 10, out hit)) return "newest entry missing";
-
-                        store.Flush();
-                        using (var reloaded = new StaleCacheStore(path, 86400000L, 2))
-                        {
-                            if (reloaded.TryGetWord("W:a", nowMs + 10, out hit))
-                                return "evicted entry returned after reload";
-                            if (!reloaded.TryGetWord("W:c", nowMs + 10, out hit)) return "kept entry lost after reload";
-                        }
+                        var reloaded = new FileLookupCache(path, queue.TryPost);
+                        var kept = FixtureSuite.Sync(reloaded.ReadAsync<WordEntry>(key, stored.AddHours(23),
+                            CancellationToken.None));
+                        if (kept == null) return "a valid entry did not survive the reload";
+                        if (FixtureSuite.Sync(reloaded.ReadAsync<WordEntry>(futureKey, stored.AddHours(2),
+                                CancellationToken.None)) != null) return "a future entry survived the reload";
                     }
                     return null;
                 });
 
-                Case(result, "offline/core_store_sm2/stale_cache_corrupt", delegate
+                Case(result, "offline/core_store_sm2/file_cache_corrupt", delegate
                 {
                     var path = Path.Combine(root, "stale-corrupt.json");
-                    var corrupt = "{\"version\":1,\"entries\":";
-                    File.WriteAllText(path, corrupt, new UTF8Encoding(false));
-                    var notes = new List<string>();
-                    using (var store = new StaleCacheStore(path, 86400000L, 10, notes.Add))
+                    var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey("apple"));
+                    using (var queue = new BenchSerialQueue("bench-file-cache-corrupt"))
                     {
-                        WordEntry hit;
-                        if (store.TryGetWord("W:any", 0, out hit)) return "corrupt file produced an entry";
-                        if (notes.Count == 0) return "corrupt file was not reported";
-                        if (File.ReadAllText(path) != corrupt) return "corrupt file was rewritten";
+                        File.WriteAllText(path, "{\"version\":1,\"entries\":", Encoding.UTF8);
+                        var truncated = new FileLookupCache(path, queue.TryPost);
+                        if (FixtureSuite.Sync(truncated.ReadAsync<WordEntry>(key, DateTime.UtcNow,
+                                CancellationToken.None)) != null) return "truncated JSON returned a value";
+
+                        File.WriteAllText(path, "{\"version\":99,\"entries\":{\"" + key + "\":{\"storedUtc\":\"" +
+                                                  DateTime.UtcNow.ToString("O") + "\",\"value\":{\"Word\":\"apple\"}}}}",
+                            Encoding.UTF8);
+                        var versioned = new FileLookupCache(path, queue.TryPost);
+                        if (FixtureSuite.Sync(versioned.ReadAsync<WordEntry>(key, DateTime.UtcNow,
+                                CancellationToken.None)) != null) return "an unsupported version returned a value";
                     }
-                    if (File.ReadAllText(path) != corrupt) return "corrupt file changed on dispose";
+                    if (File.ReadAllText(path, Encoding.UTF8).IndexOf("\"version\":99", StringComparison.Ordinal) < 0)
+                        return "a read rewrote the cache file";
                     return null;
                 });
 
-                Case(result, "offline/core_store_sm2/timing_log_async_fields", delegate
+                Case(result, "offline/core_store_sm2/timing_log_fields", delegate
                 {
-                    var path = Path.Combine(root, "timing-async.jsonl");
+                    var path = Path.Combine(root, "timing-fields.jsonl");
                     const int count = 200;
                     using (var log = new TimingLog(path))
                     {
@@ -402,7 +394,7 @@ namespace ScreenDict.Bench
                             if (!log.Append(new TimingRecord
                             {
                                 Ts = new DateTime(2026, 12, 3, 9, 0, 0, DateTimeKind.Utc).AddSeconds(i),
-                                Kind = "stale",
+                                Kind = "lookup",
                                 Text = "apple " + i,
                                 Capture = i,
                                 Ocr = i + 1,
@@ -412,10 +404,8 @@ namespace ScreenDict.Bench
                                 Total = i + 5,
                                 Chars = i + 6,
                                 Ok = i % 2 == 0,
-                                Source = "stale",
-                                Error = i % 7 == 0 ? ErrorCode.Network : ErrorCode.None,
-                                IsStale = i % 3 == 0,
-                                RetryCount = i % 4
+                                Source = i % 3 == 0 ? "stale" : "network",
+                                Error = i % 7 == 0 ? ErrorCode.Network : ErrorCode.None
                             })) return "append failed at " + i;
                         }
                         log.Flush();
@@ -429,25 +419,20 @@ namespace ScreenDict.Bench
                     var fields = new[]
                     {
                         "ts", "kind", "text", "capture", "ocr", "net", "decode", "render", "total",
-                        "chars", "ok", "source", "error", "stale", "retries"
+                        "chars", "ok", "source", "error"
                     };
                     foreach (var field in fields)
                         if (!first.ContainsKey(field)) return "missing jsonl field " + field;
-                    if (!(first["stale"] is bool) || !(bool)first["stale"]) return "first line stale should be true";
-                    if (!(first["ok"] is bool) || !(bool)first["ok"]) return "first line ok should be true";
-                    if (Convert.ToInt32(first["retries"]) != 0) return "first line retries should be 0";
-                    if (Convert.ToInt32(first["total"]) != 5) return "first line total should be 5";
+                    // Staleness travels in source; the frozen record has no stale flag and no retry counter.
+                    if (first.ContainsKey("stale")) return "TimingRecord still serializes a stale flag";
+                    if (first.ContainsKey("retries")) return "TimingRecord still serializes retries";
+                    if ((string)first["source"] != "stale") return "source field lost the stale marker";
                     if ((string)first["error"] != ErrorCode.Network.ToString()) return "error field is not the enum name";
+                    if (Convert.ToInt32(first["total"]) != 5) return "first line total should be 5";
 
                     var second = BenchJson.Parse(lines[1]) as IDictionary<string, object>;
                     if (second == null) return "line 1 is not a JSON object";
-                    if (!(second["stale"] is bool) || (bool)second["stale"]) return "non-stale flag not persisted";
-                    if (Convert.ToInt32(second["retries"]) != 1) return "non-stale retries wrong";
-
-                    var third = BenchJson.Parse(lines[3]) as IDictionary<string, object>;
-                    if (third == null) return "line 3 is not a JSON object";
-                    if (!(third["stale"] is bool) || !(bool)third["stale"]) return "stale flag not persisted";
-                    if (Convert.ToInt32(third["retries"]) != 3) return "retries field not persisted";
+                    if ((string)second["source"] == "stale") return "a fresh line carried a stale source";
 
                     // Dispose drains records still queued and then refuses new ones.
                     var unsynced = Path.Combine(root, "timing-unsynced.jsonl");
@@ -512,80 +497,80 @@ namespace ScreenDict.Bench
                 if (fastResult.Error != ErrorCode.None || fastResult.Value.Word != "world") return "replacement failed";
                 return null;
             });
-
             Case(result, "offline/core_store_sm2/coordinator_stale_fallback", delegate
             {
                 const string text = "apple";
-                var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text));
                 const string sentenceText = "The quick brown fox jumps.";
+                var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text));
                 var sentenceKey = TextRules.MakeCacheKey(true, TextRules.NormalizeSentenceKey(sentenceText));
-                var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
                 using (var temp = new TempWorkspace())
-                using (var store = new StaleCacheStore(
-                    Path.Combine(temp.Create("stale"), "stale.json"), 86400000L, 10))
+                using (var queue = new BenchSerialQueue("bench-coordinator-stale"))
                 {
-                    store.PutWord(key, new WordEntry { Word = "apple", Definitions = new[] { "苹果" } }, nowMs);
-                    store.PutSentence(sentenceKey, "敏捷的棕色狐狸跳了过去。", nowMs);
+                    var cache = new FileLookupCache(Path.Combine(temp.Create("stale"), "stale.json"), queue.TryPost);
+                    cache.Remember(key, new WordEntry { Word = "apple", Definitions = new[] { "苹果" } }, DateTime.UtcNow);
+                    cache.Remember(sentenceKey, "敏捷的棕色狐狸跳了过去。", DateTime.UtcNow);
 
                     // Unreachable or unusable upstreams are rescued from the stale cache.
                     foreach (var error in new[]
                     {
-                        ErrorCode.Network, ErrorCode.Timeout, ErrorCode.RateLimited,
-                        ErrorCode.ServerError, ErrorCode.KeyPoisoned
+                        ErrorCode.Network, ErrorCode.Timeout, ErrorCode.RateLimited, ErrorCode.KeyPoisoned
                     })
                     {
                         var coordinator = new LookupCoordinator(
                             new FakeWordProvider { DefaultDelayMs = 0, Error = error },
-                            new FakeSentenceProvider(), 4, store);
+                            new FakeSentenceProvider(), cache, 4);
                         var rescued = FixtureSuite.Sync(coordinator.LookupWordAsync(text, CancellationToken.None));
-                        if (rescued.Error != ErrorCode.None || !rescued.IsStale || rescued.Source != "stale")
+                        if (rescued.Error != ErrorCode.None || rescued.Source != "stale")
                             return error + " did not fall back to stale (error=" + rescued.Error +
                                    " source=" + rescued.Source + ")";
                         if (rescued.Value == null || rescued.Value.Word != "apple" ||
                             rescued.Value.Definitions[0] != "苹果") return error + " stale value wrong";
                     }
 
-                    // Misses and unparseable payloads must never be masked by old data.
-                    foreach (var error in new[] { ErrorCode.NotFound, ErrorCode.Parse, ErrorCode.OcrEmpty })
+                    // Misses, unparseable payloads and definitive rejections are never masked by old data.
+                    foreach (var error in new[]
+                    {
+                        ErrorCode.NotFound, ErrorCode.Parse, ErrorCode.OcrEmpty, ErrorCode.HttpRejected
+                    })
                     {
                         var coordinator = new LookupCoordinator(
                             new FakeWordProvider { DefaultDelayMs = 0, Error = error },
-                            new FakeSentenceProvider(), 4, store);
+                            new FakeSentenceProvider(), cache, 4);
                         var kept = FixtureSuite.Sync(coordinator.LookupWordAsync(text, CancellationToken.None));
                         if (kept.Error != error) return error + " changed to " + kept.Error;
-                        if (kept.IsStale || kept.Source == "stale") return error + " served a stale value";
+                        if (kept.Source == "stale") return error + " served a stale value";
                     }
 
                     var poisonedSentence = new LookupCoordinator(
                         new FakeWordProvider { DefaultDelayMs = 0 },
-                        new FakeSentenceProvider { Error = ErrorCode.KeyPoisoned }, 4, store);
+                        new FakeSentenceProvider { Error = ErrorCode.KeyPoisoned }, cache, 4);
                     var staleSentence = FixtureSuite.Sync(
                         poisonedSentence.TranslateSentenceAsync(sentenceText, CancellationToken.None));
-                    if (staleSentence.Error != ErrorCode.None || !staleSentence.IsStale ||
-                        staleSentence.Source != "stale") return "sentence KeyPoisoned did not fall back to stale";
+                    if (staleSentence.Error != ErrorCode.None || staleSentence.Source != "stale")
+                        return "sentence KeyPoisoned did not fall back to stale";
                     if (staleSentence.Value != "敏捷的棕色狐狸跳了过去。") return "sentence stale value wrong";
 
                     var missSentence = new LookupCoordinator(
                         new FakeWordProvider { DefaultDelayMs = 0 },
-                        new FakeSentenceProvider { Error = ErrorCode.NotFound }, 4, store);
+                        new FakeSentenceProvider { Error = ErrorCode.NotFound }, cache, 4);
                     var sentenceMiss = FixtureSuite.Sync(
                         missSentence.TranslateSentenceAsync(sentenceText, CancellationToken.None));
-                    if (sentenceMiss.Error != ErrorCode.NotFound || sentenceMiss.IsStale)
+                    if (sentenceMiss.Error != ErrorCode.NotFound || sentenceMiss.Source == "stale")
                         return "sentence NotFound was masked by stale";
 
                     // No cached key keeps the original error; a fresh success is never stale.
                     var missingEntry = FixtureSuite.Sync(new LookupCoordinator(
                         new FakeWordProvider { DefaultDelayMs = 0, Error = ErrorCode.Network },
-                        new FakeSentenceProvider(), 4, store).LookupWordAsync("banana", CancellationToken.None));
-                    if (missingEntry.Error != ErrorCode.Network || missingEntry.IsStale)
-                        return "missing stale entry should keep the provider error";
+                        new FakeSentenceProvider(), cache, 4).LookupWordAsync("banana", CancellationToken.None));
+                    if (missingEntry.Error != ErrorCode.Network || missingEntry.Source == "stale")
+                        return "a missing stale entry should keep the provider error";
 
                     var fresh = FixtureSuite.Sync(new LookupCoordinator(
                         new FakeWordProvider { DefaultDelayMs = 0 },
-                        new FakeSentenceProvider(), 4, store).LookupWordAsync(text, CancellationToken.None));
-                    if (fresh.Error != ErrorCode.None || fresh.IsStale || fresh.Source == "stale")
-                        return "fresh success was marked stale";
+                        new FakeSentenceProvider(), cache, 4).LookupWordAsync(text, CancellationToken.None));
+                    if (fresh.Error != ErrorCode.None || fresh.Source == "stale")
+                        return "a fresh success was marked stale";
                 }
                 return null;
             });
@@ -594,40 +579,125 @@ namespace ScreenDict.Bench
             {
                 const string text = "apple";
                 var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text));
-                var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
                 using (var temp = new TempWorkspace())
-                using (var store = new StaleCacheStore(
-                    Path.Combine(temp.Create("stale"), "stale.json"), 86400000L, 10))
+                using (var queue = new BenchSerialQueue("bench-coordinator-toggle"))
                 {
-                    store.PutWord(key, new WordEntry { Word = "apple", Definitions = new[] { "苹果" } }, nowMs);
+                    var cache = new FileLookupCache(Path.Combine(temp.Create("stale"), "stale.json"), queue.TryPost);
+                    cache.Remember(key, new WordEntry { Word = "apple", Definitions = new[] { "苹果" } },
+                        DateTime.UtcNow);
                     var failing = new FakeWordProvider { DefaultDelayMs = 0, Error = ErrorCode.Network };
 
-                    var coordinator = new LookupCoordinator(failing, new FakeSentenceProvider(), 4, store);
+                    var coordinator = new LookupCoordinator(failing, new FakeSentenceProvider(), cache, 4);
                     coordinator.AllowStaleCache = false;
                     var blocked = FixtureSuite.Sync(coordinator.LookupWordAsync(text, CancellationToken.None));
-                    if (blocked.Error != ErrorCode.Network || blocked.IsStale)
+                    if (blocked.Error != ErrorCode.Network || blocked.Source == "stale")
                         return "AllowStaleCache=false still served stale";
 
                     coordinator.AllowStaleCache = true;
                     var allowed = FixtureSuite.Sync(coordinator.LookupWordAsync(text, CancellationToken.None));
-                    if (allowed.Error != ErrorCode.None || !allowed.IsStale)
+                    if (allowed.Error != ErrorCode.None || allowed.Source != "stale")
                         return "AllowStaleCache=true did not serve stale";
+                }
+                return null;
+            });
 
-                    // The constructor provider keeps the live setting in sync with AppSettings.
-                    var flag = false;
-                    var dynamicCoordinator = new LookupCoordinator(failing, new FakeSentenceProvider(), 4, store,
-                        delegate { return flag; });
-                    var dynamicBlocked = FixtureSuite.Sync(
-                        dynamicCoordinator.LookupWordAsync(text, CancellationToken.None));
-                    if (dynamicBlocked.Error != ErrorCode.Network || dynamicBlocked.IsStale)
-                        return "allowStaleCache provider=false still served stale";
+            Case(result, "offline/core_store_sm2/coordinator_stale_not_in_lru", delegate
+            {
+                const string text = "apple";
+                var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text));
 
-                    flag = true;
-                    var dynamicAllowed = FixtureSuite.Sync(
-                        dynamicCoordinator.LookupWordAsync(text, CancellationToken.None));
-                    if (dynamicAllowed.Error != ErrorCode.None || !dynamicAllowed.IsStale)
-                        return "allowStaleCache provider=true did not serve stale";
+                using (var temp = new TempWorkspace())
+                using (var queue = new BenchSerialQueue("bench-coordinator-lru"))
+                {
+                    var cache = new FileLookupCache(Path.Combine(temp.Create("stale"), "stale.json"), queue.TryPost);
+                    cache.Remember(key, new WordEntry { Word = "apex", Definitions = new[] { "陈旧" } },
+                        DateTime.UtcNow);
+
+                    var provider = new FakeWordProvider { DefaultDelayMs = 0, Error = ErrorCode.Network };
+                    var coordinator = new LookupCoordinator(provider, new FakeSentenceProvider(), cache, 4);
+                    var rescued = FixtureSuite.Sync(coordinator.LookupWordAsync(text, CancellationToken.None));
+                    if (rescued.Source != "stale") return "setup: stale was not served";
+                    // One flight, one bounded 250 ms retry on Network: two provider calls so far.
+                    if (provider.Calls != 2) return "stale serve took " + provider.Calls + " provider calls";
+
+                    // The stale value must not sit in the LRU: recovery has to reach the provider again.
+                    provider.Error = ErrorCode.None;
+                    var recovered = FixtureSuite.Sync(coordinator.LookupWordAsync(text, CancellationToken.None));
+                    if (recovered.Source == "cache") return "the stale result polluted the LRU";
+                    if (recovered.Error != ErrorCode.None || recovered.Value.Word != text) return "recovery failed";
+                    if (provider.Calls != 3) return "provider calls=" + provider.Calls + " expected 3";
+
+                    var hit = FixtureSuite.Sync(coordinator.LookupWordAsync(text, CancellationToken.None));
+                    if (hit.Source != "cache" || provider.Calls != 3) return "the fresh result was not cached";
+                }
+                return null;
+            });
+
+            Case(result, "offline/core_store_sm2/coordinator_mixed_use_cache", delegate
+            {
+                const string text = "apple";
+                var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text));
+
+                using (var temp = new TempWorkspace())
+                using (var queue = new BenchSerialQueue("bench-coordinator-mixed"))
+                {
+                    var cache = new FileLookupCache(Path.Combine(temp.Create("stale"), "stale.json"), queue.TryPost);
+                    cache.Remember(key, new WordEntry { Word = "apple", Definitions = new[] { "苹果" } },
+                        DateTime.UtcNow);
+
+                    // Same-key single flight: one provider call, but useCache=false must not be rescued.
+                    var failing = new FakeWordProvider { DefaultDelayMs = 300, Error = ErrorCode.Network };
+                    var coordinator = new LookupCoordinator(failing, new FakeSentenceProvider(), cache, 4);
+                    var withCache = coordinator.LookupWordAsync(text, CancellationToken.None, true);
+                    var withoutCache = coordinator.LookupWordAsync(text, CancellationToken.None, false);
+                    var stale = FixtureSuite.Sync(withCache);
+                    var bypassed = FixtureSuite.Sync(withoutCache);
+                    // Both subscribers share one flight; the flight's own retry is the only extra call.
+                    if (failing.Calls != 2) return "coalesced calls=" + failing.Calls;
+                    if (stale.Error != ErrorCode.None || stale.Source != "stale")
+                        return "useCache=true subscriber got " + stale.Error + "/" + stale.Source;
+                    if (bypassed.Error != ErrorCode.Network || bypassed.Source == "stale")
+                        return "useCache=false subscriber was served stale";
+
+                    // One subscriber canceling leaves its sibling alive and adds no request.
+                    var delayed = new FakeWordProvider { DefaultDelayMs = 400 };
+                    var second = new LookupCoordinator(delayed, new FakeSentenceProvider(), cache, 4);
+                    var survivorTask = second.LookupWordAsync(text, CancellationToken.None, false);
+                    using (var cts = new CancellationTokenSource(100))
+                    {
+                        var canceledTask = second.LookupWordAsync(text, cts.Token, false);
+                        var canceled = false;
+                        try { FixtureSuite.Sync(canceledTask); }
+                        catch (OperationCanceledException) { canceled = true; }
+                        if (!canceled) return "subscriber cancel did not throw";
+                    }
+                    var survivor = FixtureSuite.Sync(survivorTask);
+                    if (survivor.Error != ErrorCode.None) return "sibling subscriber harmed: " + survivor.Error;
+                    if (delayed.Calls != 1) return "cancel added a request: calls=" + delayed.Calls;
+                }
+                return null;
+            });
+
+            Case(result, "offline/core_store_sm2/coordinator_http_rejected", delegate
+            {
+                const string text = "apple";
+                var key = TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text));
+
+                using (var temp = new TempWorkspace())
+                using (var queue = new BenchSerialQueue("bench-coordinator-rejected"))
+                {
+                    var cache = new FileLookupCache(Path.Combine(temp.Create("stale"), "stale.json"), queue.TryPost);
+                    cache.Remember(key, new WordEntry { Word = "apple" }, DateTime.UtcNow);
+
+                    // A definitive rejection is never retried and never masked by stale.
+                    var provider = new FakeWordProvider { DefaultDelayMs = 0, Error = ErrorCode.HttpRejected };
+                    var rejected = FixtureSuite.Sync(
+                        new LookupCoordinator(provider, new FakeSentenceProvider(), cache, 4)
+                            .LookupWordAsync(text, CancellationToken.None));
+                    if (rejected.Error != ErrorCode.HttpRejected) return "HttpRejected changed to " + rejected.Error;
+                    if (rejected.Source == "stale") return "HttpRejected served stale";
+                    if (provider.Calls != 1) return "HttpRejected was retried: calls=" + provider.Calls;
                 }
                 return null;
             });
@@ -654,8 +724,8 @@ namespace ScreenDict.Bench
 
             var failed = result.FailCount - failuresBefore;
             result.Check(failed == 0, "offline/core_store_sm2",
-                "text rules, SM-2, quotas, atomic save, settings, stale cache TTL/eviction/corruption, " +
-                "stale fallback matrix, timing log fields and coordinator verified",
+                "text rules, SM-2, quotas, atomic save, settings, timing log fields, file cache ttl/persistence/" +
+                "corruption, stale fallback matrix, mixed useCache single-flight and coordinator verified",
                 failed + " core/store checks failed");
         }
 
@@ -821,10 +891,27 @@ namespace ScreenDict.Bench
                 var normalized = VirtualScreenCapture.NormalizeRect(new Point(10, 10), new Point(4, 6));
                 if (normalized.Width != 6 || normalized.Height != 4) { Fail(result, id, "normalize " + normalized); return; }
 
-                var center = new Point(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2);
-                var windowRect = VirtualScreenCapture.GetWindowRectAtPoint(center, IntPtr.Zero);
-                if (windowRect.Width <= 0 || windowRect.Height <= 0)
-                    { Fail(result, id, "window rect empty at " + center); return; }
+                // Scan a grid instead of the exact screen centre: on a multi-monitor desktop the
+                // centre can land on the seam between two monitors, where no window exists.
+                Point center = Point.Empty;
+                var probed = new List<string>();
+                var found = false;
+                foreach (var fx in new[] { 0.5, 0.25, 0.75, 0.1, 0.9 })
+                {
+                    foreach (var fy in new[] { 0.5, 0.25, 0.75, 0.1, 0.9 })
+                    {
+                        var point = new Point(bounds.X + (int)(bounds.Width * fx),
+                            bounds.Y + (int)(bounds.Height * fy));
+                        probed.Add(point.X + "x" + point.Y);
+                        var candidate = VirtualScreenCapture.GetWindowRectAtPoint(point, IntPtr.Zero);
+                        if (candidate.Width <= 0 || candidate.Height <= 0) continue;
+                        center = point;
+                        found = true;
+                        break;
+                    }
+                    if (found) break;
+                }
+                if (!found) { Fail(result, id, "no window under " + string.Join(",", probed)); return; }
                 var workArea = VirtualScreenCapture.GetMonitorWorkAreaAtPoint(center);
                 if (workArea.Width <= 0 || workArea.Height <= 0) { Fail(result, id, "work area empty"); return; }
 
@@ -945,12 +1032,12 @@ namespace ScreenDict.Bench
             public Task<LookupResult<WordEntry>> LookupAsync(string text, CancellationToken ct)
             {
                 lock (_gate) Calls++;
-                return Delay(DefaultDelayMs, text);
+                return Delay(DefaultDelayMs, text, ct);
             }
 
-            private async Task<LookupResult<WordEntry>> Delay(int ms, string text)
+            private async Task<LookupResult<WordEntry>> Delay(int ms, string text, CancellationToken ct)
             {
-                if (ms > 0) await Task.Delay(ms).ConfigureAwait(false);
+                if (ms > 0) await Task.Delay(ms, ct).ConfigureAwait(false);
                 if (Error != ErrorCode.None)
                     return new LookupResult<WordEntry> { Error = Error, Source = "fake" };
                 return new LookupResult<WordEntry>

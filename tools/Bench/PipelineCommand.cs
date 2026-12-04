@@ -95,91 +95,98 @@ namespace ScreenDict.Bench
 
             var timingLogPath = Path.Combine(outDir, "pipeline-timing.jsonl");
             var log = new TimingLog(timingLogPath);
-            result.AddData(new Dictionary<string, object> { { "timingLog", timingLogPath } });
-
-            LookupCoordinator coordinator = null;
-            WinHttpTransport transport = null;
-            if (online)
+            try
             {
-                transport = new WinHttpTransport();
-                coordinator = new LookupCoordinator(
-                    new YoudaoWordProvider(transport, Base),
-                    new YoudaoSentenceProvider(transport), 200);
-            }
+                result.AddData(new Dictionary<string, object> { { "timingLog", timingLogPath } });
 
-            // one throwaway paint: process-first WinForms/GDI+ init is not billed to a sample's render stage
-            try { RenderProbe.Measure("", 1000); }
-            catch (Exception) { }
-
-            var wordRun = MeasureGroup(result, "word", words, ocr, coordinator, online, cache == "on", log);
-            var sentenceRun = MeasureGroup(result, "sentence", sentences, ocr, coordinator, online, cache == "on", log);
-
-            WriteStats(result, "word", wordRun, online);
-            WriteStats(result, "sentence", sentenceRun, online);
-
-            if (online)
-            {
-                var rows = new List<string[]>
+                LookupCoordinator coordinator = null;
+                WinHttpTransport transport = null;
+                if (online)
                 {
-                    new[] { "cacheHits", "id", "text", "firstSource", "firstNetMs", "hitSource", "hitMs", "hit" }
-                };
-                coordinator.ClearCache(); // MeasureGroup warmed the cache; 'first' must be a real network call
-                for (var i = 0; i < words.Count && i < 5; i++)
-                {
-                    var item = words[i];
-                    var first = FixtureSuite.Sync(coordinator.LookupWordAsync(item.Text, CancellationToken.None, true));
-                    var second = FixtureSuite.Sync(coordinator.LookupWordAsync(item.Text, CancellationToken.None, true));
-                    var hit = first.Error == ErrorCode.None && first.Source != "cache" && first.NetMs > 0 &&
-                              second.Error == ErrorCode.None && second.Source == "cache";
-                    rows.Add(new[]
-                    {
-                        "cacheHits", item.Id, item.Text,
-                        first.Source, first.NetMs.ToString("0.0"),
-                        second.Source, second.NetMs.ToString("0.0"),
-                        hit ? "PASS" : "FAIL"
-                    });
-                    result.Check(hit, "pipeline/cache/" + item.Id,
-                        "first call hit the network, second served from cache (0 ms)",
-                        "first net=" + first.NetMs + " source=" + first.Source +
-                        " error=" + first.Error + "; second net=" + second.NetMs + " source=" + second.Source);
+                    transport = new WinHttpTransport();
+                    coordinator = new LookupCoordinator(
+                        new YoudaoWordProvider(transport, Base),
+                        new YoudaoSentenceProvider(transport), 200);
                 }
-                result.AddTable(rows.ToArray());
-            }
-            else
-            {
-                result.Skip("pipeline/cache", "cache comparison needs the live network");
-            }
 
-            var wordP95 = wordRun.P95("total");
-            var sentenceP95 = sentenceRun.P95("total");
-            if (online && network != "off")
-            {
-                var wordOk = wordRun.Successes.Count >= wordTarget && wordRun.FailCount == 0 &&
-                             wordP95 >= 0 && wordP95 <= WordBudgetP95Ms;
-                var sentenceOk = sentenceRun.Successes.Count >= sentenceTarget && sentenceRun.FailCount == 0 &&
-                                 sentenceP95 >= 0 && sentenceP95 <= SentenceBudgetP95Ms;
-                result.Check(wordOk, "pipeline/budget/word",
-                    corpusTag + wordRun.Successes.Count + " ok, p95=" + wordP95.ToString("0.0") + "ms <= " + WordBudgetP95Ms,
-                    corpusTag + "ok=" + wordRun.Successes.Count + " fail=" + wordRun.FailCount +
-                    " p95=" + wordP95.ToString("0.0") + "ms budget=" + WordBudgetP95Ms);
-                result.Check(sentenceOk, "pipeline/budget/sentence",
-                    corpusTag + sentenceRun.Successes.Count + " ok, p95=" + sentenceP95.ToString("0.0") + "ms <= " + SentenceBudgetP95Ms,
-                    corpusTag + "ok=" + sentenceRun.Successes.Count + " fail=" + sentenceRun.FailCount +
-                    " p95=" + sentenceP95.ToString("0.0") + "ms budget=" + SentenceBudgetP95Ms);
-            }
-            else
-            {
-                var reason = network == "off"
-                    ? "network=off; budget gate requires the live network"
-                    : "offline (" + probeDetail + "); online acceptance SKIP pending connectivity";
-                result.Skip("pipeline/budget/word", corpusTag + reason);
-                result.Skip("pipeline/budget/sentence", corpusTag + reason);
-            }
+                // one throwaway paint: process-first WinForms/GDI+ init is not billed to a sample's render stage
+                try { RenderProbe.Measure("", 1000); }
+                catch (Exception) { }
 
-            if (transport != null) transport.Dispose();
-            SampleBuilder.DisposeAll(words);
-            SampleBuilder.DisposeAll(sentences);
-            return Program.Finish(result, outDir, "pipeline");
+                var wordRun = MeasureGroup(result, "word", words, ocr, coordinator, online, cache == "on", log);
+                var sentenceRun = MeasureGroup(result, "sentence", sentences, ocr, coordinator, online, cache == "on", log);
+
+                WriteStats(result, "word", wordRun, online);
+                WriteStats(result, "sentence", sentenceRun, online);
+
+                if (online)
+                {
+                    var rows = new List<string[]>
+                    {
+                        new[] { "cacheHits", "id", "text", "firstSource", "firstNetMs", "hitSource", "hitMs", "hit" }
+                    };
+                    coordinator.ClearCache(); // MeasureGroup warmed the cache; 'first' must be a real network call
+                    for (var i = 0; i < words.Count && i < 5; i++)
+                    {
+                        var item = words[i];
+                        var first = FixtureSuite.Sync(coordinator.LookupWordAsync(item.Text, CancellationToken.None, true));
+                        var second = FixtureSuite.Sync(coordinator.LookupWordAsync(item.Text, CancellationToken.None, true));
+                        var hit = first.Error == ErrorCode.None && first.Source != "cache" && first.NetMs > 0 &&
+                                  second.Error == ErrorCode.None && second.Source == "cache";
+                        rows.Add(new[]
+                        {
+                            "cacheHits", item.Id, item.Text,
+                            first.Source, first.NetMs.ToString("0.0"),
+                            second.Source, second.NetMs.ToString("0.0"),
+                            hit ? "PASS" : "FAIL"
+                        });
+                        result.Check(hit, "pipeline/cache/" + item.Id,
+                            "first call hit the network, second served from cache (0 ms)",
+                            "first net=" + first.NetMs + " source=" + first.Source +
+                            " error=" + first.Error + "; second net=" + second.NetMs + " source=" + second.Source);
+                    }
+                    result.AddTable(rows.ToArray());
+                }
+                else
+                {
+                    result.Skip("pipeline/cache", "cache comparison needs the live network");
+                }
+
+                var wordP95 = wordRun.P95("total");
+                var sentenceP95 = sentenceRun.P95("total");
+                if (online && network != "off")
+                {
+                    var wordOk = wordRun.Successes.Count >= wordTarget && wordRun.FailCount == 0 &&
+                                 wordP95 >= 0 && wordP95 <= WordBudgetP95Ms;
+                    var sentenceOk = sentenceRun.Successes.Count >= sentenceTarget && sentenceRun.FailCount == 0 &&
+                                     sentenceP95 >= 0 && sentenceP95 <= SentenceBudgetP95Ms;
+                    result.Check(wordOk, "pipeline/budget/word",
+                        corpusTag + wordRun.Successes.Count + " ok, p95=" + wordP95.ToString("0.0") + "ms <= " + WordBudgetP95Ms,
+                        corpusTag + "ok=" + wordRun.Successes.Count + " fail=" + wordRun.FailCount +
+                        " p95=" + wordP95.ToString("0.0") + "ms budget=" + WordBudgetP95Ms);
+                    result.Check(sentenceOk, "pipeline/budget/sentence",
+                        corpusTag + sentenceRun.Successes.Count + " ok, p95=" + sentenceP95.ToString("0.0") + "ms <= " + SentenceBudgetP95Ms,
+                        corpusTag + "ok=" + sentenceRun.Successes.Count + " fail=" + sentenceRun.FailCount +
+                        " p95=" + sentenceP95.ToString("0.0") + "ms budget=" + SentenceBudgetP95Ms);
+                }
+                else
+                {
+                    var reason = network == "off"
+                        ? "network=off; budget gate requires the live network"
+                        : "offline (" + probeDetail + "); online acceptance SKIP pending connectivity";
+                    result.Skip("pipeline/budget/word", corpusTag + reason);
+                    result.Skip("pipeline/budget/sentence", corpusTag + reason);
+                }
+
+                if (transport != null) transport.Dispose();
+                SampleBuilder.DisposeAll(words);
+                SampleBuilder.DisposeAll(sentences);
+                return Program.Finish(result, outDir, "pipeline");
+            }
+            finally
+            {
+                log.Dispose();
+            }
         }
 
         // ---- measurement ------------------------------------------------------------------------

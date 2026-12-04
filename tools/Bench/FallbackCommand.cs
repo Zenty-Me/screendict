@@ -1,4 +1,5 @@
-using System;
+﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -14,33 +15,35 @@ using ScreenDict.Net;
 namespace ScreenDict.Bench
 {
     /// <summary>
-    /// fallback: bounded retry versus the persistent stale cache. --network off runs a
-    /// deterministic loopback fault matrix through the real providers and LookupCoordinator;
-    /// --network on adds a live corpus pass with deterministic per-attempt fault injection.
+    /// fallback: the coordinator's own bounded retry versus the persistent stale cache.
+    /// --network off runs a deterministic loopback fault matrix through the real providers,
+    /// FixtureServer and LookupCoordinator; --network on adds a live corpus pass with
+    /// deterministic per-attempt fault injection.
     /// </summary>
     public static class FallbackCommand
     {
         private const string BaseUrl = "https://dict.youdao.com";
         private const string FixtureWord = "apple";
         private const string FixtureSentence = "The quick brown fox jumps over the lazy dog.";
+        private const string FixtureTranslation = "敏捷的棕色狐狸跳过了懒狗。";
         private const string AesKeyText = "0123456789abcdef0123456789abcdef";
         private const string AesIvText = "fedcba9876543210fedcba9876543210";
         private const string BadKeyText = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         private const int FixtureConnectMs = 1000;
-        private const int FixtureTotalMs = 4000;
-        private const int RetryBackoffMs = 250;
+
+        // Above the coordinator's flight budget so the matrix always measures the coordinator's
+        // own deadline instead of racing the transport's total timeout.
+        private const int FixtureTotalMs = 8000;
         private const int FlightBudgetMs = 4000;
-        private const int RetryMinRemainingMs = 1800;
+        private const int RetryBackoffMs = 250;
+        private const int FlightRetryMinRemainingMs = 1800;
         private const int InjectedTimeoutMs = 1200;
         private const int InjectedNetworkMs = 600;
         private const int InjectedRateLimitedMs = 350;
 
-        // Offline, the real providers own the bounded retry (RetryPolicy); the strategy axis
-        // only switches the stale cache there, so retry and baseline must produce identical rows.
-        private static readonly Strategy[] MatrixStrategies =
-        {
-            Strategy.Baseline, Strategy.Stale, Strategy.Retry, Strategy.StaleRetry
-        };
+        // LookupCoordinator owns the retry now, so the offline axis is only the stale cache;
+        // a separate "retry" row would be a byte-for-byte duplicate of baseline.
+        private static readonly Strategy[] MatrixStrategies = { Strategy.Baseline, Strategy.Stale };
 
         public static int Run(string[] argv)
         {
@@ -71,9 +74,9 @@ namespace ScreenDict.Bench
                 { "repeat", repeat },
                 { "word", FixtureWord },
                 { "sentence", FixtureSentence },
-                { "retryBackoffMs", RetryBackoffMs },
                 { "flightBudgetMs", FlightBudgetMs },
-                { "retryMinRemainingMs", RetryMinRemainingMs },
+                { "retryBackoffMs", RetryBackoffMs },
+                { "retryMinRemainingMs", FlightRetryMinRemainingMs },
                 { "host", MachineInfo.Collect() }
             });
 
@@ -81,11 +84,15 @@ namespace ScreenDict.Bench
             {
                 new FixtureCase { Name = "healthy" },
                 new FixtureCase { Name = "slow_1500" },
-                // The total budget is shortened so the timeout case stays cheap; retry keeps its real 4 s budget.
-                new FixtureCase { Name = "timeout", TotalMs = 1500 },
+                new FixtureCase { Name = "timeout" },
                 new FixtureCase { Name = "http_429" },
                 new FixtureCase { Name = "http_500" },
                 new FixtureCase { Name = "http_500_persistent" },
+                new FixtureCase { Name = "http_400" },
+                new FixtureCase { Name = "http_403" },
+                new FixtureCase { Name = "slow_first_attempt" },
+                new FixtureCase { Name = "slow_second_attempt" },
+                new FixtureCase { Name = "cancel_during_backoff", CancelAfterMs = 150 },
                 new FixtureCase { Name = "key_poison", Sentence = true },
                 new FixtureCase { Name = "not_found" },
                 new FixtureCase { Name = "parse" }
@@ -96,111 +103,127 @@ namespace ScreenDict.Bench
                 new[]
                 {
                     "scenario", "target", "strategy", "n", "ok", "stale", "fail", "p50", "p95",
-                    "requests", "retries", "budget", "expected", "verdict"
+                    "requests", "backoffMs", "elapsedMs", "budget", "expected", "verdict"
                 }
             };
-            var storeNotes = new List<string>();
 
             using (var temp = new TempWorkspace())
             {
                 var storePath = Path.Combine(temp.Create("fallback"), "stale.json");
-                using (var store = new StaleCacheStore(storePath, 86400000L, 200, storeNotes.Add))
                 using (var server = new FixtureServer())
                 using (var transport = new WinHttpTransport())
                 {
+                    WordEntry warmWord;
+                    string warmSentence;
+
                     // Seed the stale file through the same path production uses, never by hand.
-                    server.Handler = BuildHandler(cases[0], new Counter(), new Counter());
-                    var warmCoordinator = new LookupCoordinator(
-                        new YoudaoWordProvider(transport, server.BaseUrl, FixtureConnectMs, FixtureTotalMs),
-                        new YoudaoSentenceProvider(transport, null, null, server.BaseUrl, FixtureConnectMs, FixtureTotalMs),
-                        8, store);
-                    var warmWord = FixtureSuite.Sync(warmCoordinator.LookupWordAsync(FixtureWord, CancellationToken.None));
-                    var warmSentence = FixtureSuite.Sync(
-                        warmCoordinator.TranslateSentenceAsync(FixtureSentence, CancellationToken.None));
-                    store.Flush();
-
-                    var warmOk = warmWord.Error == ErrorCode.None && warmWord.Value != null &&
-                                 warmSentence.Error == ErrorCode.None && !string.IsNullOrEmpty(warmSentence.Value);
-                    result.Check(warmOk, "fallback/warm",
-                        "stale file seeded with one word and one sentence",
-                        "warm lookup failed: word=" + warmWord.Error + " sentence=" + warmSentence.Error);
-                    if (!warmOk) return Program.Finish(result, outDir, "fallback");
-
-                    var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    WordEntry reloadedWord;
-                    string reloadedSentence;
-                    using (var reloaded = new StaleCacheStore(storePath, 86400000L, 200))
+                    using (var seedQueue = new BenchSerialQueue("bench-fallback-seed"))
                     {
-                        var persisted =
-                            reloaded.TryGetWord(TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(FixtureWord)),
-                                nowMs, out reloadedWord) &&
-                            reloaded.TryGetSentence(
-                                TextRules.MakeCacheKey(true, TextRules.NormalizeSentenceKey(FixtureSentence)),
-                                nowMs, out reloadedSentence);
-                        result.Check(persisted, "fallback/stale_persisted",
-                            "a second store instance reads both entries from disk",
-                            "reopened stale file lost the word or sentence");
+                        var seed = new FileLookupCache(storePath, seedQueue.TryPost);
+                        server.Handler = BuildHandler(cases[0], new Counter(), new Counter(), new RequestTimes());
+                        var warm = new LookupCoordinator(
+                            new YoudaoWordProvider(transport, server.BaseUrl, FixtureConnectMs, FixtureTotalMs),
+                            new YoudaoSentenceProvider(transport, null, null, server.BaseUrl, FixtureConnectMs,
+                                FixtureTotalMs),
+                            seed, 8);
+                        var warmWordResult = FixtureSuite.Sync(warm.LookupWordAsync(FixtureWord, CancellationToken.None));
+                        var warmSentenceResult = FixtureSuite.Sync(
+                            warm.TranslateSentenceAsync(FixtureSentence, CancellationToken.None));
+                        warmWord = warmWordResult.Value;
+                        warmSentence = warmSentenceResult.Value;
+
+                        var warmOk = warmWordResult.Error == ErrorCode.None && warmWord != null &&
+                                     warmSentenceResult.Error == ErrorCode.None &&
+                                     !string.IsNullOrEmpty(warmSentence);
+                        result.Check(warmOk, "fallback/warm",
+                            "stale file seeded with one word and one sentence",
+                            "warm lookup failed: word=" + warmWordResult.Error +
+                            " sentence=" + warmSentenceResult.Error);
+                        if (!warmOk) return Program.Finish(result, outDir, "fallback");
                     }
 
-                    foreach (var scenario in cases)
+                    // A recreated cache over the drained file proves the seed really reached disk.
+                    using (var queue = new BenchSerialQueue("bench-fallback"))
                     {
-                        foreach (var strategy in MatrixStrategies)
+                        var cache = new FileLookupCache(storePath, queue.TryPost);
+                        var offlineWord = FixtureSuite.Sync(new LookupCoordinator(
+                            new OfflineWordProvider(), new OfflineSentenceProvider(), cache, 8)
+                            .LookupWordAsync(FixtureWord, CancellationToken.None));
+                        var offlineSentence = FixtureSuite.Sync(new LookupCoordinator(
+                            new OfflineWordProvider(), new OfflineSentenceProvider(), cache, 8)
+                            .TranslateSentenceAsync(FixtureSentence, CancellationToken.None));
+                        var persisted = offlineWord.Source == "stale" && offlineWord.Value != null &&
+                                        string.Equals(offlineWord.Value.Word, warmWord.Word, StringComparison.Ordinal) &&
+                                        SameDefinitions(offlineWord.Value.Definitions, warmWord.Definitions) &&
+                                        offlineSentence.Source == "stale" &&
+                                        string.Equals(offlineSentence.Value, warmSentence, StringComparison.Ordinal);
+                        result.Check(persisted, "fallback/stale_persisted",
+                            "a recreated FileLookupCache and LookupCoordinator rescue both targets",
+                            "reopened cache lost the word or sentence: word=" + offlineWord.Source +
+                            " sentence=" + offlineSentence.Source);
+
+                        foreach (var scenario in cases)
                         {
-                            var expect = Expected(scenario.Name, strategy);
-                            var times = new List<double>();
-                            var ok = 0;
-                            var staleHits = 0;
-                            var fail = 0;
-                            var maxRequests = 0;
-                            var maxRetries = 0;
-                            var problems = new HashSet<string>(StringComparer.Ordinal);
-
-                            for (var r = 0; r < repeat; r++)
+                            foreach (var strategy in MatrixStrategies)
                             {
-                                var attempts = new Counter();
-                                var keyFetches = new Counter();
-                                server.Handler = BuildHandler(scenario, attempts, keyFetches);
-                                var outcome = Execute(scenario, strategy, server.BaseUrl, transport, store,
-                                    warmWord.Value, warmSentence.Value);
+                                var expect = Expected(scenario.Name, strategy);
+                                var times = new List<double>();
+                                var ok = 0;
+                                var staleHits = 0;
+                                var fail = 0;
+                                var maxRequests = 0;
+                                var maxGap = -1.0;
+                                var maxElapsed = 0.0;
+                                var problems = new HashSet<string>(StringComparer.Ordinal);
 
-                                times.Add(outcome.Ms);
-                                maxRequests = Math.Max(maxRequests, attempts.Value);
-                                maxRetries = Math.Max(maxRetries, outcome.RetryCount);
-                                if (outcome.Error != ErrorCode.None) fail++;
-                                else if (outcome.IsStale) staleHits++;
-                                else ok++;
+                                for (var r = 0; r < repeat; r++)
+                                {
+                                    var attempts = new Counter();
+                                    var keyFetches = new Counter();
+                                    var requestTimes = new RequestTimes();
+                                    server.Handler = BuildHandler(scenario, attempts, keyFetches, requestTimes);
+                                    var outcome = Execute(scenario, strategy, server.BaseUrl, transport, cache,
+                                        warmWord, warmSentence);
 
-                                foreach (var problem in Validate(expect, outcome, attempts.Value, keyFetches.Value))
-                                    problems.Add(problem);
+                                    times.Add(outcome.Ms);
+                                    maxElapsed = Math.Max(maxElapsed, outcome.Ms);
+                                    maxRequests = Math.Max(maxRequests, attempts.Value);
+                                    maxGap = Math.Max(maxGap, requestTimes.GapMs);
+                                    if (outcome.Canceled) fail++;
+                                    else if (outcome.Error != ErrorCode.None) fail++;
+                                    else if (outcome.Source == "stale") staleHits++;
+                                    else ok++;
+
+                                    foreach (var problem in Validate(expect, outcome, attempts.Value, keyFetches.Value,
+                                        requestTimes.GapMs))
+                                        problems.Add(problem);
+                                }
+
+                                times.Sort();
+                                table.Add(new[]
+                                {
+                                    scenario.Name, scenario.Sentence ? "sentence" : "word", StrategyName(strategy),
+                                    repeat.ToString(CultureInfo.InvariantCulture),
+                                    ok.ToString(CultureInfo.InvariantCulture),
+                                    staleHits.ToString(CultureInfo.InvariantCulture),
+                                    fail.ToString(CultureInfo.InvariantCulture),
+                                    Stats.NearestRank(times, 0.50).ToString("0.0", CultureInfo.InvariantCulture),
+                                    Stats.NearestRank(times, 0.95).ToString("0.0", CultureInfo.InvariantCulture),
+                                    maxRequests.ToString(CultureInfo.InvariantCulture),
+                                    maxGap >= 0 ? maxGap.ToString("0", CultureInfo.InvariantCulture) : "-",
+                                    maxElapsed.ToString("0", CultureInfo.InvariantCulture),
+                                    FlightBudgetMs.ToString(CultureInfo.InvariantCulture) + "ms",
+                                    expect.Text,
+                                    problems.Count == 0 ? "pass" : "fail"
+                                });
+
+                                result.Check(problems.Count == 0,
+                                    "fallback/" + scenario.Name + "/" + StrategyName(strategy),
+                                    expect.Text + "; " + repeat + " run(s) as expected",
+                                    string.Join("; ", problems.ToArray()));
                             }
-
-                            times.Sort();
-                            table.Add(new[]
-                            {
-                                scenario.Name, scenario.Sentence ? "sentence" : "word", StrategyName(strategy),
-                                repeat.ToString(CultureInfo.InvariantCulture),
-                                ok.ToString(CultureInfo.InvariantCulture),
-                                staleHits.ToString(CultureInfo.InvariantCulture),
-                                fail.ToString(CultureInfo.InvariantCulture),
-                                Stats.NearestRank(times, 0.50).ToString("0.0", CultureInfo.InvariantCulture),
-                                Stats.NearestRank(times, 0.95).ToString("0.0", CultureInfo.InvariantCulture),
-                                maxRequests.ToString(CultureInfo.InvariantCulture),
-                                maxRetries.ToString(CultureInfo.InvariantCulture),
-                                scenario.TotalMs.ToString(CultureInfo.InvariantCulture) + "ms",
-                                expect.Text,
-                                problems.Count == 0 ? "pass" : "fail"
-                            });
-
-                            result.Check(problems.Count == 0,
-                                "fallback/" + scenario.Name + "/" + StrategyName(strategy),
-                                expect.Text + "; " + repeat + " run(s) as expected",
-                                string.Join("; ", problems.ToArray()));
                         }
                     }
-
-                    result.Check(storeNotes.Count == 0, "fallback/stale_store",
-                        "no stale cache read/write errors",
-                        string.Join("; ", storeNotes.ToArray()));
                 }
             }
 
@@ -209,47 +232,58 @@ namespace ScreenDict.Bench
         }
 
         private static RunOutcome Execute(FixtureCase scenario, Strategy strategy, string baseUrl,
-            WinHttpTransport transport, IStaleCache store, WordEntry warmWord, string warmSentence)
+            WinHttpTransport transport, FileLookupCache cache, WordEntry warmWord, string warmSentence)
         {
-            var usesStale = strategy == Strategy.Stale || strategy == Strategy.StaleRetry;
+            var usesStale = strategy == Strategy.Stale;
 
-            // The providers retry transient faults themselves; an external wrapper here would
-            // double the request count and hide the real merged behavior.
-            ILookupProvider word = new YoudaoWordProvider(transport, baseUrl, FixtureConnectMs, scenario.TotalMs);
+            // The coordinator owns the deadline and the single bounded retry; wrapping it in
+            // another retry loop would double the request count and hide the real policy.
+            ILookupProvider word = new YoudaoWordProvider(transport, baseUrl, FixtureConnectMs, FixtureTotalMs);
             ISentenceProvider sentence = new YoudaoSentenceProvider(transport, null, null, baseUrl,
-                FixtureConnectMs, scenario.TotalMs);
+                FixtureConnectMs, FixtureTotalMs);
 
             // A fresh coordinator per run keeps the LRU from hiding the network path.
-            var coordinator = new LookupCoordinator(word, sentence, 8, usesStale ? store : null);
+            var coordinator = new LookupCoordinator(word, sentence, usesStale ? cache : null, 8);
             var outcome = new RunOutcome();
             var watch = Stopwatch.StartNew();
-            if (scenario.Sentence)
+            CancellationTokenSource cancel = null;
+            try
             {
-                var result = FixtureSuite.Sync(coordinator.TranslateSentenceAsync(FixtureSentence, CancellationToken.None));
-                watch.Stop();
-                outcome.Error = result.Error;
-                outcome.Source = result.Source;
-                outcome.IsStale = result.IsStale;
-                outcome.RetryCount = result.RetryCount;
-                outcome.ValueMatchesWarm = result.Value == warmSentence;
+                if (scenario.CancelAfterMs > 0) cancel = new CancellationTokenSource(scenario.CancelAfterMs);
+                var token = cancel == null ? CancellationToken.None : cancel.Token;
+                if (scenario.Sentence)
+                {
+                    var result = FixtureSuite.Sync(coordinator.TranslateSentenceAsync(FixtureSentence, token));
+                    outcome.Error = result.Error;
+                    outcome.Source = result.Source;
+                    outcome.ValueMatchesWarm =
+                        string.Equals(result.Value, warmSentence, StringComparison.Ordinal);
+                }
+                else
+                {
+                    var result = FixtureSuite.Sync(coordinator.LookupWordAsync(FixtureWord, token));
+                    outcome.Error = result.Error;
+                    outcome.Source = result.Source;
+                    outcome.ValueMatchesWarm = result.Value != null && warmWord != null &&
+                                              string.Equals(result.Value.Word, warmWord.Word, StringComparison.Ordinal) &&
+                                              SameDefinitions(result.Value.Definitions, warmWord.Definitions);
+                }
             }
-            else
+            catch (OperationCanceledException)
             {
-                var result = FixtureSuite.Sync(coordinator.LookupWordAsync(FixtureWord, CancellationToken.None));
-                watch.Stop();
-                outcome.Error = result.Error;
-                outcome.Source = result.Source;
-                outcome.IsStale = result.IsStale;
-                outcome.RetryCount = result.RetryCount;
-                outcome.ValueMatchesWarm = result.Value != null &&
-                                          string.Equals(result.Value.Word, warmWord.Word, StringComparison.Ordinal) &&
-                                          SameDefinitions(result.Value.Definitions, warmWord.Definitions);
+                outcome.Canceled = true;
             }
-            outcome.Ms = watch.Elapsed.TotalMilliseconds;
+            finally
+            {
+                if (cancel != null) cancel.Dispose();
+                watch.Stop();
+                outcome.Ms = watch.Elapsed.TotalMilliseconds;
+            }
             return outcome;
         }
 
-        private static Action<HttpListenerContext> BuildHandler(FixtureCase scenario, Counter attempts, Counter keyFetches)
+        private static Action<HttpListenerContext> BuildHandler(FixtureCase scenario, Counter attempts,
+            Counter keyFetches, RequestTimes times)
         {
             return delegate(HttpListenerContext ctx)
             {
@@ -261,19 +295,26 @@ namespace ScreenDict.Bench
                     return;
                 }
 
+                var attempt = attempts.Next();
+                times.Add();
+
                 if (path.StartsWith("/webtranslate", StringComparison.Ordinal))
                 {
                     FixtureServer.ReadBody(ctx);
-                    if (scenario.Name != "key_poison")
+                    if (scenario.Name == "key_poison")
                     {
+                        // The call and the provider's own key refresh both see a poisoned body.
                         FixtureServer.Respond(ctx, 200, "text/html",
-                            FixturePayloads.EncryptTranslation(FixturePayloads.TranslationJson("敏捷的棕色狐狸跳过了懒狗。"),
-                                AesKeyText, AesIvText));
+                            FixturePayloads.EncryptTranslation(
+                                FixturePayloads.TranslationJson("坏密钥译文"), BadKeyText, AesIvText));
                         return;
                     }
+                    FixtureServer.Respond(ctx, 200, "text/html",
+                        FixturePayloads.EncryptTranslation(
+                            FixturePayloads.TranslationJson(FixtureTranslation), AesKeyText, AesIvText));
+                    return;
                 }
 
-                var attempt = attempts.Next();
                 switch (scenario.Name)
                 {
                     case "healthy":
@@ -285,8 +326,8 @@ namespace ScreenDict.Bench
                             Bytes(FixturePayloads.WordJsonObjects));
                         return;
                     case "timeout":
-                        // First attempt outlives the client budget; a second attempt would recover.
-                        FixtureServer.RespondAfter(ctx, attempt == 1 ? 1900 : 60, 200, "application/json",
+                        // Past the coordinator's deadline: the attempt is abandoned, never retried.
+                        FixtureServer.RespondAfter(ctx, 4200, 200, "application/json",
                             Bytes(FixturePayloads.WordJsonObjects));
                         return;
                     case "http_429":
@@ -304,14 +345,35 @@ namespace ScreenDict.Bench
                                 Bytes(FixturePayloads.WordJsonObjects));
                         return;
                     case "http_500_persistent":
-                        // Outage stays down: one bounded retry, then ServerError (or stale).
+                        // Outage stays down: one bounded retry, then Network (or stale).
                         FixtureServer.RespondAfter(ctx, 120, 500, "text/plain", Bytes("internal error"));
                         return;
+                    case "http_400":
+                        FixtureServer.RespondAfter(ctx, 60, 400, "text/plain", Bytes("bad request"));
+                        return;
+                    case "http_403":
+                        FixtureServer.RespondAfter(ctx, 60, 403, "text/plain", Bytes("forbidden"));
+                        return;
+                    case "slow_first_attempt":
+                        // 2300 ms leaves less than the 1800 ms retry floor, so no second request.
+                        FixtureServer.RespondAfter(ctx, 2300, 500, "text/plain", Bytes("internal error"));
+                        return;
+                    case "slow_second_attempt":
+                        // The retry starts with ~3690 ms left and the server holds past the total deadline.
+                        if (attempt == 1)
+                            FixtureServer.RespondAfter(ctx, 60, 500, "text/plain", Bytes("internal error"));
+                        else
+                            FixtureServer.RespondAfter(ctx, 5000, 200, "application/json",
+                                Bytes(FixturePayloads.WordJsonObjects));
+                        return;
+                    case "cancel_during_backoff":
+                        // Fast failure so the caller cancels while the retry backoff is running.
+                        FixtureServer.RespondAfter(ctx, 60, 500, "text/plain", Bytes("internal error"));
+                        return;
                     case "key_poison":
-                        // The call and the provider's own key refresh both see a poisoned body.
                         FixtureServer.Respond(ctx, 200, "text/html",
-                            FixturePayloads.EncryptTranslation(FixturePayloads.TranslationJson("坏密钥译文"),
-                                BadKeyText, AesIvText));
+                            FixturePayloads.EncryptTranslation(
+                                FixturePayloads.TranslationJson("坏密钥译文"), BadKeyText, AesIvText));
                         return;
                     case "not_found":
                         if (path.StartsWith("/jsonapi", StringComparison.Ordinal))
@@ -332,74 +394,112 @@ namespace ScreenDict.Bench
             };
         }
 
-        /// <summary>Frozen decision table: the providers' own retry recovers transient failures, stale only covers unreachable upstreams.</summary>
+        /// <summary>
+        /// Frozen decision table: the coordinator retries Network / RateLimited once after 250 ms
+        /// while the remaining budget stays above 1800 ms; stale only covers unreachable upstreams.
+        /// </summary>
         private static Expectation Expected(string scenario, Strategy strategy)
         {
-            var usesStale = strategy == Strategy.Stale || strategy == Strategy.StaleRetry;
+            var usesStale = strategy == Strategy.Stale;
             switch (scenario)
             {
                 case "healthy":
+                    return Expectation.Fresh(1, 20, 900);
                 case "slow_1500":
-                    return Expectation.Fresh(1, 0);
+                    return Expectation.Fresh(1, 1400, 2600);
                 case "timeout":
-                    // The policy never re-sends a timed-out call, so only stale can rescue it.
-                    return usesStale ? Expectation.StaleHit(1, 0) : Expectation.Failure(ErrorCode.Timeout, 1, 0);
-                case "http_429":
-                    // Transient 429: the provider's own backoff retry recovers on request two.
-                    return Expectation.Fresh(2, 1);
-                case "http_500":
-                    // Transient 5xx: classified ServerError, retried once, request two succeeds.
-                    return Expectation.Fresh(2, 1);
-                case "http_500_persistent":
-                    // Persistent 5xx: one bounded retry, then ServerError; only stale can rescue it.
+                    // Timeout is not retryable: one request, only stale can rescue it.
                     return usesStale
-                        ? Expectation.StaleHit(2, 1)
-                        : Expectation.Failure(ErrorCode.ServerError, 2, 1);
+                        ? Expectation.Stale(1, 3700, 4400)
+                        : Expectation.Failure(ErrorCode.Timeout, 1, 3700, 4400);
+                case "http_429":
+                    // RateLimited is retried once after the 250 ms backoff; attempt two is healthy.
+                    return Expectation.Fresh(2, 250, 1400, 230, 900);
+                case "http_500":
+                    // 5xx maps to Network and takes the same single bounded retry.
+                    return Expectation.Fresh(2, 250, 1400, 230, 900);
+                case "http_500_persistent":
+                    return usesStale
+                        ? Expectation.Stale(2, 300, 1600, 230, 900)
+                        : Expectation.Failure(ErrorCode.Network, 2, 300, 1600, 230, 900);
+                case "http_400":
+                case "http_403":
+                    // Definitive rejection: never retried and never masked by stale.
+                    return Expectation.Failure(ErrorCode.HttpRejected, 1, 20, 800);
+                case "slow_first_attempt":
+                    return usesStale
+                        ? Expectation.Stale(1, 2200, 3100)
+                        : Expectation.Failure(ErrorCode.Network, 1, 2200, 3100);
+                case "slow_second_attempt":
+                    return usesStale
+                        ? Expectation.Stale(2, 3700, 4400, 230, 900)
+                        : Expectation.Failure(ErrorCode.Timeout, 2, 3700, 4400, 230, 900);
+                case "cancel_during_backoff":
+                    // The 60 ms first attempt plus the 150 ms cancel lands inside the 250 ms backoff.
+                    return Expectation.Canceled(1, 120, 900);
                 case "key_poison":
                 {
-                    // The provider's own key refresh makes two posts; KeyPoisoned is never re-sent.
                     var expect = usesStale
-                        ? Expectation.StaleHit(2, 0)
-                        : Expectation.Failure(ErrorCode.KeyPoisoned, 2, 0);
+                        ? Expectation.Stale(2, 0, 900, 0, 200)
+                        : Expectation.Failure(ErrorCode.KeyPoisoned, 2, 0, 900, 0, 200);
                     expect.KeyFetches = 2;
                     return expect;
                 }
                 case "not_found":
-                    return Expectation.Failure(ErrorCode.NotFound, 2, 0);
+                    // A jsonapi miss plus the /suggest downgrade: two requests, no backoff, no stale.
+                    return Expectation.Failure(ErrorCode.NotFound, 2, 0, 900, 0, 200);
                 case "parse":
-                    return Expectation.Failure(ErrorCode.Parse, 2, 0);
+                    return Expectation.Failure(ErrorCode.Parse, 2, 0, 900, 0, 200);
                 default:
-                    return Expectation.Failure(ErrorCode.Parse, 2, 0);
+                    return Expectation.Failure(ErrorCode.Parse, 1, 20, 900);
             }
         }
 
-        private static List<string> Validate(Expectation expect, RunOutcome outcome, int requests, int keyFetches)
+        private static List<string> Validate(Expectation expect, RunOutcome outcome, int requests, int keyFetches,
+            double gapMs)
         {
             var problems = new List<string>();
-            if (expect.Kind == Expectation.FreshKind)
+            if (expect.Kind == Expectation.CanceledKind)
+            {
+                if (!outcome.Canceled)
+                    problems.Add("expected OperationCanceledException, got " +
+                                 (outcome.Error == ErrorCode.None ? "success" : outcome.Error.ToString()));
+                else if (outcome.Source == "stale") problems.Add("a canceled caller must not receive stale");
+            }
+            else if (expect.Kind == Expectation.FreshKind)
             {
                 if (outcome.Error != ErrorCode.None) problems.Add("expected fresh success, got " + outcome.Error);
-                else if (outcome.IsStale || outcome.Source == "stale") problems.Add("expected fresh, got stale");
+                else if (outcome.Source == "stale") problems.Add("expected fresh, got stale");
                 else if (!outcome.ValueMatchesWarm) problems.Add("fresh value differs from the warm value");
             }
             else if (expect.Kind == Expectation.StaleKind)
             {
                 if (outcome.Error != ErrorCode.None) problems.Add("expected stale rescue, got " + outcome.Error);
-                else if (!outcome.IsStale) problems.Add("IsStale flag missing on the stale result");
                 else if (outcome.Source != "stale") problems.Add("stale source=" + outcome.Source);
                 else if (!outcome.ValueMatchesWarm) problems.Add("stale value differs from the warm value");
             }
             else
             {
-                if (outcome.Error != expect.Error) problems.Add("expected " + expect.Error + ", got " + outcome.Error);
-                if (outcome.IsStale || outcome.Source == "stale") problems.Add(expect.Error + " must never return stale");
+                if (outcome.Error != expect.Error)
+                    problems.Add("expected " + expect.Error + ", got " + outcome.Error);
+                if (outcome.Source == "stale") problems.Add(expect.Error + " must never return stale");
             }
 
             if (requests != expect.Requests) problems.Add("requests=" + requests + " expected " + expect.Requests);
             if (expect.KeyFetches >= 0 && keyFetches != expect.KeyFetches)
                 problems.Add("key fetches=" + keyFetches + " expected " + expect.KeyFetches);
-            if (outcome.RetryCount != expect.RetryCount)
-                problems.Add("retryCount=" + outcome.RetryCount + " expected " + expect.RetryCount);
+            if (outcome.Ms < expect.MinMs || outcome.Ms > expect.MaxMs)
+                problems.Add("elapsed=" + outcome.Ms.ToString("0", CultureInfo.InvariantCulture) + "ms outside [" +
+                             expect.MinMs.ToString(CultureInfo.InvariantCulture) + "," +
+                             expect.MaxMs.ToString(CultureInfo.InvariantCulture) + "]");
+            if (expect.Requests >= 2)
+            {
+                if (gapMs < 0) problems.Add("only one request reached the fixture");
+                else if (gapMs < expect.GapMinMs || gapMs > expect.GapMaxMs)
+                    problems.Add("request gap=" + gapMs.ToString("0", CultureInfo.InvariantCulture) + "ms outside [" +
+                                 expect.GapMinMs.ToString(CultureInfo.InvariantCulture) + "," +
+                                 expect.GapMaxMs.ToString(CultureInfo.InvariantCulture) + "]");
+            }
             return problems;
         }
 
@@ -408,38 +508,56 @@ namespace ScreenDict.Bench
             public const string FreshKind = "fresh";
             public const string StaleKind = "stale";
             public const string ErrorKind = "error";
+            public const string CanceledKind = "canceled";
 
             public string Kind;
             public ErrorCode Error;
             public int Requests;
             public int KeyFetches = -1;
-            public int RetryCount;
+            public double MinMs;
+            public double MaxMs;
+            public double GapMinMs;
+            public double GapMaxMs;
             public string Text;
 
-            public static Expectation Fresh(int requests, int retryCount)
+            public static Expectation Fresh(int requests, int minMs, int maxMs, int gapMin = 0, int gapMax = 0)
             {
-                return new Expectation
-                {
-                    Kind = FreshKind, Requests = requests, RetryCount = retryCount,
-                    Text = "fresh, " + requests + " request(s)"
-                };
+                return Make(FreshKind, ErrorCode.None, requests, minMs, maxMs, gapMin, gapMax,
+                    "fresh, " + requests + " request(s)");
             }
 
-            public static Expectation StaleHit(int requests, int retryCount)
+            public static Expectation Stale(int requests, int minMs, int maxMs, int gapMin = 0, int gapMax = 0)
             {
-                return new Expectation
-                {
-                    Kind = StaleKind, Requests = requests, RetryCount = retryCount,
-                    Text = "stale, " + requests + " request(s)"
-                };
+                return Make(StaleKind, ErrorCode.None, requests, minMs, maxMs, gapMin, gapMax,
+                    "stale, " + requests + " request(s)");
             }
 
-            public static Expectation Failure(ErrorCode error, int requests, int retryCount)
+            public static Expectation Failure(ErrorCode error, int requests, int minMs, int maxMs, int gapMin = 0,
+                int gapMax = 0)
+            {
+                return Make(ErrorKind, error, requests, minMs, maxMs, gapMin, gapMax,
+                    error + " (never stale), " + requests + " request(s)");
+            }
+
+            public static Expectation Canceled(int requests, int minMs, int maxMs)
+            {
+                return Make(CanceledKind, ErrorCode.None, requests, minMs, maxMs, 0, 0,
+                    "canceled, " + requests + " request(s)");
+            }
+
+            private static Expectation Make(string kind, ErrorCode error, int requests, int minMs, int maxMs,
+                int gapMin, int gapMax, string text)
             {
                 return new Expectation
                 {
-                    Kind = ErrorKind, Error = error, Requests = requests, RetryCount = retryCount,
-                    Text = error + " (never stale), " + requests + " request(s)"
+                    Kind = kind,
+                    Error = error,
+                    Requests = requests,
+                    MinMs = minMs,
+                    MaxMs = maxMs,
+                    GapMinMs = gapMin,
+                    GapMaxMs = gapMax,
+                    Text = text
                 };
             }
         }
@@ -448,8 +566,7 @@ namespace ScreenDict.Bench
         {
             public ErrorCode Error;
             public string Source;
-            public bool IsStale;
-            public int RetryCount;
+            public bool Canceled;
             public bool ValueMatchesWarm;
             public double Ms;
         }
@@ -458,7 +575,7 @@ namespace ScreenDict.Bench
         {
             public string Name;
             public bool Sentence;
-            public int TotalMs = FixtureTotalMs;
+            public int CancelAfterMs = -1;
         }
 
         private sealed class Counter
@@ -470,6 +587,24 @@ namespace ScreenDict.Bench
             public int Next()
             {
                 return Interlocked.Increment(ref _value);
+            }
+        }
+
+        /// <summary>Server-side request stamps, so the 250 ms retry backoff is observable end to end.</summary>
+        private sealed class RequestTimes
+        {
+            private readonly object _gate = new object();
+            private readonly Stopwatch _watch = Stopwatch.StartNew();
+            private readonly List<long> _at = new List<long>();
+
+            public void Add()
+            {
+                lock (_gate) _at.Add(_watch.ElapsedMilliseconds);
+            }
+
+            public double GapMs
+            {
+                get { lock (_gate) return _at.Count >= 2 ? _at[1] - _at[0] : -1; }
             }
         }
 
@@ -487,88 +622,34 @@ namespace ScreenDict.Bench
             return Encoding.UTF8.GetBytes(text);
         }
 
-        private enum Strategy { Baseline, Retry, Stale, StaleRetry }
+        private enum Strategy { Baseline, Stale }
 
         private static string StrategyName(Strategy strategy)
         {
-            switch (strategy)
-            {
-                case Strategy.Retry: return "retry";
-                case Strategy.Stale: return "stale";
-                case Strategy.StaleRetry: return "stale_retry";
-                default: return "baseline";
-            }
+            return strategy == Strategy.Stale ? "stale" : "baseline";
         }
 
+        // Kept for CLI compatibility: with the retry living in the coordinator, retry is baseline.
         private static Strategy ParseStrategy(string name)
         {
-            switch (name)
-            {
-                case "retry": return Strategy.Retry;
-                case "stale": return Strategy.Stale;
-                case "stale_retry": return Strategy.StaleRetry;
-                default: return Strategy.Baseline;
-            }
+            return name == "stale" || name == "stale_retry" ? Strategy.Stale : Strategy.Baseline;
         }
 
-        // ---- bounded retry (stands in until the coordinator ships it) ---------------------------
+        // ---- offline providers for the persistence check ----------------------------------------
 
-        /// <summary>
-        /// Same rule as the frozen flight policy: one retry, only for Network / RateLimited / 5xx,
-        /// only when the remaining flight budget stays above 1800 ms.
-        /// </summary>
-        private static bool CanRetry(ErrorCode error, long elapsedMs)
+        private sealed class OfflineWordProvider : ILookupProvider
         {
-            if (error != ErrorCode.Network && error != ErrorCode.RateLimited && error != ErrorCode.ServerError)
-                return false;
-            return elapsedMs + RetryMinRemainingMs < FlightBudgetMs;
-        }
-
-        private static async Task<LookupResult<T>> WithBoundedRetry<T>(Func<CancellationToken, Task<LookupResult<T>>> call,
-            CancellationToken ct) where T : class
-        {
-            var budget = Stopwatch.StartNew();
-            var first = await call(ct).ConfigureAwait(false);
-            if (first == null || !CanRetry(first.Error, budget.ElapsedMilliseconds)) return first;
-
-            await Task.Delay(RetryBackoffMs, ct).ConfigureAwait(false);
-            if (budget.ElapsedMilliseconds + RetryMinRemainingMs > FlightBudgetMs) return first;
-
-            var second = await call(ct).ConfigureAwait(false);
-            if (second == null) return first;
-            second.NetMs += first.NetMs;
-            second.DecodeMs += first.DecodeMs;
-            second.RetryCount = 1;
-            return second;
-        }
-
-        private sealed class RetryingWordProvider : ILookupProvider
-        {
-            private readonly ILookupProvider _inner;
-
-            public RetryingWordProvider(ILookupProvider inner)
-            {
-                _inner = inner;
-            }
-
             public Task<LookupResult<WordEntry>> LookupAsync(string word, CancellationToken ct)
             {
-                return WithBoundedRetry(token => _inner.LookupAsync(word, token), ct);
+                return Task.FromResult(new LookupResult<WordEntry> { Error = ErrorCode.Network, Source = "offline" });
             }
         }
 
-        private sealed class RetryingSentenceProvider : ISentenceProvider
+        private sealed class OfflineSentenceProvider : ISentenceProvider
         {
-            private readonly ISentenceProvider _inner;
-
-            public RetryingSentenceProvider(ISentenceProvider inner)
-            {
-                _inner = inner;
-            }
-
             public Task<LookupResult<string>> TranslateAsync(string text, CancellationToken ct)
             {
-                return WithBoundedRetry(token => _inner.TranslateAsync(text, token), ct);
+                return Task.FromResult(new LookupResult<string> { Error = ErrorCode.Network, Source = "offline" });
             }
         }
 
@@ -578,7 +659,7 @@ namespace ScreenDict.Bench
         {
             var outDir = Program.OutDir(args);
             var result = new BenchResult("fallback");
-            var modes = args.GetList("faults", new[] { "network", "timeout", "rate_limited", "server_error" });
+            var modes = args.GetList("faults", new[] { "network", "timeout", "rate_limited", "http_rejected" });
 
             double rate;
             if (!double.TryParse(args.Get("fault-rate", "0.3"), NumberStyles.Float, CultureInfo.InvariantCulture,
@@ -617,21 +698,21 @@ namespace ScreenDict.Bench
                     "requests", "injected"
                 }
             };
-            var storeNotes = new List<string>();
 
             using (var temp = new TempWorkspace())
             {
                 var storePath = Path.Combine(temp.Create("fallback-live"), "stale.json");
-                using (var store = new StaleCacheStore(storePath, 86400000L, 500, storeNotes.Add))
+                using (var queue = new BenchSerialQueue("bench-fallback-live"))
                 using (var transport = new WinHttpTransport())
                 {
-                    // Warm pass first: the stale store must hold real upstream values before faults start.
+                    var cache = new FileLookupCache(storePath, queue.TryPost);
+
+                    // Warm pass first: the stale cache must hold real upstream values before faults start.
                     var warm = new LookupCoordinator(
                         new YoudaoWordProvider(transport, BaseUrl),
-                        new YoudaoSentenceProvider(transport), 200, store);
+                        new YoudaoSentenceProvider(transport), cache, 200);
                     var warmed = new Dictionary<string, bool>(StringComparer.Ordinal);
                     foreach (var item in items) warmed[KeyOf(item)] = Lookup(warm, item).Error == ErrorCode.None;
-                    store.Flush();
                     var warmCount = warmed.Count(pair => pair.Value);
                     result.AddData(new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -645,7 +726,7 @@ namespace ScreenDict.Bench
                         return Program.Finish(result, outDir, "fallback");
                     }
 
-                    foreach (var name in new[] { "baseline", "stale", "retry", "stale_retry" })
+                    foreach (var name in new[] { "baseline", "stale" })
                     {
                         var strategy = ParseStrategy(name);
                         var ok = 0;
@@ -661,7 +742,7 @@ namespace ScreenDict.Bench
                             var attempts = new Counter();
                             var injectedCounter = new Counter();
                             var coordinator = BuildLive(strategy, transport, modes, rate, round,
-                                attempts, injectedCounter, store);
+                                attempts, injectedCounter, cache);
 
                             foreach (var item in items)
                             {
@@ -676,7 +757,7 @@ namespace ScreenDict.Bench
                                     bool wasWarmed;
                                     if (warmed.TryGetValue(KeyOf(item), out wasWarmed) && wasWarmed) failWarmed++;
                                 }
-                                else if (outcome.IsStale) staleHits++;
+                                else if (outcome.Source == "stale") staleHits++;
                                 else ok++;
                             }
 
@@ -701,7 +782,7 @@ namespace ScreenDict.Bench
                             injected.ToString(CultureInfo.InvariantCulture)
                         });
 
-                        if (strategy == Strategy.Stale || strategy == Strategy.StaleRetry)
+                        if (strategy == Strategy.Stale)
                         {
                             result.Check(failWarmed == 0, "fallback/live/" + name,
                                 staleHits + " stale rescues, no failure that had a stale value",
@@ -713,9 +794,6 @@ namespace ScreenDict.Bench
                                 ok + " fresh, " + fail + " failed, " + injected + " injected faults");
                         }
                     }
-
-                    result.Check(storeNotes.Count == 0, "fallback/live/stale_store",
-                        "no stale cache read/write errors", string.Join("; ", storeNotes.ToArray()));
                 }
             }
 
@@ -724,22 +802,17 @@ namespace ScreenDict.Bench
         }
 
         private static LookupCoordinator BuildLive(Strategy strategy, WinHttpTransport transport, string[] modes,
-            double rate, int round, Counter attempts, Counter injected, IStaleCache store)
+            double rate, int round, Counter attempts, Counter injected, FileLookupCache cache)
         {
-            var usesStale = strategy == Strategy.Stale || strategy == Strategy.StaleRetry;
-            var usesRetry = strategy == Strategy.Retry || strategy == Strategy.StaleRetry;
+            var usesStale = strategy == Strategy.Stale;
 
             ILookupProvider word = new FaultWordProvider(new YoudaoWordProvider(transport, BaseUrl), modes, rate,
                 round, attempts, injected);
             ISentenceProvider sentence = new FaultSentenceProvider(new YoudaoSentenceProvider(transport), modes, rate,
                 round, attempts, injected);
-            if (usesRetry)
-            {
-                word = new RetryingWordProvider(word);
-                sentence = new RetryingSentenceProvider(sentence);
-            }
 
-            return new LookupCoordinator(word, sentence, 200, usesStale ? store : null);
+            // No retry wrapper: LookupCoordinator already owns the deadline and the bounded retry.
+            return new LookupCoordinator(word, sentence, usesStale ? cache : null, 200);
         }
 
         private static LiveOutcome Lookup(LookupCoordinator coordinator, SampleItem item)
@@ -750,14 +823,11 @@ namespace ScreenDict.Bench
                 {
                     var sentence = FixtureSuite.Sync(
                         coordinator.TranslateSentenceAsync(item.Text, CancellationToken.None));
-                    return new LiveOutcome
-                    {
-                        Error = sentence.Error, IsStale = sentence.IsStale, Source = sentence.Source
-                    };
+                    return new LiveOutcome { Error = sentence.Error, Source = sentence.Source };
                 }
 
                 var word = FixtureSuite.Sync(coordinator.LookupWordAsync(item.Text, CancellationToken.None));
-                return new LiveOutcome { Error = word.Error, IsStale = word.IsStale, Source = word.Source };
+                return new LiveOutcome { Error = word.Error, Source = word.Source };
             }
             catch (OperationCanceledException)
             {
@@ -785,7 +855,6 @@ namespace ScreenDict.Bench
         private sealed class LiveOutcome
         {
             public ErrorCode Error;
-            public bool IsStale;
             public string Source;
         }
 
@@ -835,7 +904,7 @@ namespace ScreenDict.Bench
                 {
                     case "timeout": return ErrorCode.Timeout;
                     case "rate_limited": return ErrorCode.RateLimited;
-                    case "server_error": return ErrorCode.ServerError;
+                    case "http_rejected": return ErrorCode.HttpRejected;
                     default: return ErrorCode.Network;
                 }
             }
@@ -897,6 +966,74 @@ namespace ScreenDict.Bench
             {
                 return _plan.Run(text, ct, token => _inner.TranslateAsync(text, token));
             }
+        }
+    }
+
+    /// <summary>
+    /// Single-writer queue used as FileLookupCache's tryPost in the bench: one background thread
+    /// runs the posted disk work in order, and Dispose drains everything already posted.
+    /// </summary>
+    internal sealed class BenchSerialQueue : IDisposable
+    {
+        private readonly BlockingCollection<Action> _queue =
+            new BlockingCollection<Action>(new ConcurrentQueue<Action>());
+
+        private readonly Thread _thread;
+        private volatile bool _closed;
+
+        public BenchSerialQueue(string name)
+        {
+            _thread = new Thread(Loop);
+            _thread.IsBackground = true;
+            _thread.Name = name;
+            _thread.Start();
+        }
+
+        public bool TryPost(Action work)
+        {
+            if (work == null || _closed) return false;
+            try
+            {
+                _queue.Add(work);
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        private void Loop()
+        {
+            foreach (var work in _queue.GetConsumingEnumerable())
+            {
+                try
+                {
+                    work();
+                }
+                catch (Exception)
+                {
+                    // The stale cache is best effort: a failed write must not kill the queue.
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_closed) return;
+            _closed = true;
+            try
+            {
+                _queue.CompleteAdding();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            if (!ReferenceEquals(Thread.CurrentThread, _thread) && _thread.IsAlive) _thread.Join();
         }
     }
 }
