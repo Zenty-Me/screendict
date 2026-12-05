@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ScreenDict.Core;
@@ -12,71 +12,22 @@ namespace ScreenDict.UI.Popup
     /// <summary>
     /// Non-activating lookup / translation popup. It never takes foreground:
     /// clicks and shortcuts are handled while the source application keeps focus.
+    /// The card itself is drawn by <see cref="LookupCardRenderer"/>; this form only owns the
+    /// window, placement, hooks and input routing.
     /// </summary>
     public sealed class PopupForm : Form
     {
-        private enum Mode
-        {
-            Word,
-            Sentence,
-            Error,
-            Loading
-        }
-
-        private sealed class DrawItem
-        {
-            public readonly string Text;
-            public readonly Font Font;
-            public readonly Color Color;
-            public readonly RectangleF Bounds;
-
-            public DrawItem(string text, Font font, Color color, RectangleF bounds)
-            {
-                Text = text;
-                Font = font;
-                Color = color;
-                Bounds = bounds;
-            }
-        }
-
-        private readonly List<DrawItem> _contentItems = new List<DrawItem>();
+        private readonly LookupCardRenderer _card = new LookupCardRenderer(CardHost.CapturePopup);
         private readonly HashSet<int> _consumedKeys = new HashSet<int>();
-
-        private Mode _mode;
-        private WordEntry _word;
-        private string _rawContext = "";
-        private string _sentenceOriginal = "";
-        private string _sentenceTranslation = "";
-        private ErrorCode _errorCode;
-        private string _errorMessage = "";
-        private string _errorOriginal = "";
-        private string _badge = "";
-        private string _status = "";
-        private string _loadingMessage = "";
-        private bool _expanded;
-        private bool _saved;
-        private bool _stale;
-        private bool _canRetry;
-        private bool _retryDown;
-        private bool _retrySubmitted;
 
         private Rectangle _anchor;
         private Rectangle _workArea;
         private int _dpi = 96;
         private float _scale = 1f;
         private int _clientWidth = 400;
-        private int _headerHeight;
-        private int _contentHeight;
-        private int _viewportHeight;
         private int _totalHeight;
-        private int _maxHeight;
-        private int _scroll;
-        private int _titleHeight;
-        private int _subHeight;
-        private int _titleTop;
         private bool _probe;
         private bool _pendingFirstPaint;
-        private int _hoverButton = -1;
 
         private int _lookupGeneration;
         private bool _userDragged;
@@ -87,23 +38,6 @@ namespace ScreenDict.UI.Popup
         private Point _dragWindowOrigin;
 
         private const int AnchorGapPx = 8;
-
-        private Rectangle _contentRect;
-        private Rectangle _footerRect;
-        private Rectangle _starRect;
-        private Rectangle _audioRect;
-        private Rectangle _expandRect;
-        private Rectangle _retryRect;
-        private Rectangle _closeRect;
-        private Rectangle _copyRect;
-
-        private PopupFonts _fonts;
-        private Bitmap _measureBitmap;
-        private Graphics _measureGraphics;
-
-        private StringFormat _formatLeft;
-        private StringFormat _formatCenter;
-        private StringFormat _formatLeftMiddle;
 
         private IntPtr _sourceForeground;
         private IntPtr _kbHook;
@@ -127,10 +61,12 @@ namespace ScreenDict.UI.Popup
             BackColor = PopupTheme.Background;
             ForeColor = PopupTheme.TextPrimary;
             Text = "ScreenDict";
+        }
 
-            _formatLeft = CreateFormat(StringAlignment.Near, StringAlignment.Near);
-            _formatCenter = CreateFormat(StringAlignment.Center, StringAlignment.Center);
-            _formatLeftMiddle = CreateFormat(StringAlignment.Near, StringAlignment.Center);
+        /// <summary>The shared card renderer; the launcher hosts the same renderer with its own chrome.</summary>
+        internal LookupCardRenderer Card
+        {
+            get { return _card; }
         }
 
         public event EventHandler SaveRequested;
@@ -146,17 +82,17 @@ namespace ScreenDict.UI.Popup
 
         public bool IsExpanded
         {
-            get { return _expanded; }
+            get { return _card.Expanded; }
         }
 
         public bool IsSaved
         {
-            get { return _saved; }
+            get { return _card.Saved; }
         }
 
         public WordEntry CurrentWord
         {
-            get { return _word; }
+            get { return _card.CurrentWord; }
         }
 
         public void ShowWord(WordEntry entry, string rawContext, Rectangle anchorPhysicalRect, bool alreadySaved,
@@ -168,16 +104,8 @@ namespace ScreenDict.UI.Popup
         public void ShowWord(WordEntry entry, string rawContext, Rectangle anchorPhysicalRect, bool alreadySaved,
             string sourceBadge, IntPtr sourceWindow, bool isStale)
         {
-            _mode = Mode.Word;
-            _word = entry;
-            _rawContext = rawContext ?? "";
-            _badge = sourceBadge ?? "";
-            _saved = alreadySaved;
-            _stale = isStale || IsStaleBadge(_badge);
-            _canRetry = false;
-            _status = "";
-            _expanded = false;
-            _scroll = 0;
+            _card.Reset(_lookupGeneration);
+            _card.SetWord(entry, rawContext, alreadySaved, sourceBadge, isStale);
             ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
@@ -193,24 +121,11 @@ namespace ScreenDict.UI.Popup
         }
 
         public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
-            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr), bool isStale = false,
+            bool wordFallback = false)
         {
-            ShowSentence(originalText, translatedText, anchorPhysicalRect, sourceBadge, sourceWindow, false);
-        }
-
-        public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
-            string sourceBadge, IntPtr sourceWindow, bool isStale)
-        {
-            _mode = Mode.Sentence;
-            _word = null;
-            _sentenceOriginal = originalText ?? "";
-            _sentenceTranslation = translatedText ?? "";
-            _badge = sourceBadge ?? "";
-            _stale = isStale || IsStaleBadge(_badge);
-            _canRetry = false;
-            _status = "";
-            _expanded = false;
-            _scroll = 0;
+            _card.Reset(_lookupGeneration);
+            _card.SetSentence(originalText, translatedText, sourceBadge, isStale, wordFallback);
             ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
@@ -233,18 +148,8 @@ namespace ScreenDict.UI.Popup
         public void ShowError(ErrorCode error, string message, string originalText, Rectangle anchorPhysicalRect,
             IntPtr sourceWindow, bool canRetry)
         {
-            _mode = Mode.Error;
-            _word = null;
-            _errorCode = error;
-            _errorMessage = message ?? "";
-            _errorOriginal = originalText ?? "";
-            _badge = "";
-            _stale = false;
-            _canRetry = canRetry;
-            _retryDown = false;
-            _status = "";
-            _expanded = false;
-            _scroll = 0;
+            _card.Reset(_lookupGeneration);
+            _card.SetError(error, message, originalText, canRetry);
             ShowInternal(anchorPhysicalRect, sourceWindow);
         }
 
@@ -275,16 +180,8 @@ namespace ScreenDict.UI.Popup
 
         private void ShowLoadingCore(Rectangle anchor, IntPtr sourceWindow, string message)
         {
-            _mode = Mode.Loading;
-            _word = null;
-            _loadingMessage = message;
-            _badge = "";
-            _stale = false;
-            _canRetry = false;
-            _retryDown = false;
-            _status = "";
-            _expanded = false;
-            _scroll = 0;
+            _card.Reset(_lookupGeneration);
+            _card.SetLoading(message);
             ShowInternal(anchor, sourceWindow);
         }
 
@@ -300,7 +197,7 @@ namespace ScreenDict.UI.Popup
                 BeginInvoke(new Action<bool>(SetSavedState), saved);
                 return;
             }
-            _saved = saved;
+            _card.SetSavedState(saved);
             Invalidate();
         }
 
@@ -312,14 +209,14 @@ namespace ScreenDict.UI.Popup
                 return;
             }
             if (_statusTimer != null) _statusTimer.Stop();
-            _status = message ?? "";
+            _card.SetStatusMessage(message);
             Invalidate();
         }
 
         /// <summary>Short-lived feedback (copy result) that fades back to the shortcut hints.</summary>
         private void SetTransientStatus(string message)
         {
-            _status = message ?? "";
+            _card.SetStatusMessage(message);
             if (_statusTimer == null)
             {
                 _statusTimer = new Timer();
@@ -334,7 +231,7 @@ namespace ScreenDict.UI.Popup
         private void OnStatusTimeout(object sender, EventArgs e)
         {
             _statusTimer.Stop();
-            _status = "";
+            _card.SetStatusMessage("");
             Invalidate();
         }
 
@@ -377,15 +274,6 @@ namespace ScreenDict.UI.Popup
             }
         }
 
-        private static StringFormat CreateFormat(StringAlignment horizontal, StringAlignment vertical)
-        {
-            var format = new StringFormat(StringFormat.GenericTypographic);
-            format.FormatFlags |= StringFormatFlags.NoWrap;
-            format.Alignment = horizontal;
-            format.LineAlignment = vertical;
-            return format;
-        }
-
         private void ShowInternal(Rectangle anchor, IntPtr sourceWindow)
         {
             StopEscSwallow(false);
@@ -398,11 +286,9 @@ namespace ScreenDict.UI.Popup
                 if (PopupNative.GetCursorPos(out cursor)) _anchor = new Rectangle(cursor.X, cursor.Y, 0, 0);
             }
 
-            _hoverButton = -1;
-            _retryDown = false;
-            _retrySubmitted = false;
+            _card.SetHover(CardHit.None);
+            _card.SetRetryDown(false);
             Cursor = Cursors.Default;
-            EnsureMeasure();
 
             // Bind the card to the window the round was started in, never to whatever happens to be
             // in front when the result arrives: a late result must not start swallowing the keys of
@@ -429,7 +315,7 @@ namespace ScreenDict.UI.Popup
             Reflow();
             PlaceWindow(false);
 
-            _pendingFirstPaint = _mode != Mode.Loading;
+            _pendingFirstPaint = !_card.IsLoading;
             if (!Visible) Show();
             PlaceWindow(true);
             UpdateRegion();
@@ -461,9 +347,7 @@ namespace ScreenDict.UI.Popup
 
         private void Reflow(Point center)
         {
-            EnsureMeasure();
             _scale = Math.Max(0.5f, _dpi / 96f);
-            if (_fonts == null) _fonts = new PopupFonts(_scale);
 
             Rectangle work = PopupNative.GetWorkArea(center);
             if (work.Width <= 0 || work.Height <= 0)
@@ -472,14 +356,10 @@ namespace ScreenDict.UI.Popup
             }
             _workArea = work;
 
-            _maxHeight = Math.Min(work.Height - S(24), S(480));
-            if (_maxHeight < S(100)) _maxHeight = S(100);
-
             int available = Math.Max(S(200), work.Width - S(16));
-            _clientWidth = Math.Min(S(DesiredWidth()), available);
-            if (_clientWidth < S(220)) _clientWidth = Math.Min(S(220), available);
-
-            BuildLayout();
+            Size size = _card.Measure(_dpi, available, work.Height - S(24));
+            _clientWidth = size.Width;
+            _totalHeight = size.Height;
         }
 
         /// <summary>Monitor probe point: the dragged position wins over the capture anchor.</summary>
@@ -492,22 +372,6 @@ namespace ScreenDict.UI.Popup
             return _anchor.Width <= 0 && _anchor.Height <= 0
                 ? _anchor.Location
                 : new Point(_anchor.Left + _anchor.Width / 2, _anchor.Top + _anchor.Height / 2);
-        }
-
-        private int DesiredWidth()
-        {
-            switch (_mode)
-            {
-                case Mode.Sentence:
-                    return 460;
-                case Mode.Error:
-                    return 430;
-                case Mode.Loading:
-                    return 240;
-                default:
-                    // Wide enough for a word title next to five chrome buttons.
-                    return 440;
-            }
         }
 
         private void PlaceWindow(bool show)
@@ -574,319 +438,6 @@ namespace ScreenDict.UI.Popup
             return new Point(x, y);
         }
 
-        private void BuildLayout()
-        {
-            EnsureMeasure();
-            if (_fonts == null) _fonts = new PopupFonts(_scale);
-            _fonts.Rebuild(_scale);
-
-            Graphics g = _measureGraphics;
-            _contentItems.Clear();
-
-            int pad = S(14);
-            int inner = _clientWidth - pad * 2;
-            int footerHeight = S(28);
-            int y = 0;
-
-            _starRect = Rectangle.Empty;
-            _audioRect = Rectangle.Empty;
-            _expandRect = Rectangle.Empty;
-            _retryRect = Rectangle.Empty;
-
-            // Close (x) is always right-most; the copy button sits next to it.
-            int btnWidth = S(30);
-            int btnHeight = S(26);
-            int gap = S(4);
-            int buttonTop = S(10);
-            _closeRect = new Rectangle(_clientWidth - pad - btnWidth, buttonTop, btnWidth, btnHeight);
-            _copyRect = new Rectangle(_closeRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
-
-            if (_mode == Mode.Word)
-            {
-                buttonTop = S(12);
-                _closeRect.Y = buttonTop;
-                _copyRect.Y = buttonTop;
-                _expandRect = new Rectangle(_copyRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
-                _audioRect = new Rectangle(_expandRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
-                _starRect = new Rectangle(_audioRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
-
-                _titleTop = S(10);
-                _titleHeight = LineHeight(g, _fonts.Word);
-                _subHeight = LineHeight(g, _fonts.Phone);
-
-                int header = _titleTop + _titleHeight + S(2);
-                if (BuildPhoneText(_word).Length > 0) header += _subHeight + S(2);
-                header += S(8);
-                _headerHeight = Math.Max(header, buttonTop + btnHeight + S(10));
-
-                y = BuildWordContent(g, pad, inner);
-            }
-            else if (_mode == Mode.Loading)
-            {
-                // One-row card: indicator + message, no body to measure.
-                buttonTop = S(8);
-                _closeRect.Y = buttonTop;
-                _copyRect.Y = buttonTop;
-                _titleTop = S(10);
-                _titleHeight = LineHeight(g, _fonts.Body);
-                _subHeight = 0;
-                _headerHeight = Math.Max(_titleTop * 2 + _titleHeight, buttonTop + btnHeight + S(8));
-                y = 0;
-            }
-            else
-            {
-                _titleTop = S(12);
-                _titleHeight = LineHeight(g, _fonts.Title);
-                _subHeight = 0;
-                _headerHeight = Math.Max(_titleTop + _titleHeight + S(10), buttonTop + btnHeight + S(10));
-
-                if (_mode == Mode.Error && _canRetry)
-                {
-                    _retryRect = new Rectangle(_copyRect.X - S(8) - S(58), S(10), S(58), S(26));
-                }
-
-                if (_mode == Mode.Sentence)
-                {
-                    y = AddSection(g, "原文", y);
-                    y = AddWrapped(g, _sentenceOriginal, _fonts.Sentence, PopupTheme.TextPrimary, pad, inner, 0, y, 2);
-                    y += S(8);
-                    y = AddSection(g, "译文", y);
-                    bool hasTranslation = !string.IsNullOrEmpty(_sentenceTranslation);
-                    y = AddWrapped(g, hasTranslation ? _sentenceTranslation : "（无译文）",
-                        _fonts.Sentence, hasTranslation ? PopupTheme.TextPrimary : PopupTheme.Hint, pad, inner, 0, y, 2);
-                }
-                else
-                {
-                    string reason = !string.IsNullOrEmpty(_errorMessage) ? _errorMessage : ErrorText(_errorCode);
-                    y = AddWrapped(g, reason, _fonts.Body, PopupTheme.Error, pad, inner, 0, y, 2);
-                    if (!string.IsNullOrEmpty(_errorOriginal))
-                    {
-                        y += S(8);
-                        y = AddSection(g, "原文", y);
-                        y = AddWrapped(g, _errorOriginal, _fonts.BodySmall, PopupTheme.TextSecondary,
-                            pad, inner, 6, y, 1);
-                    }
-                }
-            }
-
-            _contentHeight = y;
-            int maxContent = _maxHeight - _headerHeight - footerHeight;
-            if (maxContent < S(40)) maxContent = S(40);
-            if (maxContent < _fonts.Body.Height * 2) maxContent = _fonts.Body.Height * 2;
-            _viewportHeight = Math.Min(Math.Max(0, _contentHeight), maxContent);
-
-            int maxScroll = Math.Max(0, _contentHeight - _viewportHeight);
-            if (_scroll > maxScroll) _scroll = maxScroll;
-            if (_scroll < 0) _scroll = 0;
-
-            float offset = _headerHeight - _scroll;
-            for (int i = 0; i < _contentItems.Count; i++)
-            {
-                DrawItem item = _contentItems[i];
-                _contentItems[i] = new DrawItem(item.Text, item.Font, item.Color,
-                    new RectangleF(item.Bounds.X, item.Bounds.Y + offset, item.Bounds.Width, item.Bounds.Height));
-            }
-
-            _contentRect = new Rectangle(0, _headerHeight, _clientWidth, _viewportHeight);
-            _footerRect = new Rectangle(0, _headerHeight + _viewportHeight, _clientWidth, footerHeight);
-            _totalHeight = _headerHeight + _viewportHeight + footerHeight;
-            if (_totalHeight > _maxHeight) _totalHeight = _maxHeight;
-        }
-
-        private int BuildWordContent(Graphics g, int pad, int inner)
-        {
-            int y = 0;
-            WordEntry word = _word;
-            if (word == null)
-            {
-                return AddWrapped(g, "未找到该词", _fonts.Body, PopupTheme.Hint, pad, inner, 1, y, 1);
-            }
-
-            if (!_expanded)
-            {
-                int shown = 0;
-                string[] definitions = word.Definitions;
-                if (definitions != null)
-                {
-                    for (int i = 0; i < definitions.Length && shown < 3; i++)
-                    {
-                        string definition = definitions[i];
-                        if (string.IsNullOrEmpty(definition) || definition.Trim().Length == 0) continue;
-                        string line = PopupTheme.Ellipsize(g, "·  " + definition.Trim(), _fonts.Body, inner);
-                        int lineHeight = LineHeight(g, _fonts.Body);
-                        _contentItems.Add(new DrawItem(line, _fonts.Body, PopupTheme.TextPrimary,
-                            new RectangleF(pad, y, inner, lineHeight)));
-                        y += lineHeight + S(2);
-                        shown++;
-                    }
-                }
-
-                if (shown == 0)
-                {
-                    int lineHeight = LineHeight(g, _fonts.Body);
-                    _contentItems.Add(new DrawItem("暂无释义", _fonts.Body, PopupTheme.Hint,
-                        new RectangleF(pad, y, inner, lineHeight)));
-                    y += lineHeight;
-                }
-
-                string forms = BuildCompactForms(word);
-                if (forms.Length > 0)
-                {
-                    y += S(3);
-                    int lineHeight = LineHeight(g, _fonts.BodySmall);
-                    _contentItems.Add(new DrawItem(
-                        PopupTheme.Ellipsize(g, forms, _fonts.BodySmall, inner), _fonts.BodySmall,
-                        PopupTheme.TextSecondary, new RectangleF(pad, y, inner, lineHeight)));
-                    y += lineHeight;
-                }
-                return y;
-            }
-
-            bool wroteSection = false;
-            if (word.Definitions != null && word.Definitions.Length > 0)
-            {
-                y = AddSection(g, "释义", y);
-                wroteSection = true;
-                foreach (string definition in word.Definitions)
-                {
-                    if (string.IsNullOrEmpty(definition)) continue;
-                    y = AddWrapped(g, "·  " + definition, _fonts.Body, PopupTheme.TextPrimary,
-                        pad, inner, 0, y, 1);
-                    y += S(4);
-                }
-            }
-
-            if (word.Forms != null && word.Forms.Length > 0)
-            {
-                y = AddSection(g, "词形", y);
-                wroteSection = true;
-                foreach (TextPair form in word.Forms)
-                {
-                    string line = string.IsNullOrEmpty(form.Meaning)
-                        ? form.Text
-                        : form.Text + "  ·  " + form.Meaning;
-                    y = AddWrapped(g, line, _fonts.Body, PopupTheme.TextPrimary, pad, inner, 2, y, 1);
-                    y += S(2);
-                }
-            }
-
-            if (word.Examples != null && word.Examples.Length > 0)
-            {
-                y = AddSection(g, "例句", y);
-                wroteSection = true;
-                foreach (TextPair example in word.Examples)
-                {
-                    y = AddWrapped(g, example.Text, _fonts.Body, PopupTheme.TextPrimary,
-                        pad, inner, 3, y, 1);
-                    y = AddWrapped(g, example.Meaning, _fonts.BodySmall, PopupTheme.TextSecondary,
-                        pad + S(8), inner - S(8), 2, y, 1);
-                    y += S(5);
-                }
-            }
-
-            if (word.Synonyms != null && word.Synonyms.Length > 0)
-            {
-                y = AddSection(g, "同义词", y);
-                wroteSection = true;
-                y = AddWrapped(g, string.Join("、", word.Synonyms), _fonts.Body, PopupTheme.TextPrimary,
-                    pad, inner, 3, y, 1);
-            }
-
-            if (word.Phrases != null && word.Phrases.Length > 0)
-            {
-                y = AddSection(g, "短语", y);
-                wroteSection = true;
-                foreach (TextPair phrase in word.Phrases)
-                {
-                    y = AddWrapped(g, phrase.Text, _fonts.Body, PopupTheme.TextPrimary, pad, inner, 2, y, 1);
-                    y = AddWrapped(g, phrase.Meaning, _fonts.BodySmall, PopupTheme.TextSecondary,
-                        pad + S(8), inner - S(8), 2, y, 1);
-                    y += S(3);
-                }
-            }
-
-            if (!string.IsNullOrEmpty(_rawContext))
-            {
-                y = AddSection(g, "语境", y);
-                wroteSection = true;
-                y = AddWrapped(g, _rawContext, _fonts.BodySmall, PopupTheme.TextSecondary, pad, inner, 4, y, 1);
-            }
-
-            if (!wroteSection)
-            {
-                y = AddWrapped(g, "暂无更多内容", _fonts.Body, PopupTheme.Hint, pad, inner, 1, y, 1);
-            }
-            return y;
-        }
-
-        private int AddSection(Graphics g, string title, int y)
-        {
-            y += S(7);
-            int lineHeight = LineHeight(g, _fonts.Section);
-            int pad = S(14);
-            _contentItems.Add(new DrawItem(title, _fonts.Section, PopupTheme.TextSecondary,
-                new RectangleF(pad, y, _clientWidth - pad * 2, lineHeight)));
-            return y + lineHeight + S(3);
-        }
-
-        private int AddWrapped(Graphics g, string text, Font font, Color color, int x, int maxWidth,
-            int maxLines, int y, int lineGap)
-        {
-            if (string.IsNullOrEmpty(text)) return y;
-            List<string> lines = PopupTheme.Wrap(g, text, font, maxWidth, maxLines);
-            int lineHeight = LineHeight(g, font);
-            for (int i = 0; i < lines.Count; i++)
-            {
-                string line = lines[i];
-                if (line.Length == 0)
-                {
-                    y += lineHeight;
-                    continue;
-                }
-                _contentItems.Add(new DrawItem(line, font, color, new RectangleF(x, y, maxWidth, lineHeight)));
-                y += lineHeight + (i < lines.Count - 1 ? lineGap : 0);
-            }
-            return y;
-        }
-
-        private static int LineHeight(Graphics g, Font font)
-        {
-            int height = (int)Math.Ceiling(g.MeasureString("国Ag", font, PointF.Empty, PopupTheme.LineFormat).Height);
-            return Math.Max(height, font.Height);
-        }
-
-        private static string BuildPhoneText(WordEntry word)
-        {
-            if (word == null) return "";
-            string us = word.UsPhone == null ? "" : word.UsPhone.Trim();
-            string uk = word.UkPhone == null ? "" : word.UkPhone.Trim();
-            if (us.Length > 0 && uk.Length > 0 && us != uk)
-            {
-                return "US /" + us.Trim('/') + "/   UK /" + uk.Trim('/') + "/";
-            }
-            string phone = us.Length > 0 ? us : uk;
-            return phone.Length == 0 ? "" : "/" + phone.Trim('/') + "/";
-        }
-
-        /// <summary>The app reports a stale cache hit as sourceBadge "stale"; it maps to the 可能过期 pill.</summary>
-        private static bool IsStaleBadge(string badge)
-        {
-            return string.Equals(badge, "stale", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string BuildCompactForms(WordEntry word)
-        {
-            if (word == null || word.Forms == null || word.Forms.Length == 0) return "";
-            var parts = new List<string>();
-            foreach (TextPair form in word.Forms)
-            {
-                if (form == null || string.IsNullOrEmpty(form.Text)) continue;
-                parts.Add(string.IsNullOrEmpty(form.Meaning) ? form.Text : form.Text + " " + form.Meaning);
-                if (parts.Count >= 4) break;
-            }
-            return string.Join("  ·  ", parts.ToArray());
-        }
-
         internal static string ErrorText(ErrorCode code)
         {
             switch (code)
@@ -916,63 +467,14 @@ namespace ScreenDict.UI.Popup
             }
         }
 
-        private string HintText()
-        {
-            if (_mode == Mode.Loading) return "Esc 取消";
-
-            var parts = new List<string>();
-            // Copy is advertised only when something would actually reach the clipboard.
-            if (CanCopy) parts.Add("C 复制");
-            if (_mode == Mode.Word)
-            {
-                parts.Add("S 收藏");
-                parts.Add("P 发音");
-                parts.Add(_expanded ? "← 收起" : "→ 展开");
-            }
-            parts.Add("Esc 关闭");
-            return string.Join(" · ", parts.ToArray());
-        }
-
-        /// <summary>Plain-text payload of the current card; empty means copy is unavailable.</summary>
-        private string CopyText()
-        {
-            switch (_mode)
-            {
-                case Mode.Word:
-                    if (_word == null) return "";
-                    string word = _word.Word ?? "";
-                    var lines = new List<string>();
-                    if (!string.IsNullOrEmpty(word)) lines.Add(word);
-                    string[] definitions = _word.Definitions;
-                    if (definitions != null)
-                    {
-                        for (int i = 0; i < definitions.Length; i++)
-                        {
-                            string definition = definitions[i];
-                            if (!string.IsNullOrEmpty(definition) && definition.Trim().Length > 0)
-                            {
-                                lines.Add(definition.Trim());
-                            }
-                        }
-                    }
-                    return string.Join("\r\n", lines.ToArray());
-                case Mode.Sentence:
-                    return _sentenceTranslation ?? "";
-                case Mode.Error:
-                    return _errorOriginal ?? "";
-                default:
-                    return "";
-            }
-        }
-
         private bool CanCopy
         {
-            get { return CopyText().Length > 0; }
+            get { return _card.GetCopyText().Length > 0; }
         }
 
         private void CopyCurrentContent()
         {
-            string text = CopyText();
+            string text = _card.GetCopyText();
             if (text.Length == 0) return;
             try
             {
@@ -985,38 +487,14 @@ namespace ScreenDict.UI.Popup
             }
         }
 
-        private Rectangle ScrollbarRect
-        {
-            get
-            {
-                if (!CanScroll || _viewportHeight <= S(10)) return Rectangle.Empty;
-                return new Rectangle(_clientWidth - S(12), _contentRect.Top, S(12), _viewportHeight);
-            }
-        }
-
-        private bool CanScroll
-        {
-            get { return _contentHeight > _viewportHeight + 1; }
-        }
-
         private void ScrollBy(int delta)
         {
-            if (!CanScroll) return;
-            int max = _contentHeight - _viewportHeight;
-            int next = _scroll + delta;
-            if (next < 0) next = 0;
-            if (next > max) next = max;
-            if (next == _scroll) return;
-            _scroll = next;
-            BuildLayout();
-            Invalidate();
+            if (_card.Scroll(delta)) Invalidate();
         }
 
         private void SetExpanded(bool expanded)
         {
-            if (_mode != Mode.Word || _expanded == expanded) return;
-            _expanded = expanded;
-            if (!expanded) _scroll = 0;
+            if (!_card.SetExpanded(expanded)) return;
             EnsureWorkArea();
             Reflow();
             PlaceWindow(Visible);
@@ -1033,15 +511,6 @@ namespace ScreenDict.UI.Popup
             _workArea = PopupNative.GetWorkArea(center);
         }
 
-        private void EnsureMeasure()
-        {
-            if (_measureGraphics != null) return;
-            _measureBitmap = new Bitmap(1, 1);
-            _measureGraphics = Graphics.FromImage(_measureBitmap);
-            _measureGraphics.SmoothingMode = SmoothingMode.AntiAlias;
-            _measureGraphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        }
-
         private int S(int logical)
         {
             int value = (int)Math.Round(logical * _scale);
@@ -1050,36 +519,13 @@ namespace ScreenDict.UI.Popup
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            if (_fonts == null || _clientWidth <= 0 || _totalHeight <= 0)
+            if (_clientWidth <= 0 || _totalHeight <= 0)
             {
                 base.OnPaint(e);
                 return;
             }
 
-            Graphics g = e.Graphics;
-            PopupTheme.Prepare(g);
-            g.Clear(PopupTheme.Background);
-
-            if (_viewportHeight > 0)
-            {
-                g.SetClip(_contentRect, CombineMode.Intersect);
-                foreach (DrawItem item in _contentItems)
-                {
-                    if (item.Bounds.Bottom < _contentRect.Top - 2 || item.Bounds.Top > _contentRect.Bottom + 2) continue;
-                    using (var brush = new SolidBrush(item.Color))
-                    {
-                        g.DrawString(item.Text, item.Font, brush, item.Bounds, PopupTheme.LineFormat);
-                    }
-                }
-                g.ResetClip();
-            }
-
-            PaintFooter(g);
-            PaintHeader(g);
-            PaintChromeButtons(g);
-            PaintRetryButton(g);
-            PaintScrollbar(g);
-            PaintBorder(g);
+            _card.Paint(e.Graphics);
 
             if (_pendingFirstPaint && Visible && ClientSize.Width > 0 && ClientSize.Height > 0)
             {
@@ -1093,248 +539,6 @@ namespace ScreenDict.UI.Popup
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             // Background is painted in OnPaint to avoid flicker.
-        }
-
-        private void PaintHeader(Graphics g)
-        {
-            int pad = S(14);
-            if (_mode == Mode.Loading)
-            {
-                int ring = S(14);
-                int ringTop = _titleTop + Math.Max(0, (_titleHeight - ring) / 2);
-                PopupTheme.DrawSpinner(g, new RectangleF(pad, ringTop, ring, ring), PopupTheme.Accent);
-
-                int textX = pad + ring + S(9);
-                int rightLimit = _copyRect.Width > 0 ? _copyRect.Left - S(6) : _clientWidth - pad;
-                int textWidth = Math.Max(S(40), rightLimit - textX);
-                using (var brush = new SolidBrush(PopupTheme.TextPrimary))
-                {
-                    g.DrawString(PopupTheme.Ellipsize(g, _loadingMessage, _fonts.Body, textWidth),
-                        _fonts.Body, brush,
-                        new RectangleF(textX, _titleTop, textWidth, _titleHeight), _formatLeftMiddle);
-                }
-                return;
-            }
-
-            if (_mode == Mode.Word)
-            {
-                float rightEdge = _starRect.Width > 0 ? _starRect.Left - S(8) : _clientWidth - pad;
-                float stale = PaintStaleBadge(g, rightEdge);
-                int titleMax = Math.Max(S(40), (int)Math.Round(rightEdge - pad - stale));
-                string title = _word != null && !string.IsNullOrEmpty(_word.Word) ? _word.Word : "未找到";
-                using (var brush = new SolidBrush(PopupTheme.TextPrimary))
-                {
-                    g.DrawString(PopupTheme.Ellipsize(g, title, _fonts.Word, titleMax), _fonts.Word, brush,
-                        new RectangleF(pad, _titleTop, titleMax, _titleHeight), _formatLeft);
-                }
-
-                string phone = BuildPhoneText(_word);
-                if (phone.Length > 0)
-                {
-                    using (var brush = new SolidBrush(PopupTheme.TextSecondary))
-                    {
-                        g.DrawString(PopupTheme.Ellipsize(g, phone, _fonts.Phone, _clientWidth - pad * 2),
-                            _fonts.Phone, brush,
-                            new RectangleF(pad, _titleTop + _titleHeight + S(2), _clientWidth - pad * 2,
-                                _subHeight), _formatLeft);
-                    }
-                }
-                return;
-            }
-
-            bool isError = _mode == Mode.Error;
-            float headerRight = _copyRect.Width > 0 ? _copyRect.Left - S(8) : _clientWidth - pad;
-            headerRight -= PaintStaleBadge(g, headerRight);
-            string header = isError ? "查询失败" : "句子翻译";
-            int headerWidth = Math.Max(S(40), (int)Math.Round(headerRight - pad));
-            using (var brush = new SolidBrush(isError ? PopupTheme.Error : PopupTheme.TextPrimary))
-            {
-                g.DrawString(header, _fonts.Title, brush,
-                    new RectangleF(pad, _titleTop, headerWidth, _titleHeight), _formatLeft);
-            }
-        }
-
-        /// <summary>Draws the "可能过期" pill right-aligned at <paramref name="rightEdge"/>; returns its width.</summary>
-        private float PaintStaleBadge(Graphics g, float rightEdge)
-        {
-            if (!_stale) return 0f;
-
-            const string text = "可能过期";
-            int padX = S(8);
-            float width = PopupTheme.Measure(g, text, _fonts.Badge) + padX * 2;
-            float height = S(18);
-            float top = _titleTop + Math.Max(0f, (_titleHeight - height) / 2f);
-            var pill = new Rectangle((int)Math.Round(rightEdge - width), (int)Math.Round(top),
-                (int)Math.Round(width), (int)Math.Round(height));
-
-            PopupTheme.FillRoundRect(g, pill, (int)Math.Round(height / 2f), PopupTheme.AccentSoft);
-            using (var brush = new SolidBrush(PopupTheme.Accent))
-            {
-                g.DrawString(text, _fonts.Badge, brush, pill, _formatCenter);
-            }
-            return width + S(6);
-        }
-
-        private void PaintChromeButtons(Graphics g)
-        {
-            if (_mode == Mode.Word)
-            {
-                PaintIconButton(g, _starRect, 0, _saved ? PopupTheme.Star : PopupTheme.TextSecondary);
-                PaintIconButton(g, _audioRect, 1, PopupTheme.TextSecondary);
-                PaintIconButton(g, _expandRect, 2, PopupTheme.TextSecondary);
-            }
-            bool canCopy = CanCopy;
-            PaintIconButton(g, _copyRect, 5, canCopy ? PopupTheme.TextSecondary : PopupTheme.Hint);
-            PaintIconButton(g, _closeRect, 4, PopupTheme.TextSecondary);
-        }
-
-        private void PaintIconButton(Graphics g, Rectangle rect, int kind, Color iconColor)
-        {
-            if (rect.Width <= 0 || rect.Height <= 0) return;
-            Color fill = _hoverButton == kind ? PopupTheme.ButtonHover : PopupTheme.ButtonBackground;
-            PopupTheme.FillRoundRect(g, rect, S(6), fill);
-
-            int iconSize = S(15);
-            int iconX = rect.X + (rect.Width - iconSize) / 2;
-            int iconY = rect.Y + (rect.Height - iconSize) / 2;
-            var iconBox = new RectangleF(iconX, iconY, iconSize, iconSize);
-
-            switch (kind)
-            {
-                case 0:
-                    PopupTheme.DrawStar(g, iconBox, iconColor, _saved);
-                    break;
-                case 1:
-                    PopupTheme.DrawSpeaker(g, iconBox, iconColor);
-                    break;
-                case 4:
-                    DrawCloseGlyph(g, iconBox, iconColor);
-                    break;
-                case 5:
-                    DrawCopyGlyph(g, iconBox, iconColor, fill);
-                    break;
-                default:
-                    PopupTheme.DrawArrow(g, iconBox, iconColor, _expanded);
-                    break;
-            }
-        }
-
-        private static void DrawCloseGlyph(Graphics g, RectangleF box, Color color)
-        {
-            float size = Math.Min(box.Width, box.Height);
-            float inset = size * 0.3f;
-            float stroke = PopupTheme.StrokeFor(size);
-            using (var pen = new Pen(color, stroke))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                g.DrawLine(pen, box.X + inset, box.Y + inset, box.Right - inset, box.Bottom - inset);
-                g.DrawLine(pen, box.Right - inset, box.Y + inset, box.X + inset, box.Bottom - inset);
-            }
-        }
-
-        /// <summary>Two offset rounded sheets; the front sheet is filled with the button surface.</summary>
-        private static void DrawCopyGlyph(Graphics g, RectangleF box, Color color, Color surface)
-        {
-            float size = Math.Min(box.Width, box.Height);
-            float sheet = size * 0.66f;
-            float stroke = PopupTheme.StrokeFor(size);
-            var back = new RectangleF(box.X + size * 0.02f, box.Y + size * 0.08f, sheet, sheet);
-            var front = new RectangleF(box.X + size * 0.32f, box.Y + size * 0.32f, sheet, sheet);
-            int radius = Math.Max(2, (int)Math.Round(size * 0.16f));
-
-            using (var pen = new Pen(color, stroke))
-            using (GraphicsPath backPath = PopupTheme.RoundedPath(Rectangle.Round(back), radius))
-            using (GraphicsPath frontPath = PopupTheme.RoundedPath(Rectangle.Round(front), radius))
-            {
-                g.DrawPath(pen, backPath);
-                using (var brush = new SolidBrush(surface)) g.FillPath(brush, frontPath);
-                g.DrawPath(pen, frontPath);
-            }
-        }
-
-        private void PaintRetryButton(Graphics g)
-        {
-            if (!_canRetry || _retryRect.Width <= 0) return;
-
-            Color fill = _retryDown ? PopupTheme.AccentPressed
-                : _hoverButton == 3 ? PopupTheme.AccentHover
-                : PopupTheme.Accent;
-            PopupTheme.FillRoundRect(g, _retryRect, S(6), fill);
-            using (var brush = new SolidBrush(Color.White))
-            {
-                g.DrawString("重试", _fonts.Button, brush, _retryRect, _formatCenter);
-            }
-        }
-
-        private void PaintFooter(Graphics g)
-        {
-            Rectangle footer = _footerRect;
-            if (footer.Height <= 0) return;
-
-            using (var brush = new SolidBrush(PopupTheme.FooterBackground))
-            {
-                g.FillRectangle(brush, footer);
-            }
-            using (var pen = new Pen(PopupTheme.Divider))
-            {
-                g.DrawLine(pen, footer.Left, footer.Top, footer.Right, footer.Top);
-            }
-
-            int pad = S(14);
-            float badgeWidth = 0f;
-            if (!string.IsNullOrEmpty(_badge) && !IsStaleBadge(_badge))
-            {
-                string badgeText = PopupTheme.Ellipsize(g, _badge, _fonts.Badge, S(140));
-                badgeWidth = PopupTheme.Measure(g, badgeText, _fonts.Badge) + S(14);
-                float pillHeight = S(18);
-                var pill = new RectangleF(_clientWidth - pad - badgeWidth,
-                    footer.Top + (footer.Height - pillHeight) / 2f, badgeWidth, pillHeight);
-                PopupTheme.FillRoundRect(g, Rectangle.Round(pill), S(4), PopupTheme.ButtonBackground);
-                using (var brush = new SolidBrush(PopupTheme.TextSecondary))
-                {
-                    g.DrawString(badgeText, _fonts.Badge, brush, pill, _formatCenter);
-                }
-            }
-
-            float leftWidth = _clientWidth - pad * 2 - (badgeWidth > 0 ? badgeWidth + S(8) : 0);
-            if (leftWidth <= S(40)) return;
-
-            bool hasStatus = !string.IsNullOrEmpty(_status);
-            string text = hasStatus ? _status : HintText();
-            Color color = hasStatus ? PopupTheme.Accent : PopupTheme.Hint;
-            using (var brush = new SolidBrush(color))
-            {
-                g.DrawString(PopupTheme.Ellipsize(g, text, _fonts.Hint, leftWidth), _fonts.Hint, brush,
-                    new RectangleF(pad, footer.Top, leftWidth, footer.Height), _formatLeftMiddle);
-            }
-        }
-
-        private void PaintScrollbar(Graphics g)
-        {
-            if (!CanScroll || _viewportHeight <= S(10)) return;
-            int max = _contentHeight - _viewportHeight;
-            if (max <= 0) return;
-
-            int trackTop = _contentRect.Top + S(2);
-            int trackHeight = _viewportHeight - S(4);
-            if (trackHeight <= 0) return;
-
-            int thumbHeight = Math.Max(S(18), (int)(trackHeight * (_viewportHeight / (float)_contentHeight)));
-            if (thumbHeight > trackHeight) thumbHeight = trackHeight;
-            int thumbTop = trackTop + (int)((trackHeight - thumbHeight) * (_scroll / (float)max));
-            var thumb = new Rectangle(_clientWidth - S(6), thumbTop, S(3), thumbHeight);
-            PopupTheme.FillRoundRect(g, thumb, S(2), Color.FromArgb(210, PopupTheme.Hint));
-        }
-
-        private void PaintBorder(Graphics g)
-        {
-            var bounds = new Rectangle(0, 0, _clientWidth - 1, _totalHeight - 1);
-            using (GraphicsPath path = PopupTheme.RoundedPath(bounds, S(10)))
-            using (var pen = new Pen(PopupTheme.Border))
-            {
-                g.DrawPath(pen, path);
-            }
         }
 
         protected override void OnSizeChanged(EventArgs e)
@@ -1378,44 +582,34 @@ namespace ScreenDict.UI.Popup
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
 
-            if (_closeRect.Contains(e.Location))
+            switch (_card.HitTest(e.Location))
             {
-                // Works from any foreground window: the card never takes focus.
-                HideInternal(true);
-                return;
-            }
-            if (_copyRect.Contains(e.Location))
-            {
-                if (CanCopy) CopyCurrentContent();
-                return;
-            }
-            if (_mode == Mode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(e.Location))
-            {
-                _retryDown = true;
-                Invalidate(_retryRect);
-                return;
-            }
-            if (_mode == Mode.Word)
-            {
-                if (_starRect.Contains(e.Location))
-                {
+                case CardHit.Close:
+                    // Works from any foreground window: the card never takes focus.
+                    HideInternal(true);
+                    return;
+                case CardHit.Copy:
+                    if (CanCopy) CopyCurrentContent();
+                    return;
+                case CardHit.Retry:
+                    _card.SetRetryDown(true);
+                    Invalidate();
+                    return;
+                case CardHit.Save:
                     RaiseSaveRequested();
                     return;
-                }
-                if (_audioRect.Contains(e.Location))
-                {
+                case CardHit.Audio:
                     RaiseAudioRequested();
                     return;
-                }
-                if (_expandRect.Contains(e.Location))
-                {
-                    SetExpanded(!_expanded);
+                case CardHit.Expand:
+                    SetExpanded(!_card.Expanded);
                     return;
-                }
             }
-            if (ScrollbarRect.Contains(e.Location))
+
+            if (_card.IsScrollbarHit(e.Location))
             {
-                ScrollBy(e.Y < _contentRect.Top + _viewportHeight / 2 ? -_viewportHeight : _viewportHeight);
+                Rectangle content = _card.ContentRect;
+                ScrollBy(e.Y < content.Top + content.Height / 2 ? -content.Height : content.Height);
                 return;
             }
 
@@ -1471,17 +665,17 @@ namespace ScreenDict.UI.Popup
         {
             base.OnMouseUp(e);
             EndDrag(true);
-            if (!_retryDown) return;
-            _retryDown = false;
-            bool inside = _retryRect.Contains(e.Location) && !_retrySubmitted;
+            if (!_card.RetryDown) return;
+            _card.SetRetryDown(false);
+            bool inside = _card.HitTest(e.Location) == CardHit.Retry;
             if (inside)
             {
                 // One shot: a double click must not queue a second retry generation.
-                _retrySubmitted = true;
-                _hoverButton = -1;
+                _card.MarkRetrySubmitted();
+                _card.SetHover(CardHit.None);
                 Cursor = Cursors.Default;
             }
-            Invalidate(_retryRect);
+            Invalidate();
             if (inside) RaiseRetryRequested();
         }
 
@@ -1501,23 +695,12 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
-            int hover = -1;
-            if (_closeRect.Contains(e.Location)) hover = 4;
-            else if (_copyRect.Contains(e.Location) && CanCopy) hover = 5;
-            else if (_mode == Mode.Word)
+            CardHit hover = _card.HitTest(e.Location);
+            if (hover == CardHit.Copy && !CanCopy) hover = CardHit.Header;
+            if (hover == CardHit.Header) hover = CardHit.None;
+            if (_card.SetHover(hover))
             {
-                if (_starRect.Contains(e.Location)) hover = 0;
-                else if (_audioRect.Contains(e.Location)) hover = 1;
-                else if (_expandRect.Contains(e.Location)) hover = 2;
-            }
-            else if (_mode == Mode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(e.Location))
-            {
-                hover = 3;
-            }
-            if (hover != _hoverButton)
-            {
-                _hoverButton = hover;
-                Cursor = hover >= 0 ? Cursors.Hand : Cursors.Default;
+                Cursor = hover != CardHit.None ? Cursors.Hand : Cursors.Default;
                 Invalidate();
             }
         }
@@ -1525,19 +708,17 @@ namespace ScreenDict.UI.Popup
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (_hoverButton != -1 || _retryDown)
-            {
-                _hoverButton = -1;
-                _retryDown = false;
-                Cursor = Cursors.Default;
-                Invalidate();
-            }
+            bool dirty = _card.SetHover(CardHit.None);
+            if (_card.SetRetryDown(false)) dirty = true;
+            if (!dirty) return;
+            Cursor = Cursors.Default;
+            Invalidate();
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (!CanScroll || e.Delta == 0) return;
+            if (!_card.CanScroll || e.Delta == 0) return;
             ScrollBy(e.Delta > 0 ? -S(40) : S(40));
         }
 
@@ -1564,7 +745,7 @@ namespace ScreenDict.UI.Popup
                 if (HandleShortcut(m.WParam.ToInt32())) return;
             }
 
-            if (m.Msg == PopupNative.WM_MOUSEWHEEL && CanScroll)
+            if (m.Msg == PopupNative.WM_MOUSEWHEEL && _card.CanScroll)
             {
                 int delta = (int)((long)m.WParam >> 16);
                 if (delta != 0)
@@ -1643,15 +824,15 @@ namespace ScreenDict.UI.Popup
             {
                 case PopupNative.VK_ESCAPE:
                     // The loading placeholder never owns Esc: HotkeyWindow's cancel hook does.
-                    if (_mode == Mode.Loading) return false;
+                    if (_card.IsLoading) return false;
                     HideInternal(true);
                     return true;
                 case PopupNative.VK_S:
-                    if (_mode != Mode.Word) return false;
+                    if (!_card.IsWord) return false;
                     RaiseSaveRequested();
                     return true;
                 case PopupNative.VK_P:
-                    if (_mode != Mode.Word) return false;
+                    if (!_card.IsWord) return false;
                     RaiseAudioRequested();
                     return true;
                 case PopupNative.VK_C:
@@ -1660,19 +841,19 @@ namespace ScreenDict.UI.Popup
                     return true;
                 case PopupNative.VK_RETURN:
                 case PopupNative.VK_RIGHT:
-                    if (_mode != Mode.Word || _expanded) return false;
+                    if (!_card.IsWord || _card.Expanded) return false;
                     SetExpanded(true);
                     return true;
                 case PopupNative.VK_LEFT:
-                    if (_mode != Mode.Word || !_expanded) return false;
+                    if (!_card.IsWord || !_card.Expanded) return false;
                     SetExpanded(false);
                     return true;
                 case PopupNative.VK_UP:
-                    if (!CanScroll) return false;
+                    if (!_card.CanScroll) return false;
                     ScrollBy(-S(40));
                     return true;
                 case PopupNative.VK_DOWN:
-                    if (!CanScroll) return false;
+                    if (!_card.CanScroll) return false;
                     ScrollBy(S(40));
                     return true;
                 default:
@@ -1712,10 +893,9 @@ namespace ScreenDict.UI.Popup
             EndDrag(true);
             bool wasVisible = Visible;
             _pendingFirstPaint = false;
-            _hoverButton = -1;
-            _retryDown = false;
+            _card.SetHover(CardHit.None);
+            _card.SetRetryDown(false);
             if (IsHandleCreated) Hide();
-            _scroll = 0;
             if (wasVisible && userInitiated) RaiseDismissed();
         }
 
@@ -1822,7 +1002,7 @@ namespace ScreenDict.UI.Popup
         /// </summary>
         private bool IsShortcutContext()
         {
-            if (!Visible || _mode == Mode.Loading) return false;
+            if (!Visible || _card.IsLoading) return false;
             IntPtr fg = PopupNative.GetForegroundWindow();
             if (fg == IntPtr.Zero) return false;
             return fg == Handle || (fg == _sourceForeground && _sourceForeground != IntPtr.Zero);
@@ -1880,20 +1060,20 @@ namespace ScreenDict.UI.Popup
             switch (key)
             {
                 case PopupNative.VK_ESCAPE:
-                    return _mode != Mode.Loading;
+                    return !_card.IsLoading;
                 case PopupNative.VK_S:
                 case PopupNative.VK_P:
-                    return _mode == Mode.Word;
+                    return _card.IsWord;
                 case PopupNative.VK_C:
                     return CanCopy;
                 case PopupNative.VK_RETURN:
                 case PopupNative.VK_RIGHT:
-                    return _mode == Mode.Word && !_expanded;
+                    return _card.IsWord && !_card.Expanded;
                 case PopupNative.VK_LEFT:
-                    return _mode == Mode.Word && _expanded;
+                    return _card.IsWord && _card.Expanded;
                 case PopupNative.VK_UP:
                 case PopupNative.VK_DOWN:
-                    return CanScroll;
+                    return _card.CanScroll;
                 default:
                     return false;
             }
@@ -1906,7 +1086,7 @@ namespace ScreenDict.UI.Popup
                 var info = (PopupNative.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam,
                     typeof(PopupNative.MSLLHOOKSTRUCT));
                 var point = new Point(info.pt.X, info.pt.Y);
-                if (Bounds.Contains(point) && CanScroll)
+                if (Bounds.Contains(point) && _card.CanScroll)
                 {
                     int delta = (short)((info.mouseData >> 16) & 0xFFFF);
                     if (delta != 0)
@@ -1982,36 +1162,7 @@ namespace ScreenDict.UI.Popup
                     _statusTimer.Dispose();
                     _statusTimer = null;
                 }
-                if (_fonts != null)
-                {
-                    _fonts.Dispose();
-                    _fonts = null;
-                }
-                if (_measureGraphics != null)
-                {
-                    _measureGraphics.Dispose();
-                    _measureGraphics = null;
-                }
-                if (_measureBitmap != null)
-                {
-                    _measureBitmap.Dispose();
-                    _measureBitmap = null;
-                }
-                if (_formatLeft != null)
-                {
-                    _formatLeft.Dispose();
-                    _formatLeft = null;
-                }
-                if (_formatCenter != null)
-                {
-                    _formatCenter.Dispose();
-                    _formatCenter = null;
-                }
-                if (_formatLeftMiddle != null)
-                {
-                    _formatLeftMiddle.Dispose();
-                    _formatLeftMiddle = null;
-                }
+                _card.Dispose();
             }
             base.Dispose(disposing);
         }
