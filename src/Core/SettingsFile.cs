@@ -67,7 +67,9 @@ namespace ScreenDict.Core
                     UsAudio = JsonValues.GetBool(root, "usAudio", true),
                     OutfoxSearchUserId = JsonValues.GetString(root, "outfoxSearchUserId"),
                     // Missing or null means the user never turned the cache off.
-                    AllowStaleCache = JsonValues.GetBool(root, "allowStaleCache", true)
+                    AllowStaleCache = JsonValues.GetBool(root, "allowStaleCache", true),
+                    // Missing or null means the startup entry was never requested.
+                    RunAtStartup = JsonValues.GetBool(root, "runAtStartup", false)
                 };
 
                 if (settings.DailyNewLimit < 0)
@@ -95,7 +97,8 @@ namespace ScreenDict.Core
                 { "dailyReviewLimit", settings.DailyReviewLimit },
                 { "usAudio", settings.UsAudio },
                 { "allowStaleCache", settings.AllowStaleCache },
-                { "outfoxSearchUserId", settings.OutfoxSearchUserId ?? "" }
+                { "outfoxSearchUserId", settings.OutfoxSearchUserId ?? "" },
+                { "runAtStartup", settings.RunAtStartup }
             };
 
             lock (_gate)

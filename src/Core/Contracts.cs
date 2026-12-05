@@ -162,6 +162,9 @@ namespace ScreenDict.Core
 
         // Defaults to true when settings.json has no allowStaleCache key.
         public bool AllowStaleCache { get; set; } = true;
+
+        // Startup-entry opt-in; false until the user turns it on.
+        public bool RunAtStartup { get; set; }
     }
 
     public sealed class TimingRecord
