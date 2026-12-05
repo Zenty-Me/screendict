@@ -17,7 +17,7 @@ using Windows.Storage.Streams;
 
 namespace ScreenDict.Ocr
 {
-    public sealed class WindowsOcrService : IOcrService
+    public sealed class WindowsOcrService : ILayoutOcrService
     {
         private static readonly string[] DefaultPreferredLanguages = { "en-US", "zh-Hans-CN" };
 
@@ -70,10 +70,23 @@ namespace ScreenDict.Ocr
 
         public async Task<LookupResult<string>> RecognizeAsync(Bitmap bitmap, CancellationToken ct)
         {
+            LookupResult<OcrLayout> layout = await RecognizeLayoutAsync(bitmap, ct).ConfigureAwait(false);
+
+            LookupResult<string> result = new LookupResult<string>();
+            result.Error = layout.Error;
+            result.Source = layout.Source;
+            result.NetMs = layout.NetMs;
+            result.DecodeMs = layout.DecodeMs;
+            result.Value = layout.Error == ErrorCode.None && layout.Value != null ? layout.Value.Text : "";
+            return result;
+        }
+
+        public async Task<LookupResult<OcrLayout>> RecognizeLayoutAsync(Bitmap bitmap, CancellationToken ct)
+        {
             if (bitmap == null || bitmap.Width <= 0 || bitmap.Height <= 0)
-                return Fail(ErrorCode.OcrEmpty);
+                return FailLayout(ErrorCode.OcrEmpty);
             if (_engine == null)
-                return Fail(ErrorCode.OcrUnavailable);
+                return FailLayout(ErrorCode.OcrUnavailable);
 
             ct.ThrowIfCancellationRequested();
 
@@ -91,6 +104,8 @@ namespace ScreenDict.Ocr
                     source = scaled;
                 }
 
+                Size scaledSize = new Size(source.Width, source.Height);
+                Size cropSize = new Size(bitmap.Width, bitmap.Height);
                 software = ToSoftwareBitmap(source);
 
                 OcrResult ocrResult;
@@ -104,10 +119,10 @@ namespace ScreenDict.Ocr
                 }
                 catch (Exception)
                 {
-                    return Fail(ErrorCode.OcrUnavailable);
+                    return FailLayout(ErrorCode.OcrUnavailable);
                 }
 
-                return BuildResult(ocrResult);
+                return BuildLayoutResult(ocrResult, scaledSize, cropSize);
             }
             catch (OperationCanceledException)
             {
@@ -115,7 +130,7 @@ namespace ScreenDict.Ocr
             }
             catch (Exception)
             {
-                return Fail(ErrorCode.OcrUnavailable);
+                return FailLayout(ErrorCode.OcrUnavailable);
             }
             finally
             {
@@ -124,24 +139,123 @@ namespace ScreenDict.Ocr
             }
         }
 
-        private LookupResult<string> BuildResult(OcrResult ocrResult)
+        /// <summary>
+        /// Maps OCR bounds measured on the scaled bitmap back to crop physical pixels,
+        /// using an exact per-axis ratio and outward rounding so glyph edges are kept.
+        /// </summary>
+        internal static Rectangle MapToCrop(RectangleF scaledBounds, Size scaledSize, Size cropSize)
+        {
+            if (scaledSize.Width <= 0 || scaledSize.Height <= 0 || cropSize.Width <= 0 || cropSize.Height <= 0)
+                return Rectangle.Empty;
+            if (scaledBounds.IsEmpty || scaledBounds.Width <= 0 || scaledBounds.Height <= 0)
+                return Rectangle.Empty;
+            if (!IsFinite(scaledBounds.X) || !IsFinite(scaledBounds.Y) ||
+                !IsFinite(scaledBounds.Width) || !IsFinite(scaledBounds.Height))
+                return Rectangle.Empty;
+
+            double scaleX = (double)cropSize.Width / scaledSize.Width;
+            double scaleY = (double)cropSize.Height / scaledSize.Height;
+
+            int left = ClampToPixels(Math.Floor(scaledBounds.X * scaleX), cropSize.Width);
+            int top = ClampToPixels(Math.Floor(scaledBounds.Y * scaleY), cropSize.Height);
+            int right = ClampToPixels(Math.Ceiling((scaledBounds.X + scaledBounds.Width) * scaleX), cropSize.Width);
+            int bottom = ClampToPixels(Math.Ceiling((scaledBounds.Y + scaledBounds.Height) * scaleY), cropSize.Height);
+
+            if (right <= left || bottom <= top)
+                return Rectangle.Empty;
+            return Rectangle.FromLTRB(left, top, right, bottom);
+        }
+
+        private static bool IsFinite(float value)
+        {
+            return !float.IsNaN(value) && !float.IsInfinity(value);
+        }
+
+        private static int ClampToPixels(double value, int max)
+        {
+            if (value <= 0) return 0;
+            if (value >= max) return max;
+            return (int)value;
+        }
+
+        private LookupResult<OcrLayout> BuildLayoutResult(OcrResult ocrResult, Size scaledSize, Size cropSize)
         {
             string text = NormalizeText(ExtractText(ocrResult));
             if (text.Length == 0)
-                return Fail(ErrorCode.OcrEmpty);
+                return FailLayout(ErrorCode.OcrEmpty);
 
-            LookupResult<string> result = new LookupResult<string>();
+            LookupResult<OcrLayout> result = new LookupResult<OcrLayout>();
             result.Error = ErrorCode.None;
-            result.Value = text;
+            result.Value = new OcrLayout(text, BuildLineRegions(ocrResult, scaledSize, cropSize, text));
             result.Source = CurrentLanguage;
             return result;
         }
 
-        private LookupResult<string> Fail(ErrorCode code)
+        /// <summary>
+        /// Keeps WinRT line text with its mapped box. Any non-empty text that cannot be
+        /// fully boxed collapses to one full-crop region so text is never lost.
+        /// </summary>
+        private static OcrTextRegion[] BuildLineRegions(OcrResult ocrResult, Size scaledSize, Size cropSize, string normalizedFullText)
         {
-            LookupResult<string> result = new LookupResult<string>();
+            IReadOnlyList<OcrLine> lines = ocrResult == null ? null : ocrResult.Lines;
+            if (lines == null || lines.Count == 0)
+                return FallbackRegions(normalizedFullText, cropSize);
+
+            List<OcrTextRegion> regions = new List<OcrTextRegion>(lines.Count);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                OcrLine line = lines[i];
+                if (line == null || string.IsNullOrWhiteSpace(line.Text)) continue;
+
+                Rectangle bounds;
+                if (!TryMapLine(line, scaledSize, cropSize, out bounds))
+                    return FallbackRegions(normalizedFullText, cropSize);
+                regions.Add(new OcrTextRegion(line.Text, bounds));
+            }
+
+            if (regions.Count == 0)
+                return FallbackRegions(normalizedFullText, cropSize);
+            return regions.ToArray();
+        }
+
+        private static bool TryMapLine(OcrLine line, Size scaledSize, Size cropSize, out Rectangle bounds)
+        {
+            bounds = Rectangle.Empty;
+            IReadOnlyList<OcrWord> words = line.Words;
+            if (words == null || words.Count == 0) return false;
+
+            bool hasBox = false;
+            Rectangle union = Rectangle.Empty;
+            for (int i = 0; i < words.Count; i++)
+            {
+                OcrWord word = words[i];
+                if (word == null) continue;
+
+                Windows.Foundation.Rect rect = word.BoundingRect;
+                Rectangle mapped = MapToCrop(
+                    new RectangleF((float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height),
+                    scaledSize, cropSize);
+                if (mapped.Width <= 0 || mapped.Height <= 0) continue;
+
+                union = hasBox ? Rectangle.Union(union, mapped) : mapped;
+                hasBox = true;
+            }
+
+            if (!hasBox) return false;
+            bounds = union;
+            return true;
+        }
+
+        private static OcrTextRegion[] FallbackRegions(string text, Size cropSize)
+        {
+            return new[] { new OcrTextRegion(text, new Rectangle(0, 0, cropSize.Width, cropSize.Height)) };
+        }
+
+        private LookupResult<OcrLayout> FailLayout(ErrorCode code)
+        {
+            LookupResult<OcrLayout> result = new LookupResult<OcrLayout>();
             result.Error = code;
-            result.Value = "";
+            result.Value = null;
             result.Source = CurrentLanguage;
             return result;
         }

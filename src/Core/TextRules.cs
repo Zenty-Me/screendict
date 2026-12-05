@@ -11,6 +11,10 @@ namespace ScreenDict.Core
 
         private static readonly Regex WhiteSpaceRun = new Regex(@"\s+", RegexOptions.Compiled);
 
+        // Whole-token dictionary word: ASCII letters joined by apostrophes or hyphens.
+        private static readonly Regex CaptureWord =
+            new Regex(@"^[a-z]+(?:['-][a-z]+)*$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         private static readonly char[] WordSeparators = { ' ', '\t', '\n', '\r', '\f', '\v' };
 
         public static string CleanOcrText(string raw)
@@ -53,6 +57,19 @@ namespace ScreenDict.Core
         public static bool IsSentence(string raw, bool forceSentence)
         {
             return forceSentence || CountEffectiveWords(raw) > 3;
+        }
+
+        /// <summary>
+        /// True only for a single plain dictionary word captured from OCR, so a forced
+        /// sentence mode can never route it through word lookup.
+        /// </summary>
+        public static bool IsCaptureDictionaryWord(string raw, bool forceSentence)
+        {
+            if (forceSentence) return false;
+
+            var text = NormalizeWordKey(raw);
+            if (text.Length == 0) return false;
+            return CaptureWord.IsMatch(text);
         }
 
         public static string NormalizeWordKey(string raw)
