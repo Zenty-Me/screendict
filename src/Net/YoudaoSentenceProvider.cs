@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -356,9 +357,15 @@ namespace ScreenDict.Net
                 return;
             }
 
+            // Any non-null array node is a paragraph list, even a zero-length one;
+            // a missing, string or object node is not a slot list at all.
+            object translateResult = YoudaoJson.Get(root, "translateResult");
+            bool slotArray = translateResult is IEnumerable && !(translateResult is string)
+                             && !(translateResult is IDictionary<string, object>);
+
             var segments = new List<string>();
             var pairs = new List<TextPair>();
-            foreach (object paragraph in YoudaoJson.Items(YoudaoJson.Get(root, "translateResult")))
+            foreach (object paragraph in YoudaoJson.Items(translateResult))
             {
                 var src = new StringBuilder();
                 var tgt = new StringBuilder();
@@ -387,7 +394,8 @@ namespace ScreenDict.Net
             {
                 // A code-0 translateResult whose slots carry no meaning is a paragraph mismatch,
                 // not a poisoned key: the caller aligns the slots and falls back per block.
-                if (keepEmptySlots && pairs.Count > 0)
+                // Zero slots from an empty array are a valid answer, so keep them too.
+                if (keepEmptySlots && (pairs.Count > 0 || slotArray))
                 {
                     outcome.Success = true;
                     outcome.Pairs = pairs.ToArray();
