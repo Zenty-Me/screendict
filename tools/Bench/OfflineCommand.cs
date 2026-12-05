@@ -33,6 +33,7 @@ namespace ScreenDict.Bench
 
             NetFixtures(result);
             CoreStoreSm2(result);
+            PolicySuites(result);
             OcrLocal(result, args.Get("corpus", ""));
             Overlay(result);
             CaptureLocal(result);
@@ -54,6 +55,27 @@ namespace ScreenDict.Bench
             result.Check(failed == 0, "offline/net_fixtures",
                 added + " local fixture checks passed",
                 failed + "/" + added + " local fixture checks failed");
+        }
+
+        // ---- 2b. startup policy, toolbar sampling, routed lookup -----------------------------
+
+        private static void PolicySuites(BenchResult result)
+        {
+            Suite(result, "offline/startup_policy", "startup policy", StartupPolicyChecks.Run);
+            Suite(result, "offline/toolbar_sampling", "toolbar sampling", ToolbarSamplingChecks.Run);
+            Suite(result, "offline/routed_lookup", "routed lookup", RoutedLookupChecks.Run);
+        }
+
+        private static void Suite(BenchResult result, string id, string label, Action<BenchResult> run)
+        {
+            var failuresBefore = result.FailCount;
+            var countBefore = result.Checks.Count;
+            run(result);
+            var added = result.Checks.Count - countBefore;
+            var failed = result.FailCount - failuresBefore;
+            result.Check(failed == 0, id,
+                added + " " + label + " checks passed",
+                failed + "/" + added + " " + label + " checks failed");
         }
 
         // ---- 2. core store + SM-2 + settings + timing log + coordinator ----------------------
@@ -1326,7 +1348,7 @@ namespace ScreenDict.Bench
             }
         }
 
-        private static void Case(BenchResult result, string id, Func<string> body)
+        internal static void Case(BenchResult result, string id, Func<string> body)
         {
             var watch = Stopwatch.StartNew();
             string failure;
