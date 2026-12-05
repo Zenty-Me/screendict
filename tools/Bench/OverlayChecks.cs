@@ -281,38 +281,304 @@ namespace ScreenDict.Bench
         {
             Case(result, prefix + "/capture_dictionary_word", delegate
             {
+                // A dictionary word is bare ASCII letters, optionally joined by straight ' or -.
                 if (!TextRules.IsCaptureDictionaryWord("Hello", false)) return "plain word rejected";
-                if (!TextRules.IsCaptureDictionaryWord("hello,", false)) return "trailing punctuation rejected";
-                if (!TextRules.IsCaptureDictionaryWord("\"hello\"", false)) return "quotes rejected";
-                if (!TextRules.IsCaptureDictionaryWord("(hello)", false)) return "parentheses rejected";
                 if (!TextRules.IsCaptureDictionaryWord("don't", false)) return "contraction rejected";
                 if (!TextRules.IsCaptureDictionaryWord("well-known", false)) return "hyphen rejected";
-                if (!TextRules.IsCaptureDictionaryWord("rock\u2019n\u2019roll", false))
-                    return "curly apostrophes rejected";
-                if (!TextRules.IsCaptureDictionaryWord("hello!", false)) return "exclamation rejected";
+
+                // Punctuation now routes to the sentence leg instead of being stripped first.
+                if (TextRules.IsCaptureDictionaryWord("hello,", false)) return "trailing comma accepted";
+                if (TextRules.IsCaptureDictionaryWord("hello!", false)) return "exclamation accepted";
+                if (TextRules.IsCaptureDictionaryWord("\"hello\"", false)) return "straight quotes accepted";
+                if (TextRules.IsCaptureDictionaryWord("\u201Chello\u201D", false)) return "curly quotes accepted";
+                if (TextRules.IsCaptureDictionaryWord("(hello)", false)) return "parentheses accepted";
+                if (TextRules.IsCaptureDictionaryWord("rock\u2019n\u2019roll", false))
+                    return "curly apostrophes accepted";
 
                 if (TextRules.IsCaptureDictionaryWord("hello world", false)) return "2 words accepted";
                 if (TextRules.IsCaptureDictionaryWord("the quick brown", false)) return "3 words accepted";
                 if (TextRules.IsCaptureDictionaryWord("hello, world", false)) return "comma-joined words accepted";
+                if (TextRules.IsCaptureDictionaryWord("hello world 2020", false)) return "mixed accepted";
                 if (TextRules.IsCaptureDictionaryWord("", false)) return "empty accepted";
                 if (TextRules.IsCaptureDictionaryWord("   ", false)) return "whitespace accepted";
                 if (TextRules.IsCaptureDictionaryWord("\u4f60\u597d", false)) return "Chinese accepted";
                 if (TextRules.IsCaptureDictionaryWord("123", false)) return "digits accepted";
-                if (TextRules.IsCaptureDictionaryWord("hello world 2020", false)) return "mixed accepted";
 
                 if (TextRules.IsCaptureDictionaryWord("hello", true)) return "forceSentence did not veto a word";
                 return null;
             });
 
-            Case(result, prefix + "/capture_sentence_rule_unchanged", delegate
+            Case(result, prefix + "/capture_classify", delegate
             {
-                // Alt+Q routing still uses the old rule: more than three effective words.
-                if (TextRules.IsSentence("one two three", false)) return "3 words became a sentence";
-                if (!TextRules.IsSentence("one two three four", false)) return "4 words not a sentence";
-                if (!TextRules.IsSentence("one two three, four!", false)) return "punctuated 4 words not a sentence";
+                // One bare English word is the only dictionary case; two words are already a phrase.
+                if (TextRules.Classify("apple", false) != LookupIntent.Word) return "1 word not a word";
+                if (TextRules.Classify("hello world", false) != LookupIntent.Sentence) return "2 words not a sentence";
+                if (TextRules.Classify("the quick brown", false) != LookupIntent.Sentence)
+                    return "3 words not a sentence";
+
+                // Routing happens before key normalization: punctuation routes to the sentence leg.
+                if (TextRules.Classify("hello!", false) != LookupIntent.Sentence) return "hello! not a sentence";
+                if (TextRules.Classify("hello,", false) != LookupIntent.Sentence) return "hello, not a sentence";
+                if (TextRules.Classify("\"hello\"", false) != LookupIntent.Sentence) return "quoted word not a sentence";
+                if (TextRules.Classify("\u201Chello\u201D", false) != LookupIntent.Sentence)
+                    return "curly-quoted word not a sentence";
+                if (TextRules.Classify("rock\u2019n\u2019roll", false) != LookupIntent.Sentence)
+                    return "curly apostrophe not a sentence";
+                if (TextRules.Classify("\u017F", false) != LookupIntent.Sentence) return "long s not a sentence";
+                if (TextRules.Classify("caf\u00E9", false) != LookupIntent.Sentence) return "accented word not a sentence";
+
+                if (TextRules.Classify("don't", false) != LookupIntent.Word) return "straight contraction rejected";
+                if (TextRules.Classify("well-known", false) != LookupIntent.Word) return "hyphenated word rejected";
+
+                if (TextRules.Classify("\u4f60\u597d", false) != LookupIntent.Sentence) return "Chinese not a sentence";
+                if (TextRules.Classify("\u3053\u3093\u306b\u3061\u306f", false) != LookupIntent.Sentence)
+                    return "kana not a sentence";
+                if (TextRules.Classify("123", false) != LookupIntent.Sentence) return "digits not a sentence";
+
+                if (TextRules.Classify(null, false) != LookupIntent.Empty) return "null not empty";
+                if (TextRules.Classify("   ", false) != LookupIntent.Empty) return "whitespace not empty";
+                if (TextRules.Classify(null, true) != LookupIntent.Empty) return "forced null not empty";
+                if (TextRules.Classify(" \t\r\n ", true) != LookupIntent.Empty) return "forced whitespace not empty";
+                if (TextRules.Classify("apple", true) != LookupIntent.Sentence) return "forced word not a sentence";
+                if (TextRules.Classify("hello world", true) != LookupIntent.Sentence)
+                    return "forced phrase not a sentence";
+
+                // Both public predicates are exactly the Classify delegations.
+                return RoutingMismatch("apple", false) ?? RoutingMismatch("hello world", false) ??
+                       RoutingMismatch("hello!", false) ?? RoutingMismatch("\u201Chello\u201D", false) ??
+                       RoutingMismatch("\u4f60\u597d", false) ?? RoutingMismatch("", false) ??
+                       RoutingMismatch("   ", false) ?? RoutingMismatch("apple", true) ??
+                       RoutingMismatch(null, true);
+            });
+
+            Case(result, prefix + "/capture_sentence_route", delegate
+            {
+                // Any two-word phrase is a sentence now, however short.
+                if (!TextRules.IsSentence("one two", false)) return "2 words not a sentence";
+                if (!TextRules.IsSentence("one two three", false)) return "3 words not a sentence";
+                if (!TextRules.IsSentence("one two three, four!", false)) return "punctuated phrase not a sentence";
+                if (!TextRules.IsSentence("hello!", false)) return "punctuated word not a sentence";
+                if (TextRules.IsSentence("one", false)) return "1 word became a sentence";
                 if (!TextRules.IsSentence("hello", true)) return "forceSentence ignored";
                 if (TextRules.IsSentence("", false)) return "empty became a sentence";
-                if (TextRules.IsSentence("hello world", false)) return "2 words became a sentence";
+                if (TextRules.IsSentence("   ", true)) return "whitespace became a sentence";
+                return null;
+            });
+
+            Case(result, prefix + "/capture_auto_lookup", delegate
+            {
+                // Two visible ASCII characters are enough; a single one still needs Enter.
+                if (TextRules.CanAutoLookup("a")) return "1 ASCII char accepted";
+                if (TextRules.CanAutoLookup(" a ")) return "trimmed 1 ASCII char accepted";
+                if (TextRules.CanAutoLookup("1")) return "1 digit accepted";
+                if (!TextRules.CanAutoLookup("ab")) return "2 ASCII chars rejected";
+                if (!TextRules.CanAutoLookup("12")) return "2 digits rejected";
+                if (!TextRules.CanAutoLookup("a.")) return "2 visible chars rejected";
+
+                // One CJK scalar is enough for Han, Kana and Hangul.
+                if (!TextRules.CanAutoLookup("\u4f60")) return "single Han rejected";
+                if (!TextRules.CanAutoLookup("\u9f98")) return "CJK compatibility ideograph rejected";
+                if (!TextRules.CanAutoLookup("\ud840\udc0b")) return "supplementary Han rejected";
+                if (!TextRules.CanAutoLookup("\u3042")) return "hiragana rejected";
+                if (!TextRules.CanAutoLookup("\u30a2")) return "katakana rejected";
+                if (!TextRules.CanAutoLookup("\ud55c")) return "hangul syllable rejected";
+                if (!TextRules.CanAutoLookup("\u1100")) return "hangul jamo rejected";
+
+                // Whitespace, lone surrogates and non-CJK symbols never trigger a lookup.
+                if (TextRules.CanAutoLookup(null)) return "null accepted";
+                if (TextRules.CanAutoLookup("")) return "empty accepted";
+                if (TextRules.CanAutoLookup("   ")) return "whitespace accepted";
+                if (TextRules.CanAutoLookup("\ud800")) return "lone high surrogate accepted";
+                if (TextRules.CanAutoLookup("\udc00")) return "lone low surrogate accepted";
+                if (TextRules.CanAutoLookup("\ud83d\ude00")) return "emoji accepted";
+                return null;
+            });
+
+            RoutedLookupChecks(result, prefix);
+        }
+
+        private static string RoutingMismatch(string text, bool forceSentence)
+        {
+            var intent = TextRules.Classify(text, forceSentence);
+            if (TextRules.IsSentence(text, forceSentence) != (intent == LookupIntent.Sentence))
+                return "IsSentence disagrees with Classify for '" + (text ?? "null") + "'";
+            if (TextRules.IsCaptureDictionaryWord(text, forceSentence) != (intent == LookupIntent.Word))
+                return "IsCaptureDictionaryWord disagrees with Classify for '" + (text ?? "null") + "'";
+            return null;
+        }
+
+        // ---- 3b. routed lookup ---------------------------------------------------------------
+
+        private static void RoutedLookupChecks(BenchResult result, string prefix)
+        {
+            Case(result, prefix + "/routed_word_hit", delegate
+            {
+                var words = new RoutingWordProvider();
+                words.Handler = delegate(string text, CancellationToken ct)
+                {
+                    return Task.FromResult(new LookupResult<WordEntry>
+                    {
+                        Error = ErrorCode.None,
+                        Value = new WordEntry { Word = "apple" },
+                        Source = "word",
+                        NetMs = 12,
+                        DecodeMs = 3
+                    });
+                };
+                var sentences = new RoutingSentenceProvider();
+                var r = FixtureSuite.Sync(RoutedLookup.RunAsync(
+                    new LookupCoordinator(words, sentences, 8), "apple", LookupIntent.Word, false,
+                    CancellationToken.None, true, null));
+
+                if (r.Error != ErrorCode.None) return "error=" + r.Error;
+                if (r.Intent != LookupIntent.Word) return "intent=" + r.Intent;
+                if (r.Word == null || r.Word.Word != "apple") return "word missing";
+                if (r.Translation != null || r.WordFallback) return "word card marked as fallback";
+                if (r.NetMs != 12 || r.DecodeMs != 3) return "timing not carried";
+                if (sentences.Calls.Count != 0) return "sentence leg called on a word hit";
+                return null;
+            });
+
+            Case(result, prefix + "/routed_word_not_found_falls_back", delegate
+            {
+                var words = new RoutingWordProvider();
+                words.Handler = delegate(string text, CancellationToken ct)
+                {
+                    return Task.FromResult(new LookupResult<WordEntry>
+                    {
+                        Error = ErrorCode.NotFound,
+                        Source = "word",
+                        NetMs = 10,
+                        DecodeMs = 2
+                    });
+                };
+                var sentences = new RoutingSentenceProvider();
+                sentences.Handler = delegate(string text, CancellationToken ct)
+                {
+                    return Task.FromResult(new LookupResult<string>
+                    {
+                        Error = ErrorCode.None,
+                        Value = "\u82f9\u679c",
+                        Source = "sentence",
+                        NetMs = 20,
+                        DecodeMs = 4
+                    });
+                };
+                var r = FixtureSuite.Sync(RoutedLookup.RunAsync(
+                    new LookupCoordinator(words, sentences, 8), "apple", LookupIntent.Word, false,
+                    CancellationToken.None, true, null));
+
+                if (r.Error != ErrorCode.None) return "error=" + r.Error;
+                if (r.Intent != LookupIntent.Sentence) return "intent=" + r.Intent;
+                if (!r.WordFallback) return "fallback flag lost";
+                if (r.Word != null) return "word set on fallback";
+                if (r.Translation != "\u82f9\u679c") return "translation='" + r.Translation + "'";
+                if (r.Source != "sentence") return "source=" + r.Source;
+                if (r.NetMs != 30 || r.DecodeMs != 6) return "timing not summed: " + r.NetMs + "/" + r.DecodeMs;
+                if (words.Calls.Count != 1 || sentences.Calls.Count != 1) return "call counts";
+                if (words.Calls[0] != "apple" || sentences.Calls[0] != "apple") return "fallback text changed";
+                return null;
+            });
+
+            Case(result, prefix + "/routed_word_error_no_fallback", delegate
+            {
+                var words = new RoutingWordProvider();
+                words.Handler = delegate(string text, CancellationToken ct)
+                {
+                    return Task.FromResult(new LookupResult<WordEntry>
+                    {
+                        Error = ErrorCode.Parse,
+                        Source = "word",
+                        NetMs = 7,
+                        DecodeMs = 1
+                    });
+                };
+                var sentences = new RoutingSentenceProvider();
+                var r = FixtureSuite.Sync(RoutedLookup.RunAsync(
+                    new LookupCoordinator(words, sentences, 8), "apple", LookupIntent.Word, false,
+                    CancellationToken.None, true, null));
+
+                if (r.Error != ErrorCode.Parse) return "error=" + r.Error;
+                if (r.WordFallback || r.Word != null || r.Translation != null) return "parse failure shaped as success";
+                if (r.NetMs != 7 || r.DecodeMs != 1) return "timing lost";
+                if (sentences.Calls.Count != 0) return "parse failure reached the sentence leg";
+                return null;
+            });
+
+            Case(result, prefix + "/routed_word_superseded", delegate
+            {
+                var words = new RoutingWordProvider();
+                words.Handler = delegate(string text, CancellationToken ct)
+                {
+                    return Task.FromResult(new LookupResult<WordEntry>
+                    {
+                        Error = ErrorCode.NotFound,
+                        Source = "word"
+                    });
+                };
+                var sentences = new RoutingSentenceProvider();
+                var checks = 0;
+                var canceled = false;
+                try
+                {
+                    FixtureSuite.Sync(RoutedLookup.RunAsync(
+                        new LookupCoordinator(words, sentences, 8), "apple", LookupIntent.Word, false,
+                        CancellationToken.None, true, delegate { return ++checks == 1; }));
+                }
+                catch (OperationCanceledException)
+                {
+                    canceled = true;
+                }
+
+                if (!canceled) return "superseded card was not canceled";
+                if (sentences.Calls.Count != 0) return "superseded card started the sentence leg";
+                return null;
+            });
+
+            Case(result, prefix + "/routed_sentence_direct", delegate
+            {
+                var words = new RoutingWordProvider();
+                var sentences = new RoutingSentenceProvider();
+                sentences.Handler = delegate(string text, CancellationToken ct)
+                {
+                    return Task.FromResult(new LookupResult<string>
+                    {
+                        Error = ErrorCode.None,
+                        Value = "  ",
+                        Source = "sentence"
+                    });
+                };
+                var empty = FixtureSuite.Sync(RoutedLookup.RunAsync(
+                    new LookupCoordinator(words, sentences, 8), "hello world", LookupIntent.Sentence, true,
+                    CancellationToken.None, true, null));
+
+                if (empty.Error != ErrorCode.Parse) return "blank translation error=" + empty.Error;
+                if (empty.Intent != LookupIntent.Sentence) return "intent=" + empty.Intent;
+                if (!empty.WordFallback) return "retry fallback flag lost";
+
+                var none = FixtureSuite.Sync(RoutedLookup.RunAsync(
+                    new LookupCoordinator(words, sentences, 8), "x", LookupIntent.Empty, false,
+                    CancellationToken.None, true, null));
+                if (none.Intent != LookupIntent.Empty || none.Error != ErrorCode.None) return "empty intent result";
+                if (words.Calls.Count != 0 || sentences.Calls.Count != 1) return "empty intent reached a provider";
+
+                using (var cts = new CancellationTokenSource())
+                {
+                    cts.Cancel();
+                    var canceled = false;
+                    try
+                    {
+                        FixtureSuite.Sync(RoutedLookup.RunAsync(
+                            new LookupCoordinator(words, sentences, 8), "apple", LookupIntent.Word, false,
+                            cts.Token, true, null));
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        canceled = true;
+                    }
+                    if (!canceled) return "pre-canceled token did not throw";
+                    if (words.Calls.Count != 0) return "pre-canceled lookup reached the provider";
+                }
                 return null;
             });
         }
@@ -770,6 +1036,47 @@ namespace ScreenDict.Bench
                 {
                     Error = ErrorCode.NotFound,
                     Source = "none"
+                });
+            }
+        }
+
+        /// <summary>Word provider whose answer and call order are fully scripted by a check.</summary>
+        private sealed class RoutingWordProvider : ILookupProvider
+        {
+            private readonly List<string> _calls = new List<string>();
+
+            public Func<string, CancellationToken, Task<LookupResult<WordEntry>>> Handler;
+
+            public List<string> Calls { get { return _calls; } }
+
+            public Task<LookupResult<WordEntry>> LookupAsync(string text, CancellationToken ct)
+            {
+                _calls.Add(text ?? "");
+                return Handler(text, ct);
+            }
+        }
+
+        /// <summary>Sentence provider with a scripted TranslateAsync; blocks are not used here.</summary>
+        private sealed class RoutingSentenceProvider : ICaptureSentenceProvider
+        {
+            private readonly List<string> _calls = new List<string>();
+
+            public Func<string, CancellationToken, Task<LookupResult<string>>> Handler;
+
+            public List<string> Calls { get { return _calls; } }
+
+            public Task<LookupResult<string>> TranslateAsync(string text, CancellationToken ct)
+            {
+                _calls.Add(text ?? "");
+                return Handler(text, ct);
+            }
+
+            public Task<LookupResult<TextPair[]>> TranslateToChineseParagraphsAsync(string text, CancellationToken ct)
+            {
+                return Task.FromResult(new LookupResult<TextPair[]>
+                {
+                    Error = ErrorCode.Parse,
+                    Source = "unused"
                 });
             }
         }
