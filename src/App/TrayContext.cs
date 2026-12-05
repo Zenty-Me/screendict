@@ -23,9 +23,6 @@ namespace ScreenDict.App
     /// </summary>
     internal sealed class TrayContext : ApplicationContext
     {
-        private const int HotkeyMainId = 1;
-        private const int HotkeyForceSentenceId = 2;
-
         private readonly object _lazyGate = new object();
         private readonly string _dataDir;
         private readonly AppSettings _settings;
@@ -36,6 +33,8 @@ namespace ScreenDict.App
         private readonly HotkeyWindow _hotkey;
         private readonly MciAudioPlayer _mci;
         private readonly NotifyIcon _tray;
+        private ToolStripMenuItem _captureItem;
+        private ToolStripMenuItem _quickItem;
         private ToolStripMenuItem _dueItem;
         private ToolStripMenuItem _hotkeyItem;
         private ToolStripMenuItem _staleItem;
@@ -43,6 +42,7 @@ namespace ScreenDict.App
         private SelectionForm _selection;
         private PopupForm _popup;
         private ReviewForm _review;
+        private QuickLauncherForm _quickLauncher;
         private LookupCoordinator _coordinator;
         private IOcrService _ocr;
         private IHttpTransport _transport;
@@ -66,7 +66,7 @@ namespace ScreenDict.App
         private bool _settingsReadOnly;
         private bool _ocrUnavailableNotified;
         private bool _shuttingDown;
-        private int _generation;
+        private int _lookupGen;
 
         private FileLookupCache _lookupCache;
         private Icon _extractedIcon;
@@ -98,6 +98,7 @@ namespace ScreenDict.App
             _hotkey = new HotkeyWindow();
             _hotkey.HotkeyPressed += OnHotkeyPressed;
             _hotkey.CancelRequested += OnCancelRequested;
+            _hotkey.GenerationCancelRequested += OnGenerationCancelRequested;
             _hotkey.MciNotified += OnMciNotify;
             _mci = new MciAudioPlayer(_hotkey.Handle);
 
@@ -174,6 +175,7 @@ namespace ScreenDict.App
                 EnsureSelectionForm();
                 EnsurePopupForm();
                 EnsureReviewForm();
+                EnsureQuickLauncher();
             }
             catch (Exception) { }
 
@@ -188,7 +190,7 @@ namespace ScreenDict.App
         {
             if (_shuttingDown) return;
             _shuttingDown = true;
-            _generation++;
+            _lookupGen++;
             try { _shutdownSignal.Set(); }
             catch (Exception) { }
 
@@ -207,6 +209,7 @@ namespace ScreenDict.App
 
             _hotkey.UnregisterAll();
 
+            if (_quickLauncher != null) { try { _quickLauncher.Dispose(); } catch (Exception) { } _quickLauncher = null; }
             if (_review != null) { try { _review.Dispose(); } catch (Exception) { } _review = null; }
             if (_popup != null) { try { _popup.Dispose(); } catch (Exception) { } _popup = null; }
             if (_selection != null) { try { _selection.Dispose(); } catch (Exception) { } _selection = null; }
@@ -278,19 +281,22 @@ namespace ScreenDict.App
             var menu = new ContextMenuStrip();
             menu.Font = new Font("Segoe UI", 9f);
 
-            var lookup = new ToolStripMenuItem("查词");
-            lookup.Click += delegate { BeginSelection(false); };
-            menu.Items.Add(lookup);
+            _captureItem = new ToolStripMenuItem("截屏翻译");
+            _captureItem.Click += delegate { BeginSelection(false); };
+            menu.Items.Add(_captureItem);
 
-            _dueItem = new ToolStripMenuItem("今日到期: 0") { Enabled = false };
+            _quickItem = new ToolStripMenuItem("快捷查词");
+            _quickItem.Click += delegate { OpenQuickLauncher(); };
+            menu.Items.Add(_quickItem);
+            menu.Items.Add(new ToolStripSeparator());
+
+            // Always opens the review window, so the vocabulary tab stays reachable at 0 due.
+            _dueItem = new ToolStripMenuItem("今日复习 / 词库");
+            _dueItem.Click += delegate { ShowReview(); };
             menu.Items.Add(_dueItem);
             menu.Items.Add(new ToolStripSeparator());
 
-            var review = new ToolStripMenuItem("开始复习");
-            review.Click += delegate { ShowReview(); };
-            menu.Items.Add(review);
-
-            _hotkeyItem = new ToolStripMenuItem("修改快捷键…");
+            _hotkeyItem = new ToolStripMenuItem("快捷键设置…");
             _hotkeyItem.Click += delegate { EditHotkey(); };
             menu.Items.Add(_hotkeyItem);
 
@@ -322,7 +328,12 @@ namespace ScreenDict.App
 
         private void UpdateHotkeyCaption()
         {
-            if (_hotkeyItem != null) _hotkeyItem.Text = "修改快捷键…  (" + DescribeHotkey(_settings.HotkeyModifiers, _settings.HotkeyVk) + ")";
+            var capture = new HotkeyChord(_settings.HotkeyModifiers, _settings.HotkeyVk);
+            var quick = new HotkeyChord(_settings.QuickHotkeyModifiers, _settings.QuickHotkeyVk);
+            if (_captureItem != null) _captureItem.Text = "截屏翻译 (" + capture.Format() + ")";
+            if (_quickItem != null) _quickItem.Text = "快捷查词 (" + quick.Format() + ")";
+            if (_hotkeyItem != null)
+                _hotkeyItem.Text = "快捷键设置…  (" + capture.Format() + " / " + quick.Format() + ")";
         }
 
         /// <summary>Tray toggle for the stale fallback: persists at once, applies to the next lookup.</summary>
@@ -344,71 +355,101 @@ namespace ScreenDict.App
         {
             _hotkey.UnregisterAll();
 
-            int modifiers = _settings.HotkeyModifiers;
-            int virtualKey = _settings.HotkeyVk;
+            var capture = new HotkeyChord(_settings.HotkeyModifiers, _settings.HotkeyVk);
+            var quick = new HotkeyChord(_settings.QuickHotkeyModifiers, _settings.QuickHotkeyVk);
+            if (!capture.IsValid) capture = new HotkeyChord(HotkeyWindow.ModAlt, (int)Keys.Z);
+            if (!quick.IsValid) quick = new HotkeyChord(HotkeyWindow.ModAlt, (int)Keys.Q);
 
-            _mainHotkeyRegistered = _hotkey.TryRegister(HotkeyMainId, modifiers, virtualKey);
-            if (!_mainHotkeyRegistered)
+            int error;
+            _mainHotkeyRegistered = _hotkey.TryRegisterLogical(HotkeyWindow.LogicalCapture, capture, out error);
+            if (!_mainHotkeyRegistered) ShowHotkeyFailure("截屏翻译", capture, error);
+
+            // Secondary chord = capture + Shift, used as "force sentence translation".
+            if ((capture.Modifiers & HotkeyWindow.ModShift) == 0)
             {
-                int error = _hotkey.LastError;
-                if (error == HotkeyWindow.ErrorHotkeyTaken)
-                    ShowBalloon("热键已被占用，请在托盘菜单中更换快捷键。");
-                else
-                    ShowBalloon("热键注册失败（错误码 " + error.ToString(CultureInfo.InvariantCulture) + "）。");
+                HotkeyChord derived = capture.WithShift();
+                if (!_hotkey.TryRegisterLogical(HotkeyWindow.LogicalForceSentence, derived, out error))
+                    ShowHotkeyFailure("强制整句", derived, error);
             }
 
-            // Secondary chord = main chord + Shift, used as "force sentence translation".
-            if ((modifiers & HotkeyWindow.ModShift) == 0)
-                _hotkey.TryRegister(HotkeyForceSentenceId, modifiers | HotkeyWindow.ModShift, virtualKey);
+            if (!_hotkey.TryRegisterLogical(HotkeyWindow.LogicalQuick, quick, out error))
+                ShowHotkeyFailure("快捷查词", quick, error);
+        }
+
+        private void ShowHotkeyFailure(string label, HotkeyChord chord, int error)
+        {
+            if (error == HotkeyWindow.ErrorHotkeyTaken)
+            {
+                ShowBalloon(label + "快捷键 " + chord.Format() + " 已被其他程序占用，请在托盘菜单「快捷键设置…」中更换。");
+                return;
+            }
+            ShowBalloon(label + "快捷键 " + chord.Format() + " 注册失败（错误码 "
+                + error.ToString(CultureInfo.InvariantCulture) + "），请在托盘菜单「快捷键设置…」中更换。");
         }
 
         private void EditHotkey()
         {
-            using (var dialog = new HotkeyDialog(_settings.HotkeyModifiers, _settings.HotkeyVk))
+            var capture = new HotkeyChord(_settings.HotkeyModifiers, _settings.HotkeyVk);
+            var quick = new HotkeyChord(_settings.QuickHotkeyModifiers, _settings.QuickHotkeyVk);
+            using (var dialog = new HotkeyDialog(capture, quick, ApplyHotkeysAsync, _hotkey))
             {
-                if (dialog.ShowDialog() != DialogResult.OK) return;
-                ApplyHotkey(dialog.Modifiers, dialog.VirtualKey);
+                try { dialog.ShowDialog(); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
             }
         }
 
-        private void ApplyHotkey(int modifiers, int virtualKey)
+        /// <summary>
+        /// Transactional apply for the dialog: stage on the hotkey window, persist, then commit; any
+        /// failure discards the staged registrations and leaves both hotkeys and settings untouched.
+        /// </summary>
+        private async Task<HotkeyApplyResult> ApplyHotkeysAsync(HotkeyChord capture, HotkeyChord quick)
         {
-            if (modifiers == 0 || virtualKey == 0) return;
-            if (modifiers == _settings.HotkeyModifiers && virtualKey == _settings.HotkeyVk) return;
+            HotkeyApplyResult staged = _hotkey.TryStage(capture, quick);
+            if (staged == null || !staged.Applied)
+                return staged ?? HotkeyApplyResult.Fail("快捷键注册失败，请重试。");
 
-            int oldModifiers = _settings.HotkeyModifiers;
-            int oldVirtualKey = _settings.HotkeyVk;
-
-            _hotkey.UnregisterAll();
-            _settings.HotkeyModifiers = modifiers;
-            _settings.HotkeyVk = virtualKey;
-
-            if (!_hotkey.TryRegister(HotkeyMainId, modifiers, virtualKey))
+            if (_settingsReadOnly)
             {
-                int error = _hotkey.LastError;
-                _hotkey.UnregisterAll();
-                _settings.HotkeyModifiers = oldModifiers;
-                _settings.HotkeyVk = oldVirtualKey;
-                RegisterHotkeys();
-                ShowBalloon(error == HotkeyWindow.ErrorHotkeyTaken
-                    ? "该快捷键已被其他程序占用，已保留原快捷键。"
-                    : "快捷键注册失败（错误码 " + error.ToString(CultureInfo.InvariantCulture) + "），已保留原快捷键。");
-                return;
+                _hotkey.DiscardStaged();
+                return HotkeyApplyResult.Fail("设置文件为只读，无法保存快捷键，已保留原快捷键。");
             }
 
-            if ((modifiers & HotkeyWindow.ModShift) == 0)
-                _hotkey.TryRegister(HotkeyForceSentenceId, modifiers | HotkeyWindow.ModShift, virtualKey);
+            int oldCaptureModifiers = _settings.HotkeyModifiers;
+            int oldCaptureKey = _settings.HotkeyVk;
+            int oldQuickModifiers = _settings.QuickHotkeyModifiers;
+            int oldQuickKey = _settings.QuickHotkeyVk;
+            _settings.HotkeyModifiers = capture.Modifiers;
+            _settings.HotkeyVk = capture.VirtualKey;
+            _settings.QuickHotkeyModifiers = quick.Modifiers;
+            _settings.QuickHotkeyVk = quick.VirtualKey;
 
-            _mainHotkeyRegistered = true;
+            var saved = new TaskCompletionSource<Exception>();
+            _storage.Post(delegate
+            {
+                Exception failure = null;
+                try { _settingsFile.Save(_settings); }
+                catch (Exception ex) { failure = ex; }
+                saved.TrySetResult(failure);
+            });
+
+            Exception saveError;
+            try { saveError = await saved.Task; }
+            catch (Exception ex) { saveError = ex; }
+
+            if (saveError != null)
+            {
+                _settings.HotkeyModifiers = oldCaptureModifiers;
+                _settings.HotkeyVk = oldCaptureKey;
+                _settings.QuickHotkeyModifiers = oldQuickModifiers;
+                _settings.QuickHotkeyVk = oldQuickKey;
+                _hotkey.DiscardStaged();
+                return HotkeyApplyResult.Fail("快捷键设置保存失败：" + saveError.Message + "；已恢复原快捷键。");
+            }
+
+            _hotkey.CommitStaged();
             UpdateHotkeyCaption();
-            if (!_settingsReadOnly)
-            {
-                _storage.Post(delegate
-                {
-                    try { _settingsFile.Save(_settings); }
-                    catch (Exception) { }
-                });
-            }
+            // The staged warning (derived Shift chord taken) must reach the dialog.
+            return HotkeyApplyResult.Ok(staged.Warning ?? "");
         }
 
         private void RefreshDue()
@@ -417,7 +458,7 @@ namespace ScreenDict.App
             try { due = _store.CountDue(DateTime.Now); }
             catch (Exception) { }
 
-            if (_dueItem != null) _dueItem.Text = "今日到期: " + due.ToString(CultureInfo.InvariantCulture);
+            if (_dueItem != null) _dueItem.Text = "今日复习 / 词库 (" + due.ToString(CultureInfo.InvariantCulture) + ")";
             if (_tray != null)
             {
                 string text = "ScreenDict · 到期 " + due.ToString(CultureInfo.InvariantCulture);
@@ -438,13 +479,98 @@ namespace ScreenDict.App
         private void OnHotkeyPressed(int id)
         {
             if (_shuttingDown) return;
-            BeginSelection(id == HotkeyForceSentenceId);
+            switch (id)
+            {
+                case HotkeyWindow.LogicalQuick:
+                    OpenQuickLauncher();
+                    return;
+                case HotkeyWindow.LogicalForceSentence:
+                    BeginSelection(true);
+                    return;
+                default:
+                    BeginSelection(false);
+                    return;
+            }
+        }
+
+        /// <summary>Quick look-up box: samples the foreign source window and physical cursor, then opens the launcher.</summary>
+        private void OpenQuickLauncher()
+        {
+            // A capture overlay or stale card is abandoned: the launcher owns the next round. The
+            // overlay is closed before its frame is released, exactly like a hotkey replacement.
+            try { if (_selection != null && _selection.IsSelecting) _selection.CancelSelection(); }
+            catch (Exception) { }
+            ReleaseFrame();
+            try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
+            catch (Exception) { }
+
+            IntPtr sourceWindow = PopupNative.GetForegroundWindow();
+            if (sourceWindow == IntPtr.Zero) sourceWindow = NativeMethods.GetForegroundWindow();
+            if (IsOwnWindow(sourceWindow)) sourceWindow = IntPtr.Zero;
+            Point cursorPhysical = Cursor.Position;
+
+            try { EnsureQuickLauncher().ShowFor(sourceWindow, cursorPhysical); }
+            catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+        }
+
+        /// <summary>Launcher handed over trimmed text: starts a lookup generation of its own.</summary>
+        private void OnQuickSubmitted(string text, bool forceSentence, Rectangle launcherBounds, IntPtr sourceWindow)
+        {
+            if (_shuttingDown) return;
+            string query = (text ?? "").Trim();
+            if (query.Length == 0) return;
+
+            _lookupGen++;
+            int generation = _lookupGen;
+            CancelActiveLookup();
+            ReleaseFrame();
+
+            var cts = new CancellationTokenSource();
+            _activeCts = cts;
+
+            PopupForm popup = EnsurePopupForm();
+            popup.BeginLookup(generation, launcherBounds, sourceWindow);
+            popup.ShowLoading(launcherBounds, sourceWindow);
+            _loadingGeneration = generation;
+            // Esc cancels this generation only while the source window still owns the foreground.
+            _hotkey.ArmCancel(sourceWindow, generation);
+
+            QuickLookup(generation, query, forceSentence, launcherBounds, sourceWindow, cts);
+        }
+
+        private async void QuickLookup(int generation, string text, bool forceSentence, Rectangle anchor,
+            IntPtr sourceWindow, CancellationTokenSource cts)
+        {
+            try
+            {
+                // Same coordinator pipeline as the OCR path; the launcher text needs no OCR.
+                bool isSentence = TextRules.IsSentence(text, forceSentence);
+                await RunLookupAsync(generation, text, isSentence, anchor, sourceWindow, 0, 0,
+                    Stopwatch.GetTimestamp(), cts.Token, true);
+            }
+            catch (Exception ex)
+            {
+                _pending = null;
+                // A round that dies outside the pipeline must not leave the pre-show Esc hook armed.
+                if (generation == _lookupGen) _hotkey.DisarmCancel();
+                CrashLog.Write(_dataDir, ex);
+            }
+        }
+
+        /// <summary>Esc-scoped cancel: dismisses the matching loading placeholder and supersedes the generation.</summary>
+        private void OnGenerationCancelRequested(int generation)
+        {
+            if (_shuttingDown || generation != _lookupGen) return;
+            _lookupGen++;
+            CancelActiveLookup();
+            try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
+            catch (Exception) { }
         }
 
         private void OnCancelRequested()
         {
             if (_shuttingDown) return;
-            _generation++;
+            _lookupGen++;
             CancelActiveLookup();
             try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
             catch (Exception) { }
@@ -452,13 +578,17 @@ namespace ScreenDict.App
 
         private void BeginSelection(bool forceSentence)
         {
+            // The quick launcher owns the foreground while visible; a capture round replaces it.
+            try { if (_quickLauncher != null) _quickLauncher.DismissSilently(); }
+            catch (Exception) { }
+
             // Item 8: capture timing starts at hotkey handling, not at the screen grab.
             long captureStart = Stopwatch.GetTimestamp();
             // Item 6: remember which window the user was looking at before our overlay covers it.
             SampleSourceWindow();
 
-            _generation++;
-            int gen = _generation;
+            _lookupGen++;
+            int gen = _lookupGen;
             // Item 5: an in-flight request for the same word must survive, so the old generation is
             // only superseded here; the coordinator is asked to cancel it once OCR has a key.
             SupersedeActiveLookup();
@@ -468,7 +598,7 @@ namespace ScreenDict.App
             {
                 if (_selection != null && _selection.IsSelecting)
                 {
-                    // Item 4: cancelling the old overlay must not bump _generation and abort this round.
+                    // Item 4: cancelling the old overlay must not bump _lookupGen and abort this round.
                     _replacingSelection = true;
                     try { _selection.CancelSelection(); }
                     finally { _replacingSelection = false; }
@@ -484,7 +614,7 @@ namespace ScreenDict.App
             if (hadOverlay)
             {
                 Application.DoEvents();
-                if (_shuttingDown || gen != _generation) return;
+                if (_shuttingDown || gen != _lookupGen) return;
             }
 
             ScreenFrame frame;
@@ -537,6 +667,7 @@ namespace ScreenDict.App
             if (_selection != null && _selection.Handle == handle) return true;
             if (_popup != null && _popup.Handle == handle) return true;
             if (_review != null && _review.Handle == handle) return true;
+            if (_quickLauncher != null && _quickLauncher.Handle == handle) return true;
             if (_hotkey != null && _hotkey.Handle == handle) return true;
             return false;
         }
@@ -545,7 +676,7 @@ namespace ScreenDict.App
         {
             if (_shuttingDown) return;
             if (_replacingSelection) return; // the new round owns this cancellation
-            _generation++;
+            _lookupGen++;
             ReleaseFrame();
             CancelActiveLookup();
         }
@@ -554,7 +685,7 @@ namespace ScreenDict.App
         {
             if (_shuttingDown || e == null) return;
 
-            int generation = _generation;
+            int generation = _lookupGen;
             ScreenFrame frame = _frame;
             _frame = null;
             if (frame == null) return;
@@ -569,7 +700,7 @@ namespace ScreenDict.App
 
             var cts = new CancellationTokenSource();
             _activeCts = cts;
-            _hotkey.ArmCancel();
+            _hotkey.ArmCancel(_selectionSourceWindow, generation);
             RunPipeline(generation, crop, cts, captureMs, e.ConfirmTimestamp, e.ForceSentence, e.PhysicalRect,
                 _selectionSourceWindow);
         }
@@ -605,7 +736,7 @@ namespace ScreenDict.App
             }
             catch (OperationCanceledException)
             {
-                if (generation == _generation) CancelSupersededLookups(true);
+                if (generation == _lookupGen) CancelSupersededLookups(true);
                 DropResult(generation);
                 return;
             }
@@ -617,7 +748,7 @@ namespace ScreenDict.App
                 catch (Exception) { }
             }
 
-            if (generation != _generation || ct.IsCancellationRequested) { DropResult(generation); return; }
+            if (generation != _lookupGen || ct.IsCancellationRequested) { DropResult(generation); return; }
             if (ocr == null) ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable };
 
             string rawText = ocr.Value ?? "";
@@ -725,7 +856,7 @@ namespace ScreenDict.App
             catch (Exception) { error = ErrorCode.Network; }
 
             // Stale generation: drop result and error alike.
-            if (generation != _generation || ct.IsCancellationRequested) { DropResult(generation); return; }
+            if (generation != _lookupGen || ct.IsCancellationRequested) { DropResult(generation); return; }
 
             if (error == ErrorCode.None)
             {
@@ -771,7 +902,7 @@ namespace ScreenDict.App
 
             _hotkey.Post(delegate
             {
-                if (_shuttingDown || generation != _generation || ct.IsCancellationRequested) return;
+                if (_shuttingDown || generation != _lookupGen || ct.IsCancellationRequested) return;
                 if (generation == _settledGeneration) return; // card already on screen or pending
 
                 // The user switched to another window meanwhile. The popup would silently hide
@@ -779,13 +910,18 @@ namespace ScreenDict.App
                 // came back to the source window. Kill the round here instead.
                 if (!IsSourceForeground(sourceWindow))
                 {
-                    _generation++;
+                    _lookupGen++;
                     CancelActiveLookup();
                     return;
                 }
 
                 _loadingGeneration = generation;
-                try { EnsurePopupForm().ShowLoading(anchor, sourceWindow); }
+                try
+                {
+                    PopupForm popup = EnsurePopupForm();
+                    popup.BeginLookup(generation, anchor, sourceWindow);
+                    popup.ShowLoading(anchor, sourceWindow);
+                }
                 catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
             });
         }
@@ -807,7 +943,7 @@ namespace ScreenDict.App
         // A round that ends without a card must not leave the pre-show Esc hook installed.
         private void DropResult(int generation)
         {
-            if (generation != _generation) return;
+            if (generation != _lookupGen) return;
             _settledGeneration = generation;
             _loadingGeneration = -1;
             _hotkey.DisarmCancel();
@@ -818,6 +954,8 @@ namespace ScreenDict.App
             IntPtr sourceWindow)
         {
             PopupForm popup = EnsurePopupForm();
+            // Every card of this round anchors at the selection / launcher bounds of its own generation.
+            popup.BeginLookup(generation, anchor, sourceWindow);
 
             _hotkey.DisarmCancel();
             _settledGeneration = generation;
@@ -884,14 +1022,14 @@ namespace ScreenDict.App
             try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
             catch (Exception) { }
 
-            _generation++;
-            int generation = _generation;
+            _lookupGen++;
+            int generation = _lookupGen;
             CancelActiveLookup();
             ReleaseFrame();
 
             var cts = new CancellationTokenSource();
             _activeCts = cts;
-            _hotkey.ArmCancel();
+            _hotkey.ArmCancel(retry.SourceWindow, generation);
             RetryLookup(generation, retry, cts);
         }
 
@@ -917,7 +1055,7 @@ namespace ScreenDict.App
             PendingPaint pending = _pending;
             _pending = null;
             if (pending == null) return;
-            if (pending.Generation != _generation) return;
+            if (pending.Generation != _lookupGen) return;
 
             TimingRecord record = pending.Record;
             record.Render = TimingLog.ElapsedMs(pending.RenderStart, paintedTimestamp);
@@ -930,11 +1068,11 @@ namespace ScreenDict.App
         private void OnPopupDismissed(object sender, EventArgs e)
         {
             _pending = null;
-            if (_loadingGeneration != _generation) return;
+            if (_loadingGeneration != _lookupGen) return;
             // The placeholder was closed (Esc, click away or source window lost): the late result
             // must not reopen the popup.
             _loadingGeneration = -1;
-            _generation++;
+            _lookupGen++;
             CancelActiveLookup();
         }
 
@@ -954,7 +1092,7 @@ namespace ScreenDict.App
             string key = TextRules.NormalizeWordKey(entry.Word);
             if (string.IsNullOrEmpty(key)) key = entry.Word;
             // A receipt that arrives after another lookup must not paint that newer card.
-            int savedGeneration = _generation;
+            int savedGeneration = _lookupGen;
             string savedKey = key;
 
             var item = new VocabItem
@@ -993,7 +1131,7 @@ namespace ScreenDict.App
         private bool IsPopupShowingWord(string key, int generation)
         {
             PopupForm current = _popup;
-            if (current == null || !current.Visible || generation != _generation) return false;
+            if (current == null || !current.Visible || generation != _lookupGen) return false;
             if (string.IsNullOrEmpty(key)) return false;
             WordEntry word = current.CurrentWord;
             if (word == null) return false;
@@ -1005,7 +1143,7 @@ namespace ScreenDict.App
             WordEntry entry = _popup != null ? _popup.CurrentWord : null;
             if (entry == null) return;
             // Bind the status to the card that asked for the audio.
-            PlayAudio(entry.Word, false, _generation);
+            PlayAudio(entry.Word, false, _lookupGen);
         }
 
         private void OnReviewAudioRequested(object sender, string word)
@@ -1096,22 +1234,33 @@ namespace ScreenDict.App
                 return;
             }
 
+            // The vocabulary tab must be reachable even on a day with nothing due, so the session
+            // always opens and carries every saved word as well.
             VocabItem[] due;
+            VocabItem[] all;
             int newUsed;
             int reviewUsed;
             try
             {
                 due = _store.Due(DateTime.Now, 200);
+                all = _store.All();
                 _store.GetDailyUsed(DateTime.Now, out newUsed, out reviewUsed);
             }
             catch (Exception)
             {
                 due = new VocabItem[0];
+                all = new VocabItem[0];
                 newUsed = 0;
                 reviewUsed = 0;
             }
 
-            try { form.ShowSession(due, newUsed, _settings.DailyNewLimit, reviewUsed, _settings.DailyReviewLimit); }
+            var usage = new DailyUsage(DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                newUsed, reviewUsed);
+            try
+            {
+                form.ShowSession(due, all, usage, _settings.DailyNewLimit, _settings.DailyReviewLimit,
+                    _settings.ReviewAutoAudio, ReviewSchedule.Preview);
+            }
             catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
         }
 
@@ -1121,34 +1270,132 @@ namespace ScreenDict.App
 
             if (_vocabReadOnly)
             {
-                if (_review != null) _review.OnGradePersisted(false, "词库文件损坏，只读模式无法保存。");
+                PostGradeResult(null, "词库文件损坏，只读模式无法保存。");
                 return;
             }
 
             string word = e.Word;
             int quality = e.Quality;
-            DateTime timestamp = e.Timestamp;
+            bool countQuota = e.CountQuota;
 
             _storage.Post(delegate
             {
-                try
-                {
-                    _store.GradeAndSave(word, quality, timestamp);
-                    _hotkey.Post(delegate
-                    {
-                        if (_shuttingDown) return;
-                        if (_review != null) _review.OnGradePersisted(true);
-                        RefreshDue();
-                    });
-                }
-                catch (Exception ex)
-                {
-                    string message = ex.Message;
-                    _hotkey.Post(delegate
-                    {
-                        if (_review != null) _review.OnGradePersisted(false, message);
-                    });
-                }
+                GradeReceipt receipt = null;
+                string error = null;
+                try { receipt = _store.GradeAndSave(word, quality, DateTime.Now, countQuota); }
+                catch (Exception ex) { error = ex.Message; }
+                PostGradeResult(receipt, error);
+            });
+        }
+
+        private void PostGradeResult(GradeReceipt receipt, string error)
+        {
+            _hotkey.Post(delegate
+            {
+                if (_shuttingDown) return;
+                ReviewForm form = _review;
+                if (form == null || form.IsDisposed) return;
+                try { form.OnGradePersisted(receipt, error); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+                RefreshDue();
+            });
+        }
+
+        private void OnUndoRequested(GradeSnapshot snapshot)
+        {
+            if (_shuttingDown || snapshot == null) return;
+
+            if (_vocabReadOnly)
+            {
+                PostUndoResult(false, "词库文件损坏，只读模式无法保存。");
+                return;
+            }
+
+            _storage.Post(delegate
+            {
+                bool ok = false;
+                string error = null;
+                try { _store.RestoreSnapshot(snapshot); ok = true; }
+                catch (Exception ex) { error = ex.Message; }
+                PostUndoResult(ok, error);
+            });
+        }
+
+        private void PostUndoResult(bool ok, string error)
+        {
+            _hotkey.Post(delegate
+            {
+                if (_shuttingDown) return;
+                ReviewForm form = _review;
+                if (form == null || form.IsDisposed) return;
+                try { form.OnUndoPersisted(ok, error); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+                RefreshDue();
+            });
+        }
+
+        private void OnDeleteRequested(string word)
+        {
+            if (_shuttingDown || string.IsNullOrEmpty(word)) return;
+
+            if (_vocabReadOnly)
+            {
+                PostDeleteResult(word, false, "词库文件损坏，只读模式无法保存。");
+                return;
+            }
+
+            _storage.Post(delegate
+            {
+                bool ok = false;
+                string error = null;
+                try { ok = _store.DeleteAndSave(word); }
+                catch (Exception ex) { error = ex.Message; }
+                PostDeleteResult(word, ok, error);
+            });
+        }
+
+        private void PostDeleteResult(string word, bool ok, string error)
+        {
+            _hotkey.Post(delegate
+            {
+                if (_shuttingDown) return;
+                ReviewForm form = _review;
+                if (form == null || form.IsDisposed) return;
+                try { form.OnDeletePersisted(word, ok, error); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+                RefreshDue();
+            });
+        }
+
+        private void OnReviewAutoAudioChanged(bool enabled)
+        {
+            if (_shuttingDown) return;
+            _settings.ReviewAutoAudio = enabled;
+            if (_settingsReadOnly)
+            {
+                PostAudioSettingResult(false, "设置文件为只读，发音偏好未保存。");
+                return;
+            }
+
+            _storage.Post(delegate
+            {
+                bool ok = true;
+                string error = null;
+                try { _settingsFile.Save(_settings); }
+                catch (Exception ex) { ok = false; error = ex.Message; }
+                PostAudioSettingResult(ok, error);
+            });
+        }
+
+        private void PostAudioSettingResult(bool ok, string error)
+        {
+            _hotkey.Post(delegate
+            {
+                if (_shuttingDown) return;
+                ReviewForm form = _review;
+                if (form == null || form.IsDisposed) return;
+                try { form.OnAudioSettingPersisted(ok, error); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
             });
         }
 
@@ -1191,6 +1438,22 @@ namespace ScreenDict.App
             }
         }
 
+        private QuickLauncherForm EnsureQuickLauncher()
+        {
+            QuickLauncherForm form = _quickLauncher;
+            if (form != null) return form;
+            lock (_lazyGate)
+            {
+                if (_quickLauncher == null)
+                {
+                    var created = new QuickLauncherForm();
+                    created.Submitted += OnQuickSubmitted;
+                    _quickLauncher = created;
+                }
+                return _quickLauncher;
+            }
+        }
+
         private ReviewForm EnsureReviewForm()
         {
             ReviewForm form = _review;
@@ -1202,6 +1465,9 @@ namespace ScreenDict.App
                     var created = new ReviewForm();
                     created.GradeSubmitted += OnGradeSubmitted;
                     created.AudioRequested += OnReviewAudioRequested;
+                    created.UndoRequested += OnUndoRequested;
+                    created.DeleteRequested += OnDeleteRequested;
+                    created.AutoAudioChanged += OnReviewAutoAudioChanged;
                     _review = created;
                 }
                 return _review;
@@ -1341,17 +1607,6 @@ namespace ScreenDict.App
             if (frame == null) return;
             try { frame.Dispose(); }
             catch (Exception) { }
-        }
-
-        private static string DescribeHotkey(int modifiers, int virtualKey)
-        {
-            var text = new System.Text.StringBuilder();
-            if ((modifiers & HotkeyWindow.ModControl) != 0) text.Append("Ctrl+");
-            if ((modifiers & HotkeyWindow.ModAlt) != 0) text.Append("Alt+");
-            if ((modifiers & HotkeyWindow.ModShift) != 0) text.Append("Shift+");
-            if ((modifiers & 8) != 0) text.Append("Win+");
-            text.Append(((Keys)virtualKey).ToString());
-            return text.ToString();
         }
 
         /// <summary>Only failures that a second attempt can plausibly fix offer the retry button.</summary>
