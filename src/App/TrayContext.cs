@@ -366,15 +366,30 @@ namespace ScreenDict.App
             if (!_mainHotkeyRegistered) ShowHotkeyFailure("截屏翻译", capture, error);
 
             // Secondary chord = capture + Shift, used as "force sentence translation".
+            bool forceSentenceRegistered = false;
             if ((capture.Modifiers & HotkeyWindow.ModShift) == 0)
             {
                 HotkeyChord derived = capture.WithShift();
-                if (!_hotkey.TryRegisterLogical(HotkeyWindow.LogicalForceSentence, derived, out error))
-                    ShowHotkeyFailure("强制整句", derived, error);
+                forceSentenceRegistered = _hotkey.TryRegisterLogical(HotkeyWindow.LogicalForceSentence, derived, out error);
+                if (!forceSentenceRegistered) ShowHotkeyFailure("强制整句", derived, error);
             }
 
             if (!_hotkey.TryRegisterLogical(HotkeyWindow.LogicalQuick, quick, out error))
-                ShowHotkeyFailure("快捷查词", quick, error);
+            {
+                // 1409 also comes back when our own capture chord already owns this chord (e.g. an
+                // upgraded user whose capture was Alt+Q, now the default quick hotkey).
+                string internalRole = null;
+                if (error == HotkeyWindow.ErrorHotkeyTaken)
+                {
+                    if (_mainHotkeyRegistered && quick.Equals(capture)) internalRole = "截屏";
+                    else if (forceSentenceRegistered && quick.Equals(capture.WithShift())) internalRole = "强制整句";
+                }
+                if (internalRole != null)
+                    ShowBalloon("快捷查词快捷键 " + quick.Format() + " 与" + internalRole
+                        + "快捷键冲突，已暂停快捷查词，请在托盘菜单「快捷键设置…」中修改。");
+                else
+                    ShowHotkeyFailure("快捷查词", quick, error);
+            }
         }
 
         private void ShowHotkeyFailure(string label, HotkeyChord chord, int error)
