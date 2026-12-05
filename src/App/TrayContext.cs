@@ -64,6 +64,7 @@ namespace ScreenDict.App
 
         private bool _vocabReadOnly;
         private bool _settingsReadOnly;
+        private bool _reviewOpenPending;
         private bool _ocrUnavailableNotified;
         private bool _shuttingDown;
         private int _lookupGen;
@@ -501,12 +502,22 @@ namespace ScreenDict.App
             try { if (_selection != null && _selection.IsSelecting) _selection.CancelSelection(); }
             catch (Exception) { }
             ReleaseFrame();
+
+            // A slow lookup of the previous round is abandoned too: Dismiss() raises no Dismissed
+            // event, so its generation would otherwise keep running and pop back up over the
+            // launcher while the user types, or after the launcher was cancelled.
+            _lookupGen++;
+            CancelActiveLookup();
+            _loadingGeneration = -1;
+            try { _hotkey.DisarmCancel(); }
+            catch (Exception) { }
+
             try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
             catch (Exception) { }
 
             IntPtr sourceWindow = PopupNative.GetForegroundWindow();
             if (sourceWindow == IntPtr.Zero) sourceWindow = NativeMethods.GetForegroundWindow();
-            if (IsOwnWindow(sourceWindow)) sourceWindow = IntPtr.Zero;
+            if (IsOverlayWindow(sourceWindow)) sourceWindow = IntPtr.Zero;
             Point cursorPhysical = Cursor.Position;
 
             try { EnsureQuickLauncher().ShowFor(sourceWindow, cursorPhysical); }
@@ -655,18 +666,18 @@ namespace ScreenDict.App
         {
             IntPtr foreground = NativeMethods.GetForegroundWindow();
             if (foreground == IntPtr.Zero) { _selectionSourceWindow = IntPtr.Zero; return; }
-            if (!IsOwnWindow(foreground)) { _selectionSourceWindow = foreground; return; }
-            // Our overlay and popup never own the foreground; only the review window can. A previous
-            // round's window is stale by then, so no source check applies (0 = unchecked).
+            // The review window is a normal interactive window and stays a valid source; only the
+            // transient overlays below must never become one.
+            if (!IsOverlayWindow(foreground)) { _selectionSourceWindow = foreground; return; }
+            // A previous round's window is stale by then, so no source check applies (0 = unchecked).
             if (_popup == null || _popup.Handle != foreground) _selectionSourceWindow = IntPtr.Zero;
         }
 
-        private bool IsOwnWindow(IntPtr handle)
+        private bool IsOverlayWindow(IntPtr handle)
         {
             if (handle == IntPtr.Zero) return false;
             if (_selection != null && _selection.Handle == handle) return true;
             if (_popup != null && _popup.Handle == handle) return true;
-            if (_review != null && _review.Handle == handle) return true;
             if (_quickLauncher != null && _quickLauncher.Handle == handle) return true;
             if (_hotkey != null && _hotkey.Handle == handle) return true;
             return false;
@@ -955,7 +966,9 @@ namespace ScreenDict.App
         {
             PopupForm popup = EnsurePopupForm();
             // Every card of this round anchors at the selection / launcher bounds of its own generation.
-            popup.BeginLookup(generation, anchor, sourceWindow);
+            // A loading card of this same generation already began it; beginning it again would reset
+            // the position the user dragged the card to mid-round.
+            if (_loadingGeneration != generation) popup.BeginLookup(generation, anchor, sourceWindow);
 
             _hotkey.DisarmCancel();
             _settledGeneration = generation;
@@ -1016,6 +1029,13 @@ namespace ScreenDict.App
             RetryContext retry = _retry;
             _retry = null;
             if (retry == null || string.IsNullOrEmpty(retry.Text)) return;
+
+            // The popup is WS_EX_NOACTIVATE, so the foreground is the user's current window, not the
+            // one the failed round was bound to. Rebind the retry to it, otherwise the 120 ms
+            // foreground check in StartLoadingHint silently cancels this explicit attempt.
+            IntPtr foreground = PopupNative.GetForegroundWindow();
+            if (foreground == IntPtr.Zero) foreground = NativeMethods.GetForegroundWindow();
+            if (foreground != IntPtr.Zero && !IsOverlayWindow(foreground)) retry.SourceWindow = foreground;
 
             // Clear the old error card silently (no Dismissed event), so nothing can abort the
             // retry generation that is about to start; the loading hint or the new card replaces it.
@@ -1225,43 +1245,66 @@ namespace ScreenDict.App
         private void ShowReview()
         {
             if (_shuttingDown) return;
+            if (_reviewOpenPending) return;
 
-            ReviewForm form = EnsureReviewForm();
-            if (form.Visible)
+            ReviewForm form = _review;
+            if (form != null && form.Visible)
             {
                 try { form.Activate(); }
                 catch (Exception) { }
                 return;
             }
 
-            // The vocabulary tab must be reachable even on a day with nothing due, so the session
-            // always opens and carries every saved word as well.
-            VocabItem[] due;
-            VocabItem[] all;
-            int newUsed;
-            int reviewUsed;
-            try
+            _reviewOpenPending = true;
+            // The snapshot must run after every queued grade/undo/delete/auto-audio write: read on
+            // the UI thread it would show stale data while a save is still in flight.
+            _storage.Post(delegate
             {
-                due = _store.Due(DateTime.Now, 200);
-                all = _store.All();
-                _store.GetDailyUsed(DateTime.Now, out newUsed, out reviewUsed);
-            }
-            catch (Exception)
-            {
-                due = new VocabItem[0];
-                all = new VocabItem[0];
-                newUsed = 0;
-                reviewUsed = 0;
-            }
+                // The vocabulary tab must be reachable even on a day with nothing due, so the session
+                // always opens and carries every saved word as well.
+                DateTime now = DateTime.Now;
+                VocabItem[] due;
+                VocabItem[] all;
+                int newUsed;
+                int reviewUsed;
+                try
+                {
+                    due = _store.Due(now, 200);
+                    all = _store.All();
+                    _store.GetDailyUsed(now, out newUsed, out reviewUsed);
+                }
+                catch (Exception)
+                {
+                    due = new VocabItem[0];
+                    all = new VocabItem[0];
+                    newUsed = 0;
+                    reviewUsed = 0;
+                }
 
-            var usage = new DailyUsage(DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                newUsed, reviewUsed);
-            try
-            {
-                form.ShowSession(due, all, usage, _settings.DailyNewLimit, _settings.DailyReviewLimit,
-                    _settings.ReviewAutoAudio, ReviewSchedule.Preview);
-            }
-            catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+                var usage = new DailyUsage(now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    newUsed, reviewUsed);
+                int newLimit = _settings.DailyNewLimit;
+                int reviewLimit = _settings.DailyReviewLimit;
+                bool autoAudio = _settings.ReviewAutoAudio;
+
+                _hotkey.Post(delegate
+                {
+                    _reviewOpenPending = false;
+                    if (_shuttingDown) return;
+                    try
+                    {
+                        ReviewForm opened = EnsureReviewForm();
+                        if (opened.Visible)
+                        {
+                            opened.Activate();
+                            return;
+                        }
+                        opened.ShowSession(due, all, usage, newLimit, reviewLimit, autoAudio,
+                            ReviewSchedule.Preview);
+                    }
+                    catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+                });
+            });
         }
 
         private void OnGradeSubmitted(object sender, ReviewGradeEventArgs e)
@@ -1370,7 +1413,6 @@ namespace ScreenDict.App
         private void OnReviewAutoAudioChanged(bool enabled)
         {
             if (_shuttingDown) return;
-            _settings.ReviewAutoAudio = enabled;
             if (_settingsReadOnly)
             {
                 PostAudioSettingResult(false, "设置文件为只读，发音偏好未保存。");
@@ -1379,12 +1421,34 @@ namespace ScreenDict.App
 
             _storage.Post(delegate
             {
+                // The live settings object is only touched after the file write succeeded, so a
+                // failed save can never be shown back as the chosen preference.
+                AppSettings candidate = CloneSettings(_settings);
+                candidate.ReviewAutoAudio = enabled;
                 bool ok = true;
                 string error = null;
-                try { _settingsFile.Save(_settings); }
+                try { _settingsFile.Save(candidate); }
                 catch (Exception ex) { ok = false; error = ex.Message; }
+                if (ok) _settings.ReviewAutoAudio = enabled;
                 PostAudioSettingResult(ok, error);
             });
+        }
+
+        private static AppSettings CloneSettings(AppSettings source)
+        {
+            return new AppSettings
+            {
+                HotkeyModifiers = source.HotkeyModifiers,
+                HotkeyVk = source.HotkeyVk,
+                QuickHotkeyModifiers = source.QuickHotkeyModifiers,
+                QuickHotkeyVk = source.QuickHotkeyVk,
+                ReviewAutoAudio = source.ReviewAutoAudio,
+                DailyNewLimit = source.DailyNewLimit,
+                DailyReviewLimit = source.DailyReviewLimit,
+                UsAudio = source.UsAudio,
+                OutfoxSearchUserId = source.OutfoxSearchUserId,
+                AllowStaleCache = source.AllowStaleCache
+            };
         }
 
         private void PostAudioSettingResult(bool ok, string error)
