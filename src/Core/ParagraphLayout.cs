@@ -22,8 +22,8 @@ namespace ScreenDict.Core
             if (layout == null || string.IsNullOrWhiteSpace(layout.Text))
                 return new OcrTextRegion[0];
 
-            List<OcrTextRegion> lines = CollectValidLines(layout);
-            if (lines.Count == 0)
+            List<OcrTextRegion> lines = CollectValidLines(layout, cropSize);
+            if (lines == null || lines.Count == 0)
             {
                 if (cropSize.Width <= 0 || cropSize.Height <= 0)
                     return new OcrTextRegion[0];
@@ -61,18 +61,24 @@ namespace ScreenDict.Core
             return result.ToArray();
         }
 
-        private static List<OcrTextRegion> CollectValidLines(OcrLayout layout)
+        /// <summary>
+        /// Lines that can be grouped, or null when any non-empty line falls outside the crop:
+        /// dropping such a line would silently lose its text, so the caller keeps the whole crop.
+        /// </summary>
+        private static List<OcrTextRegion> CollectValidLines(OcrLayout layout, Size cropSize)
         {
             List<OcrTextRegion> lines = new List<OcrTextRegion>();
             OcrTextRegion[] source = layout.Lines;
             if (source == null) return lines;
 
+            Rectangle crop = new Rectangle(0, 0, cropSize.Width, cropSize.Height);
             for (int i = 0; i < source.Length; i++)
             {
                 OcrTextRegion line = source[i];
                 if (line == null) continue;
                 if (string.IsNullOrWhiteSpace(line.Text)) continue;
-                if (line.Bounds.Width <= 0 || line.Bounds.Height <= 0) continue;
+                Rectangle overlap = Rectangle.Intersect(crop, line.Bounds);
+                if (overlap.Width <= 0 || overlap.Height <= 0) return null;
                 lines.Add(line);
             }
 

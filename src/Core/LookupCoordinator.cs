@@ -238,7 +238,9 @@ namespace ScreenDict.Core
                 var src = SingleLine(pair.Text);
                 var tgt = SingleLine(pair.Meaning);
                 if (src.Length == 0 || tgt.Length == 0) return false;
-                if (!string.Equals(StripWhitespace(src), StripWhitespace(blocks[i]), StringComparison.OrdinalIgnoreCase))
+                // Ordinal after FormC folding: a case-only difference means the batch reordered
+                // or re-cased the paragraphs, so the pairing cannot be trusted.
+                if (!string.Equals(StripWhitespace(src), StripWhitespace(blocks[i]), StringComparison.Ordinal))
                     return false;
                 lines[i] = tgt;
             }

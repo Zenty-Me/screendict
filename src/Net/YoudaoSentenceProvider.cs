@@ -315,12 +315,14 @@ namespace ScreenDict.Net
             if (outcome.Error != ErrorCode.None) return outcome;
 
             var decodeWatch = Stopwatch.StartNew();
-            DecodePayload(response.Body, key, outcome);
+            // Structured calls keep their parsed slots so paragraph alignment can reject them.
+            DecodePayload(response.Body, key, outcome, !string.IsNullOrEmpty(to));
             outcome.DecodeMs = decodeWatch.Elapsed.TotalMilliseconds;
             return outcome;
         }
 
-        private static void DecodePayload(byte[] body, KeyData key, PostOutcome outcome)
+        private static void DecodePayload(byte[] body, KeyData key, PostOutcome outcome,
+            bool keepEmptySlots)
         {
             string decrypted;
             try
@@ -381,7 +383,17 @@ namespace ScreenDict.Net
             }
 
             string translated = string.Join("\n", segments.ToArray());
-            if (translated.Length == 0) return; // poison: empty translation
+            if (translated.Length == 0)
+            {
+                // A code-0 translateResult whose slots carry no meaning is a paragraph mismatch,
+                // not a poisoned key: the caller aligns the slots and falls back per block.
+                if (keepEmptySlots && pairs.Count > 0)
+                {
+                    outcome.Success = true;
+                    outcome.Pairs = pairs.ToArray();
+                }
+                return; // plain path: poison, caller refreshes the key once
+            }
 
             outcome.Success = true;
             outcome.Text = translated;
