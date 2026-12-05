@@ -24,10 +24,16 @@ namespace ScreenDict.UI.Popup
         private const int ButtonPadLogical = 10;
         private const int ToolbarPadLogical = 10;
         private const int ItemGapLogical = 6;
-        private const int StatusSlotLogical = 52;
+        private const int StatusSlotLogical = 96;
         private const int MaxLabelLogical = 300;
         private const int StatusIntervalMs = 1800;
+        private const int EscSwallowTimeoutMs = 2500;
         private const int MaxPaintedGenerations = 64;
+
+        // P1-3: size search bounds for DrawBlock.
+        private const float MinFontSize = 6f;
+        private const float SizeSearchPrecision = 0.5f;
+        private const int SizeSearchSteps = 10;
 
         private const int WsExNoActivate = 0x08000000;
         private const int WsExToolWindow = 0x00000080;
@@ -94,6 +100,9 @@ namespace ScreenDict.UI.Popup
 
         private IntPtr _kbHook;
         private PopupNative.LowLevelProc _kbProc;
+
+        private bool _swallowingEsc;
+        private Timer _escTimer;
 
         private Timer _statusTimer;
 
@@ -193,6 +202,8 @@ namespace ScreenDict.UI.Popup
                 RebuildFonts();
 
                 Relayout(true, true);
+                // A new capture must not inherit a stale Esc swallow from the previous overlay.
+                if (_swallowingEsc && !IsDown(PopupNative.VK_ESCAPE)) EndEscSwallow();
                 InstallKeyboardHook();
                 Invalidate();
             }
@@ -448,7 +459,13 @@ namespace ScreenDict.UI.Popup
         {
             if (disposing)
             {
-                UninstallKeyboardHook();
+                EndEscSwallow();
+                if (_escTimer != null)
+                {
+                    _escTimer.Tick -= OnEscSwallowTimeout;
+                    _escTimer.Dispose();
+                    _escTimer = null;
+                }
                 StopStatusTimer();
                 if (_statusTimer != null)
                 {
@@ -507,34 +524,54 @@ namespace ScreenDict.UI.Popup
 
         private void PlaceWindow(bool show)
         {
-            int winW = Math.Max(_imageW, _toolbarW);
-            int x = _screenRect.X;
-            int y;
+            Rectangle work = WorkAreaForImage();
+
+            // P1-4: the image stays pinned at the captured position; only the toolbar strip
+            // slides so it never leaves the work area of the monitor it is drawn on.
+            int imageX = _screenRect.X;
+            int toolbarX = _placement == Placement.Inside
+                ? imageX
+                : imageX + _imageW - _toolbarW;
+            int toolbarMaxX = Math.Max(work.Left, work.Right - _toolbarW);
+            if (toolbarX > toolbarMaxX) toolbarX = toolbarMaxX;
+            if (toolbarX < work.Left) toolbarX = work.Left;
+
+            int winX = Math.Min(imageX, toolbarX);
+            int winW = Math.Max(1, Math.Max(imageX + _imageW, toolbarX + _toolbarW) - winX);
+
+            int winY;
             int winH;
+            int imageY;
+            int toolbarY;
 
             switch (_placement)
             {
                 case Placement.Above:
-                    y = _screenRect.Y - _toolbarH;
+                    winY = _screenRect.Y - _toolbarH;
                     winH = _toolbarH + _imageH;
-                    _imageOffset = new Point(0, _toolbarH);
-                    _toolbarOffset = new Point(0, 0);
+                    imageY = _toolbarH;
+                    toolbarY = 0;
                     break;
                 case Placement.Below:
-                    y = _screenRect.Y;
+                    winY = _screenRect.Y;
                     winH = _imageH + _toolbarH;
-                    _imageOffset = new Point(0, 0);
-                    _toolbarOffset = new Point(0, _imageH);
+                    imageY = 0;
+                    toolbarY = _imageH;
                     break;
                 default:
-                    y = _screenRect.Y;
+                    winY = _screenRect.Y;
                     winH = _imageH;
-                    _imageOffset = new Point(0, 0);
-                    _toolbarOffset = new Point(0, 0);
+                    imageY = 0;
+                    toolbarY = 0;
                     break;
             }
 
-            int w = Math.Max(1, winW);
+            _imageOffset = new Point(imageX - winX, imageY);
+            _toolbarOffset = new Point(toolbarX - winX, toolbarY);
+
+            int x = winX;
+            int y = winY;
+            int w = winW;
             int h = Math.Max(1, winH);
 
             if (show && !Visible && IsHandleCreated && !IsDisposed)
@@ -619,23 +656,6 @@ namespace ScreenDict.UI.Popup
             }
 
             if (_toolbarW < buttonH) _toolbarW = buttonH;
-
-            // An attached strip spans the whole window: keep the controls at its right edge
-            // instead of stranding the close button in the middle of a wide crop.
-            if (_placement != Placement.Inside)
-            {
-                int predicted = Math.Max(_imageW, _toolbarW);
-                int shift = Math.Max(0, predicted - _toolbarW);
-                if (shift > 0)
-                {
-                    if (_originalRect.Width > 0) _originalRect.Offset(shift, 0);
-                    if (_translatedRect.Width > 0) _translatedRect.Offset(shift, 0);
-                    if (_copyRect.Width > 0) _copyRect.Offset(shift, 0);
-                    if (_retryRect.Width > 0) _retryRect.Offset(shift, 0);
-                    if (_closeRect.Width > 0) _closeRect.Offset(shift, 0);
-                    if (_labelRect.Width > 0) _labelRect.Offset(shift, 0);
-                }
-            }
         }
 
         private int ButtonWidth(string text, int pad)
@@ -786,38 +806,54 @@ namespace ScreenDict.UI.Popup
             int maxH = hardBottom - top - innerPad;
             if (maxW < 8 || maxH < 6) return;
 
-            float maxSize = Math.Max(S(10), r.Height * 1.15f);
-            float size = maxSize;
-            List<string> lines = null;
-            Font font = null;
+            // P1-3: bounded search for the largest size that fits; each probe keeps its wrapped
+            // lines so the winning one is drawn without wrapping the text a second time.
+            float hi = Math.Min(Math.Max(S(10), r.Height * 1.15f), EstimateUpperSize(text, maxW, maxH));
+            if (hi < MinFontSize) hi = MinFontSize;
 
-            while (size > 6f)
+            float size;
+            List<string> lines;
+            List<string> topLines = WrapLines(g, text, hi, maxW);
+            if (FitsHeight(topLines, hi, maxH))
             {
-                Font probe = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
-                List<string> probeLines;
-                try
+                size = hi;
+                lines = topLines;
+            }
+            else
+            {
+                size = 0f;
+                lines = null;
+                float low = MinFontSize;
+                float high = hi;
+                for (int i = 0; i < SizeSearchSteps && high - low > SizeSearchPrecision; i++)
                 {
-                    probeLines = PopupTheme.Wrap(g, text, probe, maxW, 0);
-                }
-                finally
-                {
-                    probe.Dispose();
+                    float mid = (low + high) * 0.5f;
+                    List<string> candidate = WrapLines(g, text, mid, maxW);
+                    if (FitsHeight(candidate, mid, maxH))
+                    {
+                        low = mid;
+                        size = mid;
+                        lines = candidate;
+                    }
+                    else
+                    {
+                        high = mid;
+                    }
                 }
 
-                if (probeLines.Count == 0) probeLines.Add(text);
-                if (probeLines.Count * size * 1.2f <= maxH)
+                if (lines == null)
                 {
-                    font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
-                    lines = PopupTheme.Wrap(g, text, font, maxW, 0);
-                    if (lines.Count == 0) lines.Add(text);
-                    break;
+                    // P2-3: even the floor size overflows the box. Draw the lines that fit and
+                    // mark the last one; CopyText() still returns the full translation.
+                    List<string> floorLines = WrapLines(g, text, MinFontSize, maxW);
+                    size = MinFontSize;
+                    lines = FitsHeight(floorLines, size, maxH)
+                        ? floorLines
+                        : ClipToHeight(g, floorLines, size, maxW, maxH);
                 }
-
-                size -= 0.5f;
             }
 
-            if (font == null || lines == null) return;
-
+            Font font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
             try
             {
                 float lineH = size * 1.2f;
@@ -845,6 +881,67 @@ namespace ScreenDict.UI.Popup
             {
                 font.Dispose();
             }
+        }
+
+        /// <summary>
+        /// Tight upper bound for the size search: one glyph never exceeds a line of the box, and
+        /// the box area bounds how many ~size^2 glyph cells can be packed into it.
+        /// </summary>
+        private static float EstimateUpperSize(string text, int maxW, int maxH)
+        {
+            float bound = Math.Min(maxH / 1.2f, maxW);
+            int glyphs = Math.Max(1, text == null ? 0 : text.Length);
+            float areaBound = (float)Math.Sqrt((double)maxW * maxH / glyphs) * 1.35f;
+            return Math.Min(bound, areaBound);
+        }
+
+        private static List<string> WrapLines(Graphics g, string text, float size, int maxW)
+        {
+            using (Font font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                List<string> lines = PopupTheme.Wrap(g, text, font, maxW, 0);
+                if (lines.Count == 0) lines.Add(text ?? "");
+                return lines;
+            }
+        }
+
+        private static bool FitsHeight(List<string> lines, float size, int maxH)
+        {
+            return lines.Count > 0 && lines.Count * size * 1.2f <= maxH;
+        }
+
+        /// <summary>Keeps the lines that fit <paramref name="maxH"/> and ellipsizes the last one.</summary>
+        private static List<string> ClipToHeight(Graphics g, List<string> lines, float size, int maxW, int maxH)
+        {
+            int visible = Math.Max(1, (int)(maxH / (size * 1.2f)));
+            if (lines.Count <= visible) return lines;
+
+            List<string> clipped = lines.GetRange(0, visible);
+            using (Font font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                clipped[visible - 1] = MarkTruncated(g, clipped[visible - 1], font, maxW);
+            }
+            return clipped;
+        }
+
+        /// <summary>
+        /// Fits <paramref name="text"/> into maxW with a trailing ellipsis that is always kept:
+        /// PopupTheme.Ellipsize drops the marker when the plain text already fits, which would hide
+        /// that the block was cut short.
+        /// </summary>
+        private static string MarkTruncated(Graphics g, string text, Font font, int maxW)
+        {
+            if (PopupTheme.Measure(g, text + "…", font) <= maxW) return text + "…";
+
+            int lo = 0;
+            int hi = text.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) / 2;
+                if (PopupTheme.Measure(g, text.Substring(0, mid) + "…", font) <= maxW) lo = mid;
+                else hi = mid - 1;
+            }
+            return text.Substring(0, lo) + "…";
         }
 
         private int FindBottomLimit(int index, Rectangle block)
@@ -954,9 +1051,11 @@ namespace ScreenDict.UI.Popup
             string text = CopyText();
             if (text.Length == 0) return;
 
+            bool copied = false;
             try
             {
                 Clipboard.SetText(text);
+                copied = true;
             }
             catch (ExternalException)
             {
@@ -965,7 +1064,7 @@ namespace ScreenDict.UI.Popup
             {
             }
 
-            SetTransientStatus("已复制");
+            SetTransientStatus(copied ? "已复制" : "复制失败，请重试");
         }
 
         private void SetTransientStatus(string text)
@@ -1033,7 +1132,9 @@ namespace ScreenDict.UI.Popup
 
         private void HideInternal(bool userInitiated)
         {
-            UninstallKeyboardHook();
+            // A closing Esc keeps the hook in swallow-only mode until its release arrives;
+            // every other close disarms immediately.
+            if (!_swallowingEsc) UninstallKeyboardHook();
             StopStatusTimer();
             _status = "";
             _hover = -1;
@@ -1096,7 +1197,8 @@ namespace ScreenDict.UI.Popup
 
             if (!IsHandleCreated || IsDisposed) return;
             _screenRect = new Rectangle(Left + _imageOffset.X, Top + _imageOffset.Y, _screenRect.Width, _screenRect.Height);
-            Relayout(Visible, false);
+            // P2-5: the new DPI may put the toolbar on another edge of the crop.
+            Relayout(Visible, true);
         }
 
         // ----- keyboard -----
@@ -1139,6 +1241,16 @@ namespace ScreenDict.UI.Popup
             PopupNative.KBDLLHOOKSTRUCT info = (PopupNative.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(PopupNative.KBDLLHOOKSTRUCT));
             int key = info.vkCode;
 
+            // P1-5: swallow-only mode after a closing Esc. Held repeats and the release are eaten
+            // while every other key passes through, so nothing leaks into the app that regains
+            // focus. The hook stays installed only until the release or the fallback timer.
+            if (_swallowingEsc)
+            {
+                if (key != PopupNative.VK_ESCAPE) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+                if (up) PostEndEscSwallow();
+                return (IntPtr)1;
+            }
+
             if (up)
             {
                 if (_consumedKeys.Remove(key)) return (IntPtr)1;
@@ -1151,8 +1263,57 @@ namespace ScreenDict.UI.Popup
             if (!ShouldHandleKey(key)) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
 
             _consumedKeys.Add(key);
+            if (key == PopupNative.VK_ESCAPE)
+            {
+                // Enter swallow mode on the keydown itself: a quick tap can deliver the release
+                // before the posted close action runs.
+                _swallowingEsc = true;
+                StartEscSwallowTimer();
+            }
             PostKeyAction(key);
             return (IntPtr)1;
+        }
+
+        /// <summary>Leaves swallow-only mode on the UI thread (never from inside the hook).</summary>
+        private void PostEndEscSwallow()
+        {
+            try
+            {
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    BeginInvoke(new Action(EndEscSwallow));
+                    return;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            EndEscSwallow();
+        }
+
+        private void StartEscSwallowTimer()
+        {
+            if (_escTimer == null)
+            {
+                _escTimer = new Timer();
+                _escTimer.Interval = EscSwallowTimeoutMs;
+                _escTimer.Tick += OnEscSwallowTimeout;
+            }
+            _escTimer.Stop();
+            _escTimer.Start();
+        }
+
+        /// <summary>Safety net for a lost KEYUP that would otherwise leave Esc swallowed.</summary>
+        private void OnEscSwallowTimeout(object sender, EventArgs e)
+        {
+            EndEscSwallow();
+        }
+
+        private void EndEscSwallow()
+        {
+            _swallowingEsc = false;
+            if (_escTimer != null) _escTimer.Stop();
+            UninstallKeyboardHook();
         }
 
         private bool IsShortcutContext()
@@ -1185,7 +1346,10 @@ namespace ScreenDict.UI.Popup
 
         private static bool IsDown(int key)
         {
-            return (PopupNative.GetKeyState(key) & 0x8000) != 0;
+            // GetKeyState only reflects this thread's input queue: a modifier held in another
+            // foreground app would read as up and turn Ctrl+C into a bare C. The async state is
+            // global, so it never misreads the user's real modifier state.
+            return (PopupNative.GetAsyncKeyState(key) & 0x8000) != 0;
         }
 
         private void PostKeyAction(int key)

@@ -123,6 +123,13 @@ namespace ScreenDict.UI.Popup
         [DllImport("user32.dll")]
         public static extern short GetKeyState(int nVirtKey);
 
+        /// <summary>
+        /// Global key state. Unlike GetKeyState (per-thread queue state) this sees a modifier
+        /// held in any foreground app, which the low-level hook needs.
+        /// </summary>
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int nVirtKey);
+
         [DllImport("user32.dll")]
         public static extern IntPtr MonitorFromPoint(POINT pt, int dwFlags);
 
