@@ -56,10 +56,81 @@ namespace ScreenDict.Core
         public bool HasBeenGraded { get; set; }
     }
 
+    /// <summary>
+    /// Deep copy of a vocabulary card, including its Definitions array, so callers can
+    /// hold a preview or snapshot without aliasing the stored item.
+    /// </summary>
+    internal static class VocabClone
+    {
+        public static VocabItem Clone(VocabItem source)
+        {
+            if (source == null) return null;
+            return new VocabItem
+            {
+                Word = source.Word,
+                Phone = source.Phone,
+                Definitions = (string[])(source.Definitions ?? new string[0]).Clone(),
+                Context = source.Context,
+                AddedAt = source.AddedAt,
+                Ease = source.Ease,
+                Interval = source.Interval,
+                Due = source.Due,
+                Reps = source.Reps,
+                Lapses = source.Lapses,
+                HasBeenGraded = source.HasBeenGraded
+            };
+        }
+    }
+
+    public sealed class DailyUsage
+    {
+        public DailyUsage(string day, int newUsed, int reviewUsed)
+        {
+            Day = day ?? "";
+            NewUsed = newUsed;
+            ReviewUsed = reviewUsed;
+        }
+
+        public string Day { get; private set; }
+        public int NewUsed { get; private set; }
+        public int ReviewUsed { get; private set; }
+    }
+
+    /// <summary>Card and daily counters captured before a grade, kept for undo.</summary>
+    public sealed class GradeSnapshot
+    {
+        public GradeSnapshot(VocabItem item, DailyUsage usage)
+        {
+            Item = VocabClone.Clone(item);
+            Usage = usage;
+        }
+
+        public VocabItem Item { get; private set; }
+        public DailyUsage Usage { get; private set; }
+    }
+
+    /// <summary>Result of a persisted grade: the prior state, the new card and the counters after.</summary>
+    public sealed class GradeReceipt
+    {
+        public GradeReceipt(GradeSnapshot before, VocabItem after, DailyUsage usage)
+        {
+            Before = before;
+            After = VocabClone.Clone(after);
+            Usage = usage;
+        }
+
+        public GradeSnapshot Before { get; private set; }
+        public VocabItem After { get; private set; }
+        public DailyUsage Usage { get; private set; }
+    }
+
     public sealed class AppSettings
     {
         public int HotkeyModifiers { get; set; } = 1;
         public int HotkeyVk { get; set; } = 90;
+        public int QuickHotkeyModifiers { get; set; } = 1;
+        public int QuickHotkeyVk { get; set; } = 81;
+        public bool ReviewAutoAudio { get; set; } = true;
         public int DailyNewLimit { get; set; } = 100;
         public int DailyReviewLimit { get; set; } = 100;
         public bool UsAudio { get; set; } = true;
@@ -115,6 +186,11 @@ namespace ScreenDict.Core
         void Upsert(VocabItem item);
         VocabItem[] Due(DateTime now, int limit);
         void Grade(string word, int q, DateTime now);
+        VocabItem[] All();
+        GradeReceipt GradeAndSave(string word, int q, DateTime now, bool countQuota);
+        bool Delete(string word);
+        bool DeleteAndSave(string word);
+        void RestoreSnapshot(GradeSnapshot snapshot);
     }
 
     /// <summary>

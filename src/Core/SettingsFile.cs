@@ -58,6 +58,10 @@ namespace ScreenDict.Core
                 {
                     HotkeyModifiers = JsonValues.GetInt(root, "hotkeyModifiers", 1),
                     HotkeyVk = JsonValues.GetInt(root, "hotkeyVk", 90),
+                    QuickHotkeyModifiers = JsonValues.GetInt(root, "quickHotkeyModifiers", 1),
+                    QuickHotkeyVk = JsonValues.GetInt(root, "quickHotkeyVk", 81),
+                    // Missing or null falls back to true; an explicit false is kept.
+                    ReviewAutoAudio = JsonValues.GetBool(root, "reviewAutoAudio", true),
                     DailyNewLimit = JsonValues.GetInt(root, "dailyNewLimit", 100),
                     DailyReviewLimit = JsonValues.GetInt(root, "dailyReviewLimit", 100),
                     UsAudio = JsonValues.GetBool(root, "usAudio", true),
@@ -84,6 +88,9 @@ namespace ScreenDict.Core
                 { "version", SchemaVersion },
                 { "hotkeyModifiers", settings.HotkeyModifiers },
                 { "hotkeyVk", settings.HotkeyVk },
+                { "quickHotkeyModifiers", settings.QuickHotkeyModifiers },
+                { "quickHotkeyVk", settings.QuickHotkeyVk },
+                { "reviewAutoAudio", settings.ReviewAutoAudio },
                 { "dailyNewLimit", settings.DailyNewLimit },
                 { "dailyReviewLimit", settings.DailyReviewLimit },
                 { "usAudio", settings.UsAudio },

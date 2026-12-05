@@ -153,6 +153,44 @@ namespace ScreenDict.Core
             }
         }
 
+        public bool Delete(string word)
+        {
+            lock (_gate)
+            {
+                var key = TextRules.NormalizeWordKey(word);
+                VocabItem item;
+                if (key.Length == 0 || !_index.TryGetValue(key, out item)) return false;
+
+                _index.Remove(key);
+                _items.Remove(item);
+                return true;
+            }
+        }
+
+        public bool DeleteAndSave(string word)
+        {
+            lock (_gate)
+            {
+                var key = TextRules.NormalizeWordKey(word);
+                VocabItem item;
+                if (key.Length == 0 || !_index.TryGetValue(key, out item)) return false;
+
+                var snapshot = TakeSnapshot();
+                try
+                {
+                    _index.Remove(key);
+                    _items.Remove(item);
+                    SaveCore();
+                }
+                catch
+                {
+                    Restore(snapshot);
+                    throw;
+                }
+                return true;
+            }
+        }
+
         public VocabItem Get(string word)
         {
             var key = TextRules.NormalizeWordKey(word);
@@ -160,7 +198,7 @@ namespace ScreenDict.Core
             lock (_gate)
             {
                 VocabItem item;
-                return _index.TryGetValue(key, out item) ? Clone(item) : null;
+                return _index.TryGetValue(key, out item) ? VocabClone.Clone(item) : null;
             }
         }
 
@@ -169,7 +207,7 @@ namespace ScreenDict.Core
             lock (_gate)
             {
                 var result = new VocabItem[_items.Count];
-                for (var i = 0; i < _items.Count; i++) result[i] = Clone(_items[i]);
+                for (var i = 0; i < _items.Count; i++) result[i] = VocabClone.Clone(_items[i]);
                 return result;
             }
         }
@@ -235,7 +273,7 @@ namespace ScreenDict.Core
                         newLeft--;
                     }
 
-                    result.Add(Clone(item));
+                    result.Add(VocabClone.Clone(item));
                     if (result.Count >= limit) break;
                 }
 
@@ -247,23 +285,67 @@ namespace ScreenDict.Core
         {
             lock (_gate)
             {
-                GradeCore(word, q, now);
+                GradeCore(word, q, now, true);
             }
         }
 
         public void GradeAndSave(string word, int q, DateTime now)
+        {
+            GradeAndSave(word, q, now, true);
+        }
+
+        public GradeReceipt GradeAndSave(string word, int q, DateTime now, bool countQuota)
         {
             lock (_gate)
             {
                 var snapshot = TakeSnapshot();
                 try
                 {
-                    GradeCore(word, q, now);
+                    var receipt = GradeCore(word, q, now, countQuota);
                     SaveCore();
+                    return receipt;
                 }
                 catch
                 {
                     Restore(snapshot);
+                    throw;
+                }
+            }
+        }
+
+        public void RestoreSnapshot(GradeSnapshot snapshot)
+        {
+            if (snapshot == null) throw new ArgumentNullException("snapshot");
+            if (snapshot.Item == null) throw new ArgumentNullException("snapshot", "Snapshot item is required.");
+            if (snapshot.Usage == null) throw new ArgumentNullException("snapshot", "Snapshot usage is required.");
+
+            lock (_gate)
+            {
+                var key = TextRules.NormalizeWordKey(snapshot.Item.Word);
+                VocabItem item;
+                if (key.Length == 0 || !_index.TryGetValue(key, out item))
+                    throw new KeyNotFoundException("Word not found: " + (snapshot.Item.Word ?? ""));
+
+                var undo = TakeSnapshot();
+                try
+                {
+                    // Only the SRS fields are reverted; newer context, phone or definitions stay.
+                    var source = snapshot.Item;
+                    item.Ease = source.Ease;
+                    item.Interval = source.Interval;
+                    item.Due = source.Due;
+                    item.Reps = source.Reps;
+                    item.Lapses = source.Lapses;
+                    item.HasBeenGraded = source.HasBeenGraded;
+
+                    _dailyDay = snapshot.Usage.Day ?? "";
+                    _dailyNew = snapshot.Usage.NewUsed;
+                    _dailyReview = snapshot.Usage.ReviewUsed;
+                    SaveCore();
+                }
+                catch
+                {
+                    Restore(undo);
                     throw;
                 }
             }
@@ -470,7 +552,7 @@ namespace ScreenDict.Core
             _index[key] = card;
         }
 
-        private void GradeCore(string word, int q, DateTime now)
+        private GradeReceipt GradeCore(string word, int q, DateTime now, bool countQuota)
         {
             if (q != 1 && q != 3 && q != 5)
                 throw new ArgumentOutOfRangeException("q", q, "Grade must be 1, 3 or 5.");
@@ -480,33 +562,28 @@ namespace ScreenDict.Core
             if (key.Length == 0 || !_index.TryGetValue(key, out item))
                 throw new KeyNotFoundException("Word not found: " + (word ?? ""));
 
-            var oldEf = item.Ease;
-            if (q < 3)
-            {
-                item.Interval = 1;
-                item.Reps = 0;
-                item.Lapses++;
-            }
-            else
-            {
-                item.Interval = item.Reps == 0 ? 1 : (item.Reps == 1 ? 6 : (int)Math.Floor(item.Interval * oldEf + 0.5));
-                item.Reps++;
-            }
+            var beforeUsage = new DailyUsage(_dailyDay, _dailyNew, _dailyReview);
+            var beforeItem = VocabClone.Clone(item);
 
-            item.Ease = Math.Max(1.3, oldEf + 0.1 - (5 - q) * (0.08 + (5 - q) * 0.02));
+            var after = ReviewSchedule.Preview(item, q, now);
+            item.Ease = after.Ease;
+            item.Interval = after.Interval;
+            item.Due = after.Due;
+            item.Reps = after.Reps;
+            item.Lapses = after.Lapses;
+            item.HasBeenGraded = after.HasBeenGraded;
 
             EnsureDay(now);
-            item.Due = now.ToUniversalTime().AddDays(item.Interval);
+            if (countQuota)
+            {
+                if (beforeItem.HasBeenGraded) _dailyReview++;
+                else _dailyNew++;
+            }
 
-            if (!item.HasBeenGraded)
-            {
-                item.HasBeenGraded = true;
-                _dailyNew++;
-            }
-            else
-            {
-                _dailyReview++;
-            }
+            return new GradeReceipt(
+                new GradeSnapshot(beforeItem, beforeUsage),
+                VocabClone.Clone(item),
+                new DailyUsage(_dailyDay, _dailyNew, _dailyReview));
         }
 
         private void EnsureDay(DateTime now)
@@ -570,7 +647,7 @@ namespace ScreenDict.Core
         private StateSnapshot TakeSnapshot()
         {
             var items = new VocabItem[_items.Count];
-            for (var i = 0; i < _items.Count; i++) items[i] = Clone(_items[i]);
+            for (var i = 0; i < _items.Count; i++) items[i] = VocabClone.Clone(_items[i]);
             return new StateSnapshot
             {
                 Items = items,
@@ -592,24 +669,6 @@ namespace ScreenDict.Core
             _dailyDay = snapshot.DailyDay;
             _dailyNew = snapshot.DailyNew;
             _dailyReview = snapshot.DailyReview;
-        }
-
-        private static VocabItem Clone(VocabItem source)
-        {
-            return new VocabItem
-            {
-                Word = source.Word,
-                Phone = source.Phone,
-                Definitions = (string[])(source.Definitions ?? new string[0]).Clone(),
-                Context = source.Context,
-                AddedAt = source.AddedAt,
-                Ease = source.Ease,
-                Interval = source.Interval,
-                Due = source.Due,
-                Reps = source.Reps,
-                Lapses = source.Lapses,
-                HasBeenGraded = source.HasBeenGraded
-            };
         }
 
         private sealed class StateSnapshot
