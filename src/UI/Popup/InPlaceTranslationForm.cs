@@ -57,6 +57,11 @@ namespace ScreenDict.UI.Popup
         private Placement _placement;
         private int _generation;
 
+        // Cached adaptive border: sampled on layout changes, never inside OnPaint.
+        private Color _toolbarBorderColor = PopupTheme.Border;
+        private ToolbarLuminance _envLuminance;
+        private bool _hasEnvLuminance;
+
         private Bitmap _crop;
         private Bitmap _translatedLayer;
         private Rectangle _screenRect;
@@ -169,6 +174,15 @@ namespace ScreenDict.UI.Popup
         /// <summary>Takes ownership of <paramref name="ownedCrop"/> and shows the loading state.</summary>
         public void ShowCapture(int generation, Bitmap ownedCrop, Rectangle screenRect, IntPtr sourceWindow, OcrTextRegion[] blocks)
         {
+            ShowCapture(generation, ownedCrop, screenRect, sourceWindow, blocks, default(ToolbarLuminance));
+        }
+
+        /// <summary>
+        /// Takes ownership of <paramref name="ownedCrop"/> and shows the loading state, using the
+        /// screen luminance sampled around the capture for the toolbar border.
+        /// </summary>
+        public void ShowCapture(int generation, Bitmap ownedCrop, Rectangle screenRect, IntPtr sourceWindow, OcrTextRegion[] blocks, ToolbarLuminance luminance)
+        {
             DisposeCrop();
             DisposeLayer();
 
@@ -188,6 +202,9 @@ namespace ScreenDict.UI.Popup
                 _status = "";
                 _statusGeneration = 0;
                 StopStatusTimer();
+
+                _envLuminance = luminance;
+                _hasEnvLuminance = true;
 
                 _imageW = Math.Max(1, screenRect.Width);
                 _imageH = Math.Max(1, screenRect.Height);
@@ -307,7 +324,7 @@ namespace ScreenDict.UI.Popup
                     Rectangle pill = new Rectangle(_toolbarOffset.X, _toolbarOffset.Y, _toolbarW, _toolbarH);
                     int radius = S(6);
                     PopupTheme.FillRoundRect(g, pill, radius, PopupTheme.FooterBackground);
-                    using (Pen pen = new Pen(PopupTheme.Border))
+                    using (Pen pen = new Pen(_toolbarBorderColor, 1f))
                     using (GraphicsPath path = PopupTheme.RoundedPath(new Rectangle(pill.X, pill.Y, pill.Width - 1, pill.Height - 1), radius))
                     {
                         g.DrawPath(pen, path);
@@ -320,10 +337,10 @@ namespace ScreenDict.UI.Popup
                     {
                         g.FillRectangle(brush, strip);
                     }
-                    int lineY = _placement == Placement.Above ? strip.Bottom - 1 : strip.Top;
-                    using (Pen pen = new Pen(PopupTheme.Divider))
+                    // One physical pixel on every side, at every DPI.
+                    using (Pen pen = new Pen(_toolbarBorderColor, 1f))
                     {
-                        g.DrawLine(pen, strip.Left, lineY, strip.Right, lineY);
+                        g.DrawRectangle(pen, strip.X, strip.Y, strip.Width - 1, strip.Height - 1);
                     }
                 }
 
@@ -507,7 +524,43 @@ namespace ScreenDict.UI.Popup
                 // Offsets changed: the hit rects have to follow the toolbar to its final row.
                 LayoutToolbar();
             }
+            UpdateToolbarBorderColor();
             Invalidate();
+        }
+
+        /// <summary>Recomputes the cached border colour for the current placement and crop.</summary>
+        private void UpdateToolbarBorderColor()
+        {
+            _toolbarBorderColor = ToolbarSampling.BorderColor(ResolveToolbarLuminance());
+        }
+
+        private double? ResolveToolbarLuminance()
+        {
+            if (_crop == null || _crop.Width <= 0 || _crop.Height <= 0) return null;
+
+            if (_placement == Placement.Inside)
+            {
+                // The toolbar covers part of the crop, so measure what it will sit on.
+                Rectangle local = Rectangle.Intersect(
+                    new Rectangle(_toolbarOffset.X - _imageOffset.X, _toolbarOffset.Y - _imageOffset.Y, _toolbarW, _toolbarH),
+                    new Rectangle(0, 0, _crop.Width, _crop.Height));
+                return ToolbarSampling.Sample(_crop, local);
+            }
+
+            bool above = _placement == Placement.Above;
+            if (_hasEnvLuminance)
+            {
+                double? env = above ? _envLuminance.Above : _envLuminance.Below;
+                if (env.HasValue) return env;
+            }
+
+            // No captured frame for the strip: the crop edge is the closest sample.
+            int height = Math.Min(_toolbarH, _crop.Height);
+            if (height <= 0) return null;
+            Rectangle edge = above
+                ? new Rectangle(0, 0, _crop.Width, height)
+                : new Rectangle(0, _crop.Height - height, _crop.Width, height);
+            return ToolbarSampling.Sample(_crop, edge);
         }
 
         private Rectangle WorkAreaForImage()
@@ -1024,14 +1077,7 @@ namespace ScreenDict.UI.Popup
 
         private static Color ContrastText(Color background)
         {
-            double relative = 0.2126 * Linear(background.R) + 0.7152 * Linear(background.G) + 0.0722 * Linear(background.B);
-            return relative > 0.42 ? Color.FromArgb(20, 24, 28) : Color.White;
-        }
-
-        private static double Linear(byte channel)
-        {
-            double s = channel / 255.0;
-            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+            return ToolbarSampling.RelativeLuminance(background) > 0.42 ? Color.FromArgb(20, 24, 28) : Color.White;
         }
 
         // ----- actions -----
@@ -1186,6 +1232,12 @@ namespace ScreenDict.UI.Popup
 
             // Remember the new image origin so later DPI changes and relayouts keep it there.
             _screenRect = new Rectangle(Left + _imageOffset.X, Top + _imageOffset.Y, _screenRect.Width, _screenRect.Height);
+
+            // The captured strips no longer describe where the toolbar now sits.
+            _hasEnvLuminance = false;
+            _envLuminance = default(ToolbarLuminance);
+            UpdateToolbarBorderColor();
+            Invalidate();
         }
 
         // ----- dpi -----
@@ -1200,6 +1252,11 @@ namespace ScreenDict.UI.Popup
 
             if (!IsHandleCreated || IsDisposed) return;
             _screenRect = new Rectangle(Left + _imageOffset.X, Top + _imageOffset.Y, _screenRect.Width, _screenRect.Height);
+
+            // The strips were sampled at the old DPI, so they no longer match the toolbar.
+            _hasEnvLuminance = false;
+            _envLuminance = default(ToolbarLuminance);
+
             // P2-5: the new DPI may put the toolbar on another edge of the crop.
             Relayout(Visible, true);
         }
