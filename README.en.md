@@ -32,9 +32,10 @@ ScreenDict is a lightweight screenshot translator and screen dictionary for Wind
 ## Key Features & Differentiators
 
 - **~300 KB Single Portable EXE**: The latest `ScreenDict.exe` (`v1.0.0`) is 307,712 bytes (~300 KB) with no Electron, Python, or external OCR runtime required—double-click to run in the system tray.
-- **In-Place Screenshot Translation (`Alt+Z`)**: Replaces captured text blocks directly in place with Simplified Chinese while preserving layout context; the toolbar offers `Tab` original/translated toggle and `C` copy-all.
+- **In-Place Screenshot Translation (`Alt+Z`)**: Replaces captured text blocks directly in place with Simplified Chinese while preserving layout context; the toolbar offers `Tab` original/translated toggle and `C` copy-all. Its 1px border adapts to the captured background luminance (light or dark) so it stays visible on either page.
 - **Automatic Dictionary Card for Single Words**: Capturing a single English word with `Alt+Z` opens a compact screen dictionary card with phonetics, definitions, examples, US/UK audio (`P`), and `S` to save to your local vocabulary.
-- **Quick Launcher (`Alt+Q`)**: Opens a lightweight single-line input overlay for direct word or sentence lookup (the input box takes focus while typing, then restores focus to your previous window on submit or `Esc`).
+- **Single-Window Quick Launcher (`Alt+Q`)**: One overlay holds both the input box and the inline result card. A 350ms idle pause triggers auto-lookup (paused during IME composition; fires at ≥2 visible ASCII characters or ≥1 CJK character, while a single ASCII character waits for explicit `Enter`). The input takes focus and restores it to your previous window on submit or `Esc`.
+- **Automatic Routing & Fallback**: A single plain-English ASCII word opens the dictionary card; Chinese text, multi-word phrases, punctuation, or forced `Shift+Enter` go to sentence translation. When the dictionary has no entry, the lookup falls back to sentence translation automatically and the card shows a `已回退翻译` badge.
 - **Non-Interrupting No-Focus Result Overlays**: Both the in-place translation overlay and dictionary card use `WS_EX_NOACTIVATE` so they never steal focus from your active editor or browser. Outside clicks do not dismiss them (close explicitly via `Esc` or `×`), and both support no-activate dragging and Per-Monitor V2 high-DPI scaling.
 - **Built-In SM-2 Spaced Repetition & Vocabulary Manager**: Atomically persisted in local `vocab.json`, featuring in-session relearning steps for "Again" cards, answer-button interval previews, multi-step `Ctrl+Z` undo, auto-pronunciation toggle, and vocabulary search/deletion.
 
@@ -74,7 +75,7 @@ Get-FileHash -Path .\ScreenDict.exe -Algorithm SHA256
 
 Compare the output against the SHA-256 digest listed for `ScreenDict.exe` on the [Releases page](https://github.com/Zenty-Me/screendict/releases/latest).
 
-> **Start with Windows (optional)**: Press `Win+R`, run `shell:startup`, and drop a shortcut to `ScreenDict.exe` into the Startup folder.
+> **Start with Windows (optional)**: Right-click the tray icon and enable **设置 › 开机自启**. It writes a user-level `ScreenDict` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin required) and appends `--data-dir` only when you use a custom data directory.
 
 ## Typical Use Cases
 
@@ -93,14 +94,21 @@ Compare the output against the SHA-256 digest listed for `ScreenDict.exe` on the
 | `Shift+Alt+Z` | Force in-place translation (auto-derived when the capture hotkey omits `Shift`; forces in-place even for a single word) |
 | `Alt+Q` | Quick Launcher: type a word or sentence (`Enter` normal lookup, `Shift+Enter` force sentence) |
 
-Open **快捷键设置…** (Hotkey Settings) from the tray menu to customize both global hotkeys with conflict validation and atomic rollback.
+Open **设置 › 快捷键设置…** (Hotkey Settings) from the tray menu to customize both global hotkeys with conflict validation and atomic rollback.
 
 ### Overlay & Window Shortcuts
 
 - **In-Place Overlay** (active only when the overlay or source window is foreground): `Tab` toggle original/translated, `C` copy all translations, drag blank area to move without activation, `Esc` or `×` to close.
 - **Dictionary Card** (active only when the card or source window is foreground): `C` copy, `S` save word, `P` pronounce, `→` / `Enter` expand, `←` collapse, `↑` / `↓` or wheel scroll, drag blank area to move without activation, `Esc` or `×` to close.
-- **Quick Launcher**: `Enter` lookup, `Shift+Enter` force sentence, `Esc` or click outside to close (submit or `Esc` restores focus to the previous window).
+- **Quick Launcher** (single overlay with inline card): `Enter` lookup, `Shift+Enter` force sentence, `Esc` close and restore the previous window, click outside to dismiss without stealing focus back, `Ctrl+S` save word, `Ctrl+P` pronounce, `Ctrl+C` copy (native copy while the input has a selection), `↑` / `↓` expand/collapse or scroll the card.
 - **Review & Vocabulary Window** (tray menu **今日复习 / 词库**): `Space` / `Enter` reveal answer, `1` Again / `2` Hard / `3` Good, `P` pronounce, `Ctrl+Z` undo, `Esc` close; arrow keys + `Enter` in the Vocabulary tab.
+
+### Tray Menu
+
+- **截屏翻译** / **快捷查词**: same as the two global hotkeys.
+- **今日复习 / 词库 (N)**: opens the review and vocabulary window; `N` is the number of cards due today.
+- **设置**: contains `开机自启`, `允许使用缓存结果`, `优先美式发音`, `快捷键设置…`, `打开数据目录`.
+- **退出**: exits the app.
 
 ## System Compatibility & Requirements
 
@@ -115,7 +123,8 @@ Open **快捷键设置…** (Hotkey Settings) from the tray menu to customize bo
 ScreenDict is **not a fully offline translator**. Local vs. network boundaries are explicit:
 
 - **Local OCR, no image uploads**: Screen captures are processed locally via Windows OCR; images are never uploaded.
-- **Network requests**: Only recognized/typed text and words being pronounced (including during review) are sent to unofficial Youdao web endpoints (`dict.youdao.com` / `fanyi.youdao.com`). Sentence translation requests include a Youdao identifier cookie (`outfoxSearchUserId`).
+- **Network requests**: Only recognized/typed text and words being pronounced (including during review) are sent to unofficial Youdao web endpoints (`dict.youdao.com` / `fanyi.youdao.com`). Quick Launcher sends only after a 350ms input pause once the trigger threshold is met, or on `Enter`; nothing is sent while an IME composition is active. Sentence translation requests include a Youdao identifier cookie (`outfoxSearchUserId`).
+- **Local-only data**: Vocabulary, settings, and lookup caches stay on this device.
 - **Target-language behavior**: In-place screenshot translation explicitly targets Simplified Chinese (`to=zh-CHS`), whereas Quick Launcher (`Alt+Q`) sentence translation leaves the target language to Youdao's default behavior.
 - **Local storage & caches**:
   - Settings, vocabulary, 24-hour lookup cache, and logs are stored in `%APPDATA%\screendict\` (see [Data Directory & Configuration (Chinese)](docs/configuration.md)).
@@ -131,13 +140,13 @@ OCR runs locally via Windows OCR, but dictionary lookup, sentence translation, a
 The required Windows OCR language pack is missing. Open Windows **Settings → Time & language → Language & region**, add English (United States) or your target language, and install its basic typing/OCR pack.
 
 **3. Why doesn't `Alt+Q` or `Alt+Z` respond (or shows error code 1409)?**
-Another running app has already registered that global hotkey. Right-click the tray icon, open **快捷键设置…** (Hotkey Settings), and assign a free key combination.
+Another running app has already registered that global hotkey. Right-click the tray icon, open **设置 › 快捷键设置…** (Hotkey Settings), and assign a free key combination.
 
 **4. Why does Windows SmartScreen warn when I first run `ScreenDict.exe`?**
 This personal build is currently unsigned. Verify the file comes from this repository's official Releases (and matches the SHA-256 digest), then choose **More info** → **Run anyway**.
 
 **5. Where is my vocabulary stored and how do I back it up?**
-Your vocabulary and SM-2 progress live in `%APPDATA%\screendict\vocab.json`. Use **打开数据目录** from the tray menu to locate and back it up, or launch with `--data-dir <path>` for a custom data folder.
+Your vocabulary and SM-2 progress live in `%APPDATA%\screendict\vocab.json`. Use **设置 › 打开数据目录** from the tray menu to locate and back it up, or launch with `--data-dir <path>` for a custom data folder.
 
 ## Building from Source & Testing
 
