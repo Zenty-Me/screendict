@@ -135,6 +135,100 @@ namespace ScreenDict.Bench
                     return null;
                 });
 
+                Case(result, prefix + "/webtranslate_paragraphs_lf", delegate
+                {
+                    string body = null;
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        body = FixtureServer.ReadBody(ctx);
+                        var json = FixturePayloads.TranslationSlotsJson(
+                            new[] { Pair("First line", "\u7b2c\u4e00\u884c") },
+                            new[] { Pair("Second line", "\u7b2c\u4e8c\u884c") });
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, AesKeyText, AesIvText));
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var r = Sync(provider.TranslateToChineseParagraphsAsync(
+                        "First line\nSecond line", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (r.Source != "webtranslate") return "source=" + r.Source;
+                    if (r.Value == null || r.Value.Length != 2)
+                        return "paragraphs=" + (r.Value == null ? "null" : r.Value.Length.ToString());
+                    if (r.Value[0].Meaning != "\u7b2c\u4e00\u884c" || r.Value[1].Meaning != "\u7b2c\u4e8c\u884c")
+                        return "paragraph values or order wrong";
+                    if (body == null) return "no request body captured";
+                    if (body.IndexOf("to=zh-CHS", StringComparison.Ordinal) < 0)
+                        return "to=zh-CHS missing: " + body;
+                    if (body.IndexOf("i=First%20line%0ASecond%20line", StringComparison.Ordinal) < 0)
+                        return "LF is not %0A-encoded: " + body;
+                    return null;
+                });
+
+                Case(result, prefix + "/webtranslate_paragraphs_slots", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        FixtureServer.ReadBody(ctx);
+                        // Slot 0 has two segments, slot 1 is empty, slot 2 is a single segment.
+                        // Each segment is trimmed by the decoder, so the space sits inside the second one.
+                        var json = FixturePayloads.TranslationSlotsJson(
+                            new[] { Pair("Hello", "\u4f60\u597d"), Pair(", world", "\uff0c\u4e16\u754c") },
+                            new TextPair[0],
+                            new[] { Pair("C", "\u4e19") });
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, AesKeyText, AesIvText));
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var r = Sync(provider.TranslateToChineseParagraphsAsync("A B\n\nC", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (r.Value == null || r.Value.Length != 3)
+                        return "slots=" + (r.Value == null ? "null" : r.Value.Length.ToString());
+                    if (r.Value[0].Text != "Hello, world") return "segment concat src=" + r.Value[0].Text;
+                    if (r.Value[0].Meaning != "\u4f60\u597d\uff0c\u4e16\u754c") return "segment concat tgt=" + r.Value[0].Meaning;
+                    if (r.Value[1].Text != "" || r.Value[1].Meaning != "")
+                        return "the empty outer slot was dropped or filled";
+                    if (r.Value[2].Meaning != "\u4e19") return "slot order changed: last=" + r.Value[2].Meaning;
+                    return null;
+                });
+
+                Case(result, prefix + "/webtranslate_empty_target", delegate
+                {
+                    // TranslateAsync keeps to= empty; only the paragraph path asks for zh-CHS.
+                    string body = null;
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        body = FixtureServer.ReadBody(ctx);
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(
+                                FixturePayloads.TranslationJson("\u666e\u901a\u8bd1\u6587\u3002"),
+                                AesKeyText, AesIvText));
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var r = Sync(provider.TranslateAsync("hello there", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error " + r.Error;
+                    if (body == null) return "no request body captured";
+                    if (body.IndexOf("&from=auto&to=&useTerm=false", StringComparison.Ordinal) < 0)
+                        return "TranslateAsync must keep the empty target: " + body;
+                    if (body.IndexOf("zh-CHS", StringComparison.Ordinal) >= 0)
+                        return "TranslateAsync leaked zh-CHS";
+                    return null;
+                });
+
                 Case(result, prefix + "/webtranslate_poison_refresh", delegate
                 {
                     var posts = 0;
@@ -342,6 +436,11 @@ namespace ScreenDict.Bench
             foreach (var ch in text)
                 if (ch >= '\u4e00' && ch <= '\u9fff') return true;
             return false;
+        }
+
+        private static TextPair Pair(string text, string meaning)
+        {
+            return new TextPair { Text = text, Meaning = meaning };
         }
 
         private static void Case(BenchResult result, string id, Func<string> body)

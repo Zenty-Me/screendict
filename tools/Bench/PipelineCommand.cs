@@ -280,16 +280,19 @@ namespace ScreenDict.Bench
                     else
                     {
                         var ocrWatch = Stopwatch.StartNew();
-                        var ocrResult = FixtureSuite.Sync(ocr.RecognizeAsync(crop, CancellationToken.None));
+                        var layoutResult = FixtureSuite.Sync(ocr.RecognizeLayoutAsync(crop, CancellationToken.None));
                         ocrWatch.Stop();
                         timing.Ocr = ocrWatch.Elapsed.TotalMilliseconds;
                         record.Ocr = timing.Ocr;
-                        var text = ocrResult.Error == ErrorCode.None ? TextRules.CleanOcrText(ocrResult.Value ?? "") : "";
-                        record.Source = ocrResult.Source;
-                        if (ocrResult.Error != ErrorCode.None)
+                        var layout = layoutResult.Value;
+                        var text = layoutResult.Error == ErrorCode.None && layout != null
+                            ? TextRules.CleanOcrText(layout.Text)
+                            : "";
+                        record.Source = layoutResult.Source;
+                        if (layoutResult.Error != ErrorCode.None)
                         {
-                            failure = "ocr " + ocrResult.Error;
-                            record.Error = ocrResult.Error;
+                            failure = "ocr " + layoutResult.Error;
+                            record.Error = layoutResult.Error;
                         }
                         else if (text.Length == 0)
                         {
@@ -299,13 +302,14 @@ namespace ScreenDict.Bench
                         else
                         {
                             var query = text;
-                            var routedSentence = TextRules.IsSentence(query, false);
+                            // A single dictionary word keeps the word provider; anything else is a capture paragraph.
+                            var routedWord = TextRules.IsCaptureDictionaryWord(query, false);
                             var textOk = item.IsSentence
                                 ? TextMatch.SentenceOk(item.Text, query)
                                 : TextMatch.WordOk(item.Text, query);
-                            if (routedSentence != item.IsSentence)
+                            if (routedWord == item.IsSentence)
                             {
-                                failure = "route " + (routedSentence ? "sentence" : "word") +
+                                failure = "route " + (routedWord ? "word" : "blocks") +
                                     " != expected " + group + " (ocr: '" + ProvidersCommand.Shorten(query, 30) + "')";
                             }
                             else if (!textOk)
@@ -321,11 +325,7 @@ namespace ScreenDict.Bench
                             {
                                 LookupResult<string> lookup;
                                 WordEntry entry = null;
-                                if (routedSentence)
-                                {
-                                    lookup = FixtureSuite.Sync(coordinator.TranslateSentenceAsync(query, CancellationToken.None, useCache));
-                                }
-                                else
+                                if (routedWord)
                                 {
                                     var wordResult = FixtureSuite.Sync(coordinator.LookupWordAsync(query, CancellationToken.None, useCache));
                                     entry = wordResult.Value;
@@ -336,6 +336,22 @@ namespace ScreenDict.Bench
                                         Source = wordResult.Source,
                                         NetMs = wordResult.NetMs,
                                         DecodeMs = wordResult.DecodeMs
+                                    };
+                                }
+                                else
+                                {
+                                    var blocks = BlockTexts(layout, crop.Size, query);
+                                    var blocksResult = FixtureSuite.Sync(
+                                        coordinator.TranslateBlocksAsync(blocks, CancellationToken.None, useCache));
+                                    lookup = new LookupResult<string>
+                                    {
+                                        Error = blocksResult.Error,
+                                        Value = blocksResult.Error == ErrorCode.None && blocksResult.Value != null
+                                            ? string.Join(" ", blocksResult.Value)
+                                            : "",
+                                        Source = blocksResult.Source,
+                                        NetMs = blocksResult.NetMs,
+                                        DecodeMs = blocksResult.DecodeMs
                                     };
                                 }
                                 timing.Net = lookup.NetMs;
@@ -402,6 +418,25 @@ namespace ScreenDict.Bench
                     result.Fail(id, failure);
             }
             return run;
+        }
+
+        /// <summary>
+        /// Paragraph blocks for a capture: the grouped layout regions in reading order. A layout
+        /// without usable lines (or with no text) degrades to the whole capture as one block.
+        /// </summary>
+        private static string[] BlockTexts(OcrLayout layout, Size cropSize, string fallbackText)
+        {
+            if (layout != null)
+            {
+                var regions = ParagraphLayout.Group(layout, cropSize);
+                var texts = new List<string>(regions.Length);
+                foreach (var region in regions)
+                {
+                    if (region != null && !string.IsNullOrEmpty(region.Text)) texts.Add(region.Text);
+                }
+                if (texts.Count > 0) return texts.ToArray();
+            }
+            return new[] { fallbackText ?? "" };
         }
 
         private static string DisplayWord(WordEntry entry, string fallback)

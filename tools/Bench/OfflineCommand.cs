@@ -34,6 +34,7 @@ namespace ScreenDict.Bench
             NetFixtures(result);
             CoreStoreSm2(result);
             OcrLocal(result, args.Get("corpus", ""));
+            Overlay(result);
             CaptureLocal(result);
             RenderLocal(result);
             StatsSelfCheck(result);
@@ -1165,7 +1166,21 @@ namespace ScreenDict.Bench
             }
         }
 
-        // ---- 4. capture -------------------------------------------------------------------------
+        // ---- 4. overlay -------------------------------------------------------------------------
+
+        private static void Overlay(BenchResult result)
+        {
+            var failuresBefore = result.FailCount;
+            var countBefore = result.Checks.Count;
+            OverlayChecks.Run(result, "offline/overlay");
+            var added = result.Checks.Count - countBefore;
+            var failed = result.FailCount - failuresBefore;
+            result.Check(failed == 0, "offline/overlay",
+                added + " overlay checks passed",
+                failed + "/" + added + " overlay checks failed");
+        }
+
+        // ---- 5. capture -------------------------------------------------------------------------
 
         private static void CaptureLocal(BenchResult result)
         {
@@ -1249,7 +1264,7 @@ namespace ScreenDict.Bench
             result.Fail(id, detail);
         }
 
-        // ---- 5. render probe ---------------------------------------------------------------------
+        // ---- 6. render probe ---------------------------------------------------------------------
 
         private static void RenderLocal(BenchResult result)
         {
@@ -1268,7 +1283,7 @@ namespace ScreenDict.Bench
             }
         }
 
-        // ---- 6. stats self-check -----------------------------------------------------------------
+        // ---- 7. stats self-check -----------------------------------------------------------------
 
         private static void StatsSelfCheck(BenchResult result)
         {

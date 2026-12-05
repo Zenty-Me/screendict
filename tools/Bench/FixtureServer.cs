@@ -5,6 +5,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using ScreenDict.Core;
 
 namespace ScreenDict.Bench
 {
@@ -208,6 +209,35 @@ namespace ScreenDict.Bench
         {
             return "{\"code\":0,\"translateResult\":[[{\"src\":\"The quick brown fox jumps over the lazy dog.\",\"tgt\":\""
                    + text + "\"}]]}";
+        }
+
+        /// <summary>
+        /// Builds a translateResult with one outer slot per paragraph; each slot keeps its own
+        /// segment list, so multi-segment paragraphs and empty slots can be exercised.
+        /// </summary>
+        public static string TranslationSlotsJson(params TextPair[][] slots)
+        {
+            var json = new StringBuilder("{\"code\":0,\"translateResult\":[");
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (i > 0) json.Append(',');
+                json.Append('[');
+                var slot = slots[i] ?? new TextPair[0];
+                for (var j = 0; j < slot.Length; j++)
+                {
+                    if (j > 0) json.Append(',');
+                    json.Append("{\"src\":\"").Append(JsonEscape(slot[j].Text))
+                        .Append("\",\"tgt\":\"").Append(JsonEscape(slot[j].Meaning)).Append("\"}");
+                }
+                json.Append(']');
+            }
+            return json.Append("]}").ToString();
+        }
+
+        private static string JsonEscape(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            return text.Replace("\\", "\\\\").Replace("\"", "\\\"");
         }
 
         public static byte[] EncryptTranslation(string json, string aesKeyText, string aesIvText)
