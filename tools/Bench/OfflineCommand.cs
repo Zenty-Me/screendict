@@ -239,6 +239,315 @@ namespace ScreenDict.Bench
                     return null;
                 });
 
+                Case(result, "offline/core_store_sm2/review_schedule_preview", delegate
+                {
+                    foreach (var q in new[] { 1, 3, 5 })
+                    {
+                        var path = Path.Combine(root, "preview-" + q + ".json");
+                        var store = new JsonStore(path);
+                        store.Upsert(new VocabItem
+                        {
+                            Word = "preview" + q,
+                            AddedAt = now.AddDays(-3),
+                            Context = "ctx",
+                            Phone = "phone",
+                            Definitions = new[] { "def one", "def two" }
+                        });
+
+                        var before = store.Get("preview" + q);
+                        var preview = ReviewSchedule.Preview(before, q, now);
+
+                        // Purity: the source card and its Definitions array must be untouched.
+                        if (before.Reps != 0 || before.Interval != 0 || before.Lapses != 0 ||
+                            before.Due != before.AddedAt || before.HasBeenGraded)
+                            return "q" + q + " Preview mutated its input";
+                        if (before.Ease != 2.5) return "q" + q + " Preview changed the source ease";
+                        if (before.Context != "ctx" || before.Phone != "phone")
+                            return "q" + q + " Preview changed text fields";
+                        if (before.Definitions.Length != 2 || before.Definitions[0] != "def one" ||
+                            before.Definitions[1] != "def two")
+                            return "q" + q + " Preview changed the source definitions";
+
+                        preview.Definitions[0] = "changed";
+                        if (before.Definitions[0] != "def one") return "q" + q + " Preview aliased Definitions";
+
+                        var repeat = ReviewSchedule.Preview(before, q, now);
+                        if (repeat.Reps != preview.Reps || repeat.Interval != preview.Interval ||
+                            Math.Abs(repeat.Ease - preview.Ease) > 1e-9 || repeat.Lapses != preview.Lapses ||
+                            repeat.Due != preview.Due)
+                            return "q" + q + " Preview is not deterministic";
+
+                        // The persisted grade must land on exactly the previewed schedule.
+                        store.Grade("PREVIEW" + q, q, now);
+                        var mismatch = SrsMismatch("q" + q, preview, store.Get("preview" + q));
+                        if (mismatch != null) return "preview differs from Grade: " + mismatch;
+                    }
+                    return null;
+                });
+
+                Case(result, "offline/core_store_sm2/grade_and_save_quota_flag", delegate
+                {
+                    var path = Path.Combine(root, "grade-quota-flag.json");
+                    var store = new JsonStore(path);
+                    store.Upsert(new VocabItem { Word = "quota", AddedAt = now });
+
+                    var first = store.GradeAndSave("QUOTA", 1, now, true);
+                    if (first == null || first.Before == null || first.After == null || first.Usage == null)
+                        return "first receipt is incomplete";
+                    if (first.Before.Item.HasBeenGraded) return "first receipt before was already graded";
+                    if (first.Usage.NewUsed != 1 || first.Usage.ReviewUsed != 0)
+                        return "counting grade left new=" + first.Usage.NewUsed + " review=" + first.Usage.ReviewUsed;
+
+                    int newUsed, reviewUsed;
+                    store.GetDailyUsed(now, out newUsed, out reviewUsed);
+                    if (newUsed != 1 || reviewUsed != 0)
+                        return "counting grade daily new=" + newUsed + " review=" + reviewUsed;
+
+                    var second = store.GradeAndSave("quota", 5, now, false);
+                    var carried = SrsMismatch("second before", first.After, second.Before.Item);
+                    if (carried != null) return "second receipt before is stale: " + carried;
+                    if (second.Usage.NewUsed != 1 || second.Usage.ReviewUsed != 0)
+                        return "no-quota grade changed receipt new=" + second.Usage.NewUsed +
+                               " review=" + second.Usage.ReviewUsed;
+                    store.GetDailyUsed(now, out newUsed, out reviewUsed);
+                    if (newUsed != 1 || reviewUsed != 0)
+                        return "no-quota grade changed daily new=" + newUsed + " review=" + reviewUsed;
+
+                    var after = store.Get("quota");
+                    if (after.Reps != 1 || after.Interval != 1 || Math.Abs(after.Ease - 2.06) > 1e-9 ||
+                        after.Lapses != 1 || !after.HasBeenGraded)
+                        return "no-quota grade did not update SRS: reps=" + after.Reps + " interval=" +
+                               after.Interval + " ease=" + after.Ease + " lapses=" + after.Lapses;
+                    if (after.Due != now.ToUniversalTime().AddDays(1))
+                        return "no-quota grade did not set the next review";
+
+                    if (!File.Exists(path)) return "grade did not persist";
+                    foreach (var leftover in Directory.GetFiles(root, "*.tmp"))
+                        return "temp file left behind: " + leftover;
+
+                    var reloaded = new JsonStore(path);
+                    reloaded.Load();
+                    var persisted = SrsMismatch("reloaded", after, reloaded.Get("quota"));
+                    if (persisted != null) return persisted;
+                    reloaded.GetDailyUsed(now, out newUsed, out reviewUsed);
+                    if (newUsed != 1 || reviewUsed != 0)
+                        return "reloaded quota new=" + newUsed + " review=" + reviewUsed;
+                    return null;
+                });
+
+                Case(result, "offline/core_store_sm2/restore_snapshot_semantics", delegate
+                {
+                    var path = Path.Combine(root, "restore-semantics.json");
+                    var store = new JsonStore(path);
+                    store.Upsert(new VocabItem
+                    {
+                        Word = "undo",
+                        AddedAt = now.AddDays(-2),
+                        Definitions = new[] { "old def" }
+                    });
+                    store.Save();
+
+                    store.GradeAndSave("undo", 5, now, true);
+                    var receipt = store.GradeAndSave("undo", 5, now, true);
+                    int newUsed, reviewUsed;
+                    store.GetDailyUsed(now, out newUsed, out reviewUsed);
+                    if (newUsed != 1 || reviewUsed != 1)
+                        return "setup counters new=" + newUsed + " review=" + reviewUsed;
+
+                    store.Upsert(new VocabItem
+                    {
+                        Word = "UNDO",
+                        Context = "newer ctx",
+                        Phone = "newer phone",
+                        Definitions = new[] { "new def a", "new def b" }
+                    });
+                    store.Upsert(new VocabItem { Word = "added-later", AddedAt = now });
+                    store.Save();
+
+                    store.RestoreSnapshot(receipt.Before);
+
+                    var restored = store.Get("undo");
+                    if (restored == null) return "restored word is missing";
+                    var mismatch = SrsMismatch("restored", receipt.Before.Item, restored);
+                    if (mismatch != null) return mismatch;
+                    if (restored.Context != "newer ctx") return "restore dropped a newer context";
+                    if (restored.Phone != "newer phone") return "restore dropped a newer phone";
+                    if (restored.Definitions.Length != 2 || restored.Definitions[0] != "new def a" ||
+                        restored.Definitions[1] != "new def b") return "restore dropped newer definitions";
+                    if (store.Get("added-later") == null) return "restore dropped a word added after the snapshot";
+
+                    store.GetDailyUsed(now, out newUsed, out reviewUsed);
+                    if (newUsed != 1 || reviewUsed != 0)
+                        return "restore left daily new=" + newUsed + " review=" + reviewUsed;
+                    foreach (var leftover in Directory.GetFiles(root, "*.tmp"))
+                        return "temp file left behind: " + leftover;
+
+                    var reloaded = new JsonStore(path);
+                    reloaded.Load();
+                    mismatch = SrsMismatch("persisted", restored, reloaded.Get("undo"));
+                    if (mismatch != null) return mismatch;
+                    var persisted = reloaded.Get("undo");
+                    if (persisted.Context != "newer ctx" || persisted.Phone != "newer phone" ||
+                        persisted.Definitions.Length != 2) return "restore did not persist newer text fields";
+                    if (reloaded.Get("added-later") == null) return "restore did not persist the later word";
+                    reloaded.GetDailyUsed(now, out newUsed, out reviewUsed);
+                    if (newUsed != 1 || reviewUsed != 0)
+                        return "persisted quota new=" + newUsed + " review=" + reviewUsed;
+
+                    // A failed save must leave the card, the later word and the counters as they were.
+                    var altered = store.Get("undo");
+                    altered.Reps = 42;
+                    altered.Interval = 99;
+                    altered.Ease = 1.5;
+                    altered.Lapses = 7;
+                    altered.Due = now.AddDays(30);
+                    altered.HasBeenGraded = true;
+                    var failing = new GradeSnapshot(altered, new DailyUsage("1999-01-01", 9, 9));
+
+                    File.SetAttributes(path, FileAttributes.ReadOnly);
+                    var threw = false;
+                    try
+                    {
+                        store.RestoreSnapshot(failing);
+                    }
+                    catch (Exception)
+                    {
+                        threw = true;
+                    }
+                    finally
+                    {
+                        File.SetAttributes(path, FileAttributes.Normal);
+                    }
+                    if (!threw) return "restore to a read-only file did not throw";
+
+                    var intact = store.Get("undo");
+                    mismatch = SrsMismatch("rolled back", restored, intact);
+                    if (mismatch != null) return "failed restore left partial changes: " + mismatch;
+                    if (store.Get("added-later") == null) return "failed restore lost the later word";
+                    store.GetDailyUsed(now, out newUsed, out reviewUsed);
+                    if (newUsed != 1 || reviewUsed != 0)
+                        return "failed restore left daily new=" + newUsed + " review=" + reviewUsed;
+                    foreach (var leftover in Directory.GetFiles(root, "*.tmp"))
+                        return "failed restore left a temp file: " + leftover;
+                    return null;
+                });
+
+                Case(result, "offline/core_store_sm2/delete_and_save", delegate
+                {
+                    var path = Path.Combine(root, "delete-and-save.json");
+                    var store = new JsonStore(path);
+                    store.Upsert(new VocabItem { Word = "alpha", AddedAt = now });
+                    store.Upsert(new VocabItem { Word = "beta", AddedAt = now });
+                    store.Save();
+
+                    if (!store.Delete("ALPHA")) return "Delete did not match case-insensitively";
+                    if (store.Get("alpha") != null) return "Delete left the word in memory";
+                    if (store.Delete("alpha")) return "Delete returned true for a missing word";
+                    if (store.Delete(null)) return "Delete returned true for null";
+                    if (store.Delete("   ")) return "Delete returned true for a blank word";
+
+                    // Delete alone is memory-only; the file keeps alpha until a save.
+                    var memoryOnly = new JsonStore(path);
+                    memoryOnly.Load();
+                    if (memoryOnly.Get("alpha") == null) return "Delete persisted without a save";
+
+                    if (!store.DeleteAndSave("BETA")) return "DeleteAndSave did not match case-insensitively";
+                    if (store.Get("beta") != null) return "DeleteAndSave left the word in memory";
+                    if (store.DeleteAndSave("beta")) return "DeleteAndSave returned true for a missing word";
+
+                    var reloaded = new JsonStore(path);
+                    reloaded.Load();
+                    if (reloaded.Count != 0) return "deletions were not persisted: count=" + reloaded.Count;
+                    foreach (var leftover in Directory.GetFiles(root, "*.tmp"))
+                        return "temp file left behind: " + leftover;
+
+                    // A failed save rolls the in-memory deletion back.
+                    var guardedPath = Path.Combine(root, "delete-rollback.json");
+                    var guarded = new JsonStore(guardedPath);
+                    guarded.Upsert(new VocabItem { Word = "gamma", AddedAt = now });
+                    guarded.Save();
+                    File.SetAttributes(guardedPath, FileAttributes.ReadOnly);
+                    var threw = false;
+                    try
+                    {
+                        guarded.DeleteAndSave("GAMMA");
+                    }
+                    catch (Exception)
+                    {
+                        threw = true;
+                    }
+                    finally
+                    {
+                        File.SetAttributes(guardedPath, FileAttributes.Normal);
+                    }
+                    if (!threw) return "DeleteAndSave on a read-only file did not throw";
+                    if (guarded.Get("gamma") == null) return "failed DeleteAndSave lost the in-memory word";
+                    var kept = new JsonStore(guardedPath);
+                    kept.Load();
+                    if (kept.Get("gamma") == null) return "failed DeleteAndSave removed the stored word";
+                    return null;
+                });
+
+                Case(result, "offline/core_store_sm2/settings_new_keys", delegate
+                {
+                    var path = Path.Combine(root, "settings-new-keys.json");
+                    var file = new SettingsFile(path);
+                    var defaults = file.Load();
+                    if (defaults.QuickHotkeyModifiers != 1 || defaults.QuickHotkeyVk != 81 ||
+                        !defaults.ReviewAutoAudio)
+                        return "missing-file defaults mod=" + defaults.QuickHotkeyModifiers + " vk=" +
+                               defaults.QuickHotkeyVk + " autoAudio=" + defaults.ReviewAutoAudio;
+
+                    defaults.QuickHotkeyModifiers = 3;
+                    defaults.QuickHotkeyVk = 112;
+                    defaults.ReviewAutoAudio = false;
+                    file.Save(defaults);
+
+                    var loaded = new SettingsFile(path).Load();
+                    if (loaded.QuickHotkeyModifiers != 3 || loaded.QuickHotkeyVk != 112 ||
+                        loaded.ReviewAutoAudio)
+                        return "roundtrip mod=" + loaded.QuickHotkeyModifiers + " vk=" +
+                               loaded.QuickHotkeyVk + " autoAudio=" + loaded.ReviewAutoAudio;
+
+                    // An explicit false survives a re-save and a second reload.
+                    new SettingsFile(path).Save(loaded);
+                    var again = new SettingsFile(path).Load();
+                    if (again.ReviewAutoAudio) return "explicit false was lost on re-save";
+                    if (again.QuickHotkeyModifiers != 3 || again.QuickHotkeyVk != 112)
+                        return "quick hotkey lost on re-save";
+
+                    File.WriteAllText(path, "{\"version\":1}", new UTF8Encoding(false));
+                    var missing = new SettingsFile(path).Load();
+                    if (missing.QuickHotkeyModifiers != 1 || missing.QuickHotkeyVk != 81 ||
+                        !missing.ReviewAutoAudio) return "missing keys did not fall back";
+
+                    File.WriteAllText(path,
+                        "{\"version\":1,\"quickHotkeyModifiers\":null,\"quickHotkeyVk\":null," +
+                        "\"reviewAutoAudio\":null}", new UTF8Encoding(false));
+                    var nulls = new SettingsFile(path).Load();
+                    if (nulls.QuickHotkeyModifiers != 1 || nulls.QuickHotkeyVk != 81 ||
+                        !nulls.ReviewAutoAudio) return "null keys did not fall back";
+
+                    // String-encoded values that Convert understands still load cleanly.
+                    File.WriteAllText(path,
+                        "{\"version\":1,\"quickHotkeyVk\":\"65\",\"reviewAutoAudio\":\"false\"}",
+                        new UTF8Encoding(false));
+                    var coerced = new SettingsFile(path).Load();
+                    if (coerced.QuickHotkeyVk != 65) return "string vk did not load as 65";
+                    if (coerced.ReviewAutoAudio) return "string 'false' did not load as false";
+
+                    // A malformed value is rejected as a data error and the file is not rewritten.
+                    var malformed = "{\"version\":1,\"quickHotkeyVk\":\"eighty-one\"}";
+                    File.WriteAllText(path, malformed, new UTF8Encoding(false));
+                    var threw = false;
+                    try { new SettingsFile(path).Load(); }
+                    catch (FormatException) { threw = true; }
+                    catch (InvalidDataException) { threw = true; }
+                    if (!threw) return "malformed quickHotkeyVk was accepted";
+                    if (File.ReadAllText(path) != malformed) return "a failed load rewrote settings.json";
+                    return null;
+                });
+
                 Case(result, "offline/core_store_sm2/timing_log_rotation", delegate
                 {
                     var path = Path.Combine(root, "timing.jsonl");
@@ -725,7 +1034,8 @@ namespace ScreenDict.Bench
             var failed = result.FailCount - failuresBefore;
             result.Check(failed == 0, "offline/core_store_sm2",
                 "text rules, SM-2, quotas, atomic save, settings, timing log fields, file cache ttl/persistence/" +
-                "corruption, stale fallback matrix, mixed useCache single-flight and coordinator verified",
+                "corruption, stale fallback matrix, mixed useCache single-flight and coordinator verified; " +
+                "review preview purity, no-quota grade, snapshot restore/rollback, delete and new settings keys verified",
                 failed + " core/store checks failed");
         }
 
@@ -1018,6 +1328,24 @@ namespace ScreenDict.Bench
             watch.Stop();
             if (failure == null) result.Pass(id, "ok", watch.Elapsed.TotalMilliseconds);
             else result.Fail(id, failure);
+        }
+
+        private static string SrsMismatch(string label, VocabItem expected, VocabItem actual)
+        {
+            if (expected == null) return label + ": expected card missing";
+            if (actual == null) return label + ": card missing";
+            if (actual.Reps != expected.Reps) return label + ": reps " + actual.Reps + " != " + expected.Reps;
+            if (actual.Interval != expected.Interval)
+                return label + ": interval " + actual.Interval + " != " + expected.Interval;
+            if (Math.Abs(actual.Ease - expected.Ease) > 1e-9)
+                return label + ": ease " + actual.Ease + " != " + expected.Ease;
+            if (actual.Lapses != expected.Lapses)
+                return label + ": lapses " + actual.Lapses + " != " + expected.Lapses;
+            if (actual.Due != expected.Due)
+                return label + ": next review " + actual.Due + " != " + expected.Due;
+            if (actual.HasBeenGraded != expected.HasBeenGraded)
+                return label + ": hasBeenGraded " + actual.HasBeenGraded + " != " + expected.HasBeenGraded;
+            return null;
         }
 
         // ---- fakes ------------------------------------------------------------------------------
