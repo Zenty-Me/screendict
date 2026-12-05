@@ -58,8 +58,8 @@ namespace ScreenDict.Core
 
     public sealed class AppSettings
     {
-        public int HotkeyModifiers { get; set; } = 3;
-        public int HotkeyVk { get; set; } = 68;
+        public int HotkeyModifiers { get; set; } = 1;
+        public int HotkeyVk { get; set; } = 90;
         public int DailyNewLimit { get; set; } = 100;
         public int DailyReviewLimit { get; set; } = 100;
         public bool UsAudio { get; set; } = true;

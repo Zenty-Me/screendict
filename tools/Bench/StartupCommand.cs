@@ -15,9 +15,8 @@ namespace ScreenDict.Bench
     public static class StartupCommand
     {
         private const int ModAlt = 0x0001;
-        private const int ModControl = 0x0002;
         private const int ModNoRepeat = 0x4000;
-        private const int VkD = 0x44;
+        private const int VkZ = 0x5A;
         private const int ErrorHotkeyAlreadyRegistered = 1409;
 
         public static int Run(string[] argv)
@@ -94,7 +93,7 @@ namespace ScreenDict.Bench
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
 
-                var hotkeyRegistered = RegisterHotKey(IntPtr.Zero, 0xBEEF, ModControl | ModAlt | ModNoRepeat, VkD);
+                var hotkeyRegistered = RegisterHotKey(IntPtr.Zero, 0xBEEF, ModAlt | ModNoRepeat, VkZ);
 
                 using (var icon = new NotifyIcon())
                 {
@@ -241,19 +240,19 @@ namespace ScreenDict.Bench
         private static void ProbeCandidateHotkey(BenchResult result)
         {
             var id = 0xBEF0;
-            var ok = RegisterHotKey(IntPtr.Zero, id, ModControl | ModAlt | ModNoRepeat, VkD);
+            var ok = RegisterHotKey(IntPtr.Zero, id, ModAlt | ModNoRepeat, VkZ);
             if (ok)
             {
                 UnregisterHotKey(IntPtr.Zero, id);
-                result.Pass("startup/hotkey_ctrl_alt_d", "free (registered and released)");
+                result.Pass("startup/hotkey_alt_z", "free (registered and released)");
                 return;
             }
 
             var code = Marshal.GetLastWin32Error();
             if (code == ErrorHotkeyAlreadyRegistered)
-                result.Fail("startup/hotkey_ctrl_alt_d", "busy: ERROR_HOTKEY_ALREADY_REGISTERED (1409)");
+                result.Fail("startup/hotkey_alt_z", "busy: ERROR_HOTKEY_ALREADY_REGISTERED (1409)");
             else
-                result.Fail("startup/hotkey_ctrl_alt_d", "RegisterHotKey failed with win32 error " + code);
+                result.Fail("startup/hotkey_alt_z", "RegisterHotKey failed with win32 error " + code);
         }
 
         private static void WaitOrKill(Process process, int timeoutMs)

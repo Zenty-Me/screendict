@@ -16,7 +16,7 @@ namespace ScreenDict.Bench
     /// <summary>e2e and workflow: drive a real ScreenDict.exe through injected hotkey + drag selection.</summary>
     public static class AppCommand
     {
-        private const string Hotkey = "Ctrl+Alt+D";
+        private const string Hotkey = "Alt+Z";
 
         public static int RunE2E(string[] argv)
         {
@@ -206,7 +206,7 @@ namespace ScreenDict.Bench
                     {
                         window.ShowAndActivate();
                         var foreground = Native.GetForegroundWindow();
-                        InputSim.HotkeyCtrlAltD();
+                        InputSim.HotkeyAltZ();
                         Thread.Sleep(400);
                         InputSim.Drag(window.ScreenRect, 3);
 
@@ -357,7 +357,7 @@ namespace ScreenDict.Bench
                     window.ShowAndActivate();
                     var foreground = Native.GetForegroundWindow();
                     var fromLine = driver.CountTimingLines();
-                    InputSim.HotkeyCtrlAltD();
+                    InputSim.HotkeyAltZ();
                     Thread.Sleep(400);
                     InputSim.Drag(window.ScreenRect, 3);
                     Dictionary<string, object> record;
@@ -396,7 +396,7 @@ namespace ScreenDict.Bench
                 {
                     window.ShowAndActivate();
                     var before = driver.CountTimingLines();
-                    InputSim.HotkeyCtrlAltD();
+                    InputSim.HotkeyAltZ();
                     Thread.Sleep(400);
                     // Esc must land while the marquee is still held; releasing first would confirm the lookup.
                     InputSim.BeginDragWithoutRelease(window.ScreenRect, 3);
@@ -428,7 +428,7 @@ namespace ScreenDict.Bench
                     window.ShowAndActivate();
                     var foreground = Native.GetForegroundWindow();
                     var fromLine = driver.CountTimingLines();
-                    InputSim.HotkeyCtrlAltD(true);
+                    InputSim.HotkeyAltZ(true);
                     Thread.Sleep(400);
                     InputSim.Drag(window.ScreenRect, 3);
                     Dictionary<string, object> record;
@@ -479,7 +479,7 @@ namespace ScreenDict.Bench
                     window.ShowAndActivate();
                     var foreground = Native.GetForegroundWindow();
                     var fromLine = driver.CountTimingLines();
-                    InputSim.HotkeyCtrlAltD();
+                    InputSim.HotkeyAltZ();
                     Thread.Sleep(400);
                     InputSim.Drag(window.ScreenRect, 3);
                     Dictionary<string, object> record;
@@ -623,7 +623,7 @@ namespace ScreenDict.Bench
                 {
                     window.ShowAndActivate();
                     var fromLine = driver.CountTimingLines();
-                    InputSim.HotkeyCtrlAltD();
+                    InputSim.HotkeyAltZ();
                     Thread.Sleep(400);
                     InputSim.Drag(window.ScreenRect, 3);
                     Dictionary<string, object> again;
@@ -1278,10 +1278,9 @@ namespace ScreenDict.Bench
         private const uint KeyUp = 0x0002;
         private const uint MouseLeftDown = 0x0002;
         private const uint MouseLeftUp = 0x0004;
-        private const byte VkControl = 0x11;
         private const byte VkMenu = 0x12;
         private const byte VkShift = 0x10;
-        private const byte VkD = 0x44;
+        private const byte VkZ = 0x5A;
         private const byte VkEscape = 0x1B;
 
         [DllImport("user32.dll")]
@@ -1311,18 +1310,16 @@ namespace ScreenDict.Bench
             Thread.Sleep(80);
         }
 
-        public static void HotkeyCtrlAltD(bool shift = false)
+        public static void HotkeyAltZ(bool shift = false)
         {
-            keybd_event(VkControl, 0, KeyDown, UIntPtr.Zero);
             keybd_event(VkMenu, 0, KeyDown, UIntPtr.Zero);
             if (shift) keybd_event(VkShift, 0, KeyDown, UIntPtr.Zero);
             Thread.Sleep(20);
-            keybd_event(VkD, 0, KeyDown, UIntPtr.Zero);
+            keybd_event(VkZ, 0, KeyDown, UIntPtr.Zero);
             Thread.Sleep(50);
-            keybd_event(VkD, 0, KeyUp, UIntPtr.Zero);
+            keybd_event(VkZ, 0, KeyUp, UIntPtr.Zero);
             if (shift) keybd_event(VkShift, 0, KeyUp, UIntPtr.Zero);
             keybd_event(VkMenu, 0, KeyUp, UIntPtr.Zero);
-            keybd_event(VkControl, 0, KeyUp, UIntPtr.Zero);
         }
 
         public static void Escape()

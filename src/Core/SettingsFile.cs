@@ -56,8 +56,8 @@ namespace ScreenDict.Core
 
                 var settings = new AppSettings
                 {
-                    HotkeyModifiers = JsonValues.GetInt(root, "hotkeyModifiers", 3),
-                    HotkeyVk = JsonValues.GetInt(root, "hotkeyVk", 68),
+                    HotkeyModifiers = JsonValues.GetInt(root, "hotkeyModifiers", 1),
+                    HotkeyVk = JsonValues.GetInt(root, "hotkeyVk", 90),
                     DailyNewLimit = JsonValues.GetInt(root, "dailyNewLimit", 100),
                     DailyReviewLimit = JsonValues.GetInt(root, "dailyReviewLimit", 100),
                     UsAudio = JsonValues.GetBool(root, "usAudio", true),

@@ -214,7 +214,7 @@ namespace ScreenDict.Bench
                     var path = Path.Combine(root, "settings.json");
                     var file = new SettingsFile(path);
                     var defaults = file.Load();
-                    if (defaults.HotkeyModifiers != 3 || defaults.HotkeyVk != 68) return "defaults wrong";
+                    if (defaults.HotkeyModifiers != 1 || defaults.HotkeyVk != 90) return "defaults wrong";
 
                     defaults.DailyNewLimit = 37;
                     defaults.UsAudio = false;
