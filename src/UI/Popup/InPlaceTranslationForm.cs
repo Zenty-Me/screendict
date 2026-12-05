@@ -203,7 +203,8 @@ namespace ScreenDict.UI.Popup
 
                 Relayout(true, true);
                 // A new capture must not inherit a stale Esc swallow from the previous overlay.
-                if (_swallowingEsc && !IsDown(PopupNative.VK_ESCAPE)) EndEscSwallow();
+                // Clear the swallow state only: the hook is shared and stays up for this overlay.
+                if (_swallowingEsc && !IsDown(PopupNative.VK_ESCAPE)) ClearEscSwallow();
                 InstallKeyboardHook();
                 Invalidate();
             }
@@ -460,6 +461,8 @@ namespace ScreenDict.UI.Popup
             if (disposing)
             {
                 EndEscSwallow();
+                // EndEscSwallow keeps a visible overlay's hook, so dispose always drops it.
+                UninstallKeyboardHook();
                 if (_escTimer != null)
                 {
                     _escTimer.Tick -= OnEscSwallowTimeout;
@@ -1306,14 +1309,25 @@ namespace ScreenDict.UI.Popup
         /// <summary>Safety net for a lost KEYUP that would otherwise leave Esc swallowed.</summary>
         private void OnEscSwallowTimeout(object sender, EventArgs e)
         {
+            // A physically held Esc still repeats keydowns: ending swallow now would leak those
+            // repeats and the release into the window that regained focus. Re-check next tick.
+            if (IsDown(PopupNative.VK_ESCAPE)) return;
             EndEscSwallow();
         }
 
         private void EndEscSwallow()
         {
+            ClearEscSwallow();
+            // A newer capture can already be visible: its Tab/C/Esc needs the same shared hook.
+            if (!Visible || IsDisposed) UninstallKeyboardHook();
+        }
+
+        /// <summary>Leaves swallow-only mode without deciding the keyboard hook's lifetime.</summary>
+        private void ClearEscSwallow()
+        {
             _swallowingEsc = false;
             if (_escTimer != null) _escTimer.Stop();
-            UninstallKeyboardHook();
+            _consumedKeys.Remove(PopupNative.VK_ESCAPE);
         }
 
         private bool IsShortcutContext()
