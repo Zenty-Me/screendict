@@ -101,6 +101,14 @@ namespace ScreenDict.UI.Popup
         private UndoEntry _pendingUndo;
         private string _pendingDeleteWord = "";
         private bool _autoAudioRevert;
+        private bool _pendingAutoAudio;
+        private bool _hasPendingAutoAudio;
+
+        // Receipts still owed by operations that were in flight when ShowSession opened a new
+        // session. They arrive in submission order, so each one is consumed here and dropped.
+        private int _staleGrades;
+        private int _staleUndos;
+        private string _staleDeleteWord = "";
 
         private string _error = "";
         private List<string> _errorLines = new List<string>();
@@ -249,6 +257,10 @@ namespace ScreenDict.UI.Popup
             _index = 0;
             _answered = false;
             _busy = false;
+            if (_inflight != null) _staleGrades++;
+            if (_pendingUndo != null) _staleUndos++;
+            if (_pendingDeleteWord.Length > 0) _staleDeleteWord = _pendingDeleteWord;
+            _hasPendingAutoAudio = false;
             _finished = false;
             _pendingDeleteWord = "";
             _inflight = null;
@@ -317,7 +329,10 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
+            if (ConsumeStaleGrade()) return;
             if (!_busy || _inflight == null) return;
+            if (receipt != null && receipt.After != null && !string.IsNullOrEmpty(_inflight.Word) &&
+                !SameWord(receipt.After.Word, _inflight.Word)) return;
             _busy = false;
 
             if (receipt == null || !string.IsNullOrEmpty(error))
@@ -340,6 +355,7 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
+            if (ConsumeStaleGrade()) return;
             if (!_busy || _inflight == null) return;
             _busy = false;
 
@@ -377,6 +393,11 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
+            if (_staleUndos > 0)
+            {
+                _staleUndos--;
+                return;
+            }
             if (!_busy || _pendingUndo == null) return;
             _busy = false;
 
@@ -432,7 +453,14 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
-            if (!_busy || _pendingDeleteWord.Length == 0) return;
+            if (_staleDeleteWord.Length > 0)
+            {
+                bool sameWord = string.Equals(_staleDeleteWord, word, StringComparison.OrdinalIgnoreCase);
+                _staleDeleteWord = "";
+                if (!sameWord) return;
+            }
+            if (!_busy || string.IsNullOrEmpty(_pendingDeleteWord)) return;
+            if (!string.Equals(_pendingDeleteWord, word, StringComparison.OrdinalIgnoreCase)) return;
             _busy = false;
             string target = _pendingDeleteWord;
             _pendingDeleteWord = "";
@@ -467,9 +495,12 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
+            if (!_hasPendingAutoAudio) return;
+            _hasPendingAutoAudio = false;
+
             if (!ok)
             {
-                _autoAudio = _autoAudioRevert;
+                if (_autoAudio == _pendingAutoAudio) _autoAudio = _autoAudioRevert;
                 _error = string.IsNullOrEmpty(error) ? "发音设置保存失败" : error;
             }
             else
@@ -558,6 +589,13 @@ namespace ScreenDict.UI.Popup
             RelayoutSafe();
             Invalidate();
             TryAutoAudio();
+        }
+
+        private bool ConsumeStaleGrade()
+        {
+            if (_staleGrades <= 0) return false;
+            _staleGrades--;
+            return true;
         }
 
         private void ReplaceAll(VocabItem item)
@@ -724,6 +762,8 @@ namespace ScreenDict.UI.Popup
         {
             _autoAudio = !_autoAudio;
             _autoAudioRevert = !_autoAudio;
+            _pendingAutoAudio = _autoAudio;
+            _hasPendingAutoAudio = true;
             _error = "";
             RelayoutSafe();
             Invalidate();
