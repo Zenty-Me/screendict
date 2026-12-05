@@ -404,12 +404,11 @@ namespace ScreenDict.UI.Popup
             Cursor = Cursors.Default;
             EnsureMeasure();
 
-            // The card always renders non-actively. TrayContext decides whether a stale round may
-            // still show at all; the popup itself never drops a requested card silently.
-            IntPtr currentFg = PopupNative.GetForegroundWindow();
-            IntPtr boundSource = sourceWindow != IntPtr.Zero && sourceWindow != Handle
-                ? sourceWindow
-                : (currentFg == Handle ? IntPtr.Zero : currentFg);
+            // Bind the card to the window the round was started in, never to whatever happens to be
+            // in front when the result arrives: a late result must not start swallowing the keys of
+            // an app the user switched to meanwhile. An unbound round (zero source) keeps passing
+            // every key through; only the popup itself falls back to owning the keyboard.
+            IntPtr boundSource = sourceWindow == Handle ? IntPtr.Zero : sourceWindow;
 
             if (!IsHandleCreated)
             {
