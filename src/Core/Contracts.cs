@@ -29,6 +29,30 @@ namespace ScreenDict.Core
         public string Meaning { get; set; } = "";
     }
 
+    public sealed class OcrTextRegion
+    {
+        public OcrTextRegion(string text, Rectangle bounds)
+        {
+            Text = text ?? "";
+            Bounds = bounds;
+        }
+
+        public string Text { get; }
+        public Rectangle Bounds { get; } // physical pixels relative to the crop
+    }
+
+    public sealed class OcrLayout
+    {
+        public OcrLayout(string text, OcrTextRegion[] lines)
+        {
+            Text = text ?? "";
+            Lines = lines ?? new OcrTextRegion[0];
+        }
+
+        public string Text { get; }
+        public OcrTextRegion[] Lines { get; }
+    }
+
     public sealed class WordEntry
     {
         public string Word { get; set; } = "";
@@ -177,6 +201,17 @@ namespace ScreenDict.Core
         string CurrentLanguage { get; }
         string[] AvailableLanguages { get; }
         Task<LookupResult<string>> RecognizeAsync(Bitmap bitmap, CancellationToken ct);
+    }
+
+    public interface ILayoutOcrService : IOcrService
+    {
+        Task<LookupResult<OcrLayout>> RecognizeLayoutAsync(Bitmap bitmap, CancellationToken ct);
+    }
+
+    public interface ICaptureSentenceProvider : ISentenceProvider
+    {
+        // TextPair.Text = paragraph src, TextPair.Meaning = paragraph tgt, outer slots preserved.
+        Task<LookupResult<TextPair[]>> TranslateToChineseParagraphsAsync(string text, CancellationToken ct);
     }
 
     public interface IStore
