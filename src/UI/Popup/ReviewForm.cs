@@ -100,14 +100,14 @@ namespace ScreenDict.UI.Popup
         private UndoEntry _inflight;
         private UndoEntry _pendingUndo;
         private string _pendingDeleteWord = "";
-        private bool _autoAudioRevert;
-        private bool _pendingAutoAudio;
-        private bool _hasPendingAutoAudio;
+        private bool _savedAutoAudio = true;
+        private readonly Queue<bool> _pendingAudio = new Queue<bool>();
 
         // Receipts still owed by operations that were in flight when ShowSession opened a new
         // session. They arrive in submission order, so each one is consumed here and dropped.
         private int _staleGrades;
         private int _staleUndos;
+        private int _staleAudioReceipts;
         private string _staleDeleteWord = "";
 
         private string _error = "";
@@ -260,7 +260,9 @@ namespace ScreenDict.UI.Popup
             if (_inflight != null) _staleGrades++;
             if (_pendingUndo != null) _staleUndos++;
             if (_pendingDeleteWord.Length > 0) _staleDeleteWord = _pendingDeleteWord;
-            _hasPendingAutoAudio = false;
+            _staleAudioReceipts += _pendingAudio.Count;
+            _pendingAudio.Clear();
+            _savedAutoAudio = autoAudio;
             _finished = false;
             _pendingDeleteWord = "";
             _inflight = null;
@@ -337,6 +339,7 @@ namespace ScreenDict.UI.Popup
 
             if (receipt == null || !string.IsNullOrEmpty(error))
             {
+                _inflight = null;
                 _error = string.IsNullOrEmpty(error) ? "保存失败，请重试" : error;
                 RelayoutSafe();
                 Invalidate();
@@ -361,6 +364,7 @@ namespace ScreenDict.UI.Popup
 
             if (!success)
             {
+                _inflight = null;
                 _error = string.IsNullOrEmpty(errorMessage) ? "保存失败，请重试" : errorMessage;
                 RelayoutSafe();
                 Invalidate();
@@ -403,6 +407,7 @@ namespace ScreenDict.UI.Popup
 
             if (!ok)
             {
+                _pendingUndo = null;
                 _error = string.IsNullOrEmpty(error) ? "撤销失败，请重试" : error;
                 RelayoutSafe();
                 Invalidate();
@@ -495,17 +500,24 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
-            if (!_hasPendingAutoAudio) return;
-            _hasPendingAutoAudio = false;
-
-            if (!ok)
+            if (_staleAudioReceipts > 0)
             {
-                if (_autoAudio == _pendingAutoAudio) _autoAudio = _autoAudioRevert;
-                _error = string.IsNullOrEmpty(error) ? "发音设置保存失败" : error;
+                _staleAudioReceipts--;
+                return;
+            }
+            if (_pendingAudio.Count == 0) return;
+
+            bool written = _pendingAudio.Dequeue();
+            if (ok)
+            {
+                _savedAutoAudio = written;
+                _error = "";
             }
             else
             {
-                _error = "";
+                // Roll back only once the queue drained; an older write is still pending otherwise.
+                if (_pendingAudio.Count == 0) _autoAudio = _savedAutoAudio;
+                _error = string.IsNullOrEmpty(error) ? "发音设置保存失败" : error;
             }
             RelayoutSafe();
             Invalidate();
@@ -692,6 +704,7 @@ namespace ScreenDict.UI.Popup
 
         private void TryAutoAudio()
         {
+            if (!Visible) return;
             if (!_autoAudio || _vocabMode || _finished || _queue.Count == 0) return;
             SessionCard card = CurrentCard();
             VocabItem item = card == null ? null : card.Item;
@@ -760,16 +773,15 @@ namespace ScreenDict.UI.Popup
 
         private void ToggleAutoAudio()
         {
-            _autoAudio = !_autoAudio;
-            _autoAudioRevert = !_autoAudio;
-            _pendingAutoAudio = _autoAudio;
-            _hasPendingAutoAudio = true;
+            bool next = !_autoAudio;
+            _autoAudio = next;
+            _pendingAudio.Enqueue(next);
             _error = "";
             RelayoutSafe();
             Invalidate();
 
             Action<bool> handler = AutoAudioChanged;
-            if (handler != null) handler(_autoAudio);
+            if (handler != null) handler(next);
         }
 
         private void SubmitGrade(int quality)
