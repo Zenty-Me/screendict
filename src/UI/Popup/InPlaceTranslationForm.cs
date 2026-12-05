@@ -1,0 +1,1301 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using ScreenDict.Core;
+
+namespace ScreenDict.UI.Popup
+{
+    /// <summary>
+    /// Non-modal overlay that redraws the captured crop at the same physical screen position and
+    /// replaces every translated text block in place, with a compact toolbar attached to the image.
+    /// </summary>
+    public sealed class InPlaceTranslationForm : Form
+    {
+        private const string TextFamily = "Microsoft YaHei UI";
+
+        private const int ToolbarHeightLogical = 34;
+        private const int ButtonHeightLogical = 24;
+        private const int ButtonPadLogical = 10;
+        private const int ToolbarPadLogical = 10;
+        private const int ItemGapLogical = 6;
+        private const int StatusSlotLogical = 52;
+        private const int MaxLabelLogical = 300;
+        private const int StatusIntervalMs = 1800;
+        private const int MaxPaintedGenerations = 64;
+
+        private const int WsExNoActivate = 0x08000000;
+        private const int WsExToolWindow = 0x00000080;
+        private const int WsExTopMost = 0x00000008;
+
+        private enum Mode
+        {
+            Loading,
+            Translated,
+            Error
+        }
+
+        private enum Placement
+        {
+            Above,
+            Below,
+            Inside
+        }
+
+        private Mode _mode;
+        private Placement _placement;
+        private int _generation;
+
+        private Bitmap _crop;
+        private Bitmap _translatedLayer;
+        private Rectangle _screenRect;
+        private OcrTextRegion[] _blocks;
+        private string[] _translations;
+        private IntPtr _sourceWindow;
+
+        private bool _showTranslated;
+        private ErrorCode _error;
+        private bool _canRetry;
+        private bool _retrySubmitted;
+
+        private string _status;
+        private int _statusGeneration;
+
+        private float _scale = 1f;
+        private int _toolbarH;
+        private int _toolbarW;
+        private Point _imageOffset;
+        private Point _toolbarOffset;
+        private int _imageW;
+        private int _imageH;
+
+        private Rectangle _originalRect;
+        private Rectangle _translatedRect;
+        private Rectangle _copyRect;
+        private Rectangle _closeRect;
+        private Rectangle _retryRect;
+        private Rectangle _labelRect;
+        private string _labelText;
+        private Color _labelColor = PopupTheme.TextSecondary;
+
+        private int _hover = -1;
+        private bool _dragging;
+        private PopupNative.POINT _dragOrigin;
+        private Point _dragWindowOrigin;
+
+        private readonly HashSet<int> _consumedKeys = new HashSet<int>();
+        private readonly HashSet<int> _paintedGenerations = new HashSet<int>();
+        private int? _pendingPaintGeneration;
+
+        private IntPtr _kbHook;
+        private PopupNative.LowLevelProc _kbProc;
+
+        private Timer _statusTimer;
+
+        private Font _labelFont;
+        private Font _buttonFont;
+        private Bitmap _measureBitmap;
+        private Graphics _measureGraphics;
+        private readonly StringFormat _centerFormat;
+        private readonly StringFormat _leftMiddleFormat;
+
+        private bool _probe;
+
+        public InPlaceTranslationForm()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            DoubleBuffered = true;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            AutoScaleMode = AutoScaleMode.None;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            BackColor = PopupTheme.Background;
+            ForeColor = PopupTheme.TextPrimary;
+            Text = "ScreenDict 原位翻译";
+
+            _centerFormat = new StringFormat(StringFormat.GenericTypographic);
+            _centerFormat.Alignment = StringAlignment.Center;
+            _centerFormat.LineAlignment = StringAlignment.Center;
+            _centerFormat.FormatFlags |= StringFormatFlags.NoWrap;
+
+            _leftMiddleFormat = new StringFormat(StringFormat.GenericTypographic);
+            _leftMiddleFormat.Alignment = StringAlignment.Near;
+            _leftMiddleFormat.LineAlignment = StringAlignment.Center;
+            _leftMiddleFormat.FormatFlags |= StringFormatFlags.NoWrap;
+        }
+
+        /// <summary>Raised when the user closes the overlay (Esc or the close button).</summary>
+        public event EventHandler Dismissed;
+
+        /// <summary>Raised when the user asks for another lookup of the current crop.</summary>
+        public event EventHandler RetryRequested;
+
+        /// <summary>
+        /// Raised once per generation with a <see cref="Stopwatch"/> timestamp when the first
+        /// translated (or failure) frame has been painted.
+        /// </summary>
+        public event EventHandler<long> FirstResultPainted;
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WsExNoActivate | WsExToolWindow | WsExTopMost;
+                return cp;
+            }
+        }
+
+        /// <summary>Takes ownership of <paramref name="ownedCrop"/> and shows the loading state.</summary>
+        public void ShowCapture(int generation, Bitmap ownedCrop, Rectangle screenRect, IntPtr sourceWindow, OcrTextRegion[] blocks)
+        {
+            DisposeCrop();
+            DisposeLayer();
+
+            _crop = ownedCrop;
+            try
+            {
+                _mode = Mode.Loading;
+                _generation = generation;
+                _screenRect = screenRect;
+                _blocks = blocks ?? new OcrTextRegion[0];
+                _translations = new string[0];
+                _showTranslated = false;
+                _error = ErrorCode.None;
+                _canRetry = false;
+                _retrySubmitted = false;
+                _pendingPaintGeneration = null;
+                _status = "";
+                _statusGeneration = 0;
+                StopStatusTimer();
+
+                _imageW = Math.Max(1, screenRect.Width);
+                _imageH = Math.Max(1, screenRect.Height);
+
+                EnsureMeasure();
+                EnsureHandle();
+                // Never compare against our own handle: the overlay borrows the hook from the
+                // window that was in front when the capture started.
+                _sourceWindow = sourceWindow == Handle ? IntPtr.Zero : sourceWindow;
+
+                _scale = Math.Max(0.5f, PopupNative.GetDpiForWindowSafe(Handle) / 96f);
+                RebuildFonts();
+
+                Relayout(true, true);
+                InstallKeyboardHook();
+                Invalidate();
+            }
+            catch
+            {
+                if (ReferenceEquals(_crop, ownedCrop))
+                {
+                    _crop = null;
+                    if (ownedCrop != null) ownedCrop.Dispose();
+                }
+                throw;
+            }
+        }
+
+        /// <summary>Returns to the loading state for a new attempt on the same crop.</summary>
+        public void BeginRetry(int generation)
+        {
+            _generation = generation;
+            _mode = Mode.Loading;
+            _showTranslated = false;
+            _canRetry = false;
+            _retrySubmitted = false;
+            _error = ErrorCode.None;
+            _translations = new string[0];
+            _pendingPaintGeneration = null;
+            _status = "";
+            StopStatusTimer();
+            DisposeLayer();
+
+            if (IsHandleCreated && Visible) Relayout(false, false);
+        }
+
+        /// <summary>Shows the translated layer for <paramref name="generation"/>.</summary>
+        public void ShowTranslation(int generation, string[] translations, string source)
+        {
+            if (generation != _generation) return;
+
+            _translations = translations ?? new string[0];
+            BuildTranslatedLayer();
+            _mode = Mode.Translated;
+            _showTranslated = true;
+            _error = ErrorCode.None;
+            _canRetry = false;
+            _retrySubmitted = false;
+            _pendingPaintGeneration = generation;
+            _status = "";
+            StopStatusTimer();
+
+            if (IsHandleCreated && Visible) Relayout(false, false);
+            Invalidate();
+        }
+
+        /// <summary>Shows the failure state, keeping the original crop visible.</summary>
+        public void ShowFailure(int generation, ErrorCode error, bool canRetry)
+        {
+            if (generation != _generation) return;
+
+            DisposeLayer();
+            _mode = Mode.Error;
+            _error = error;
+            _canRetry = canRetry;
+            _retrySubmitted = false;
+            _showTranslated = false;
+            _pendingPaintGeneration = generation;
+            _status = "";
+            StopStatusTimer();
+
+            if (IsHandleCreated && Visible) Relayout(false, false);
+            Invalidate();
+        }
+
+        /// <summary>Hides the overlay without notifying the host.</summary>
+        public void Dismiss()
+        {
+            HideInternal(false);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(PopupTheme.Background);
+
+            if (_crop != null && _imageW > 0 && _imageH > 0)
+            {
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.None;
+                Rectangle imageRect = new Rectangle(_imageOffset.X, _imageOffset.Y, _imageW, _imageH);
+                g.DrawImage(_crop, imageRect);
+                if (_mode == Mode.Translated && _showTranslated && _translatedLayer != null)
+                {
+                    g.DrawImage(_translatedLayer, imageRect);
+                }
+            }
+
+            if (_toolbarH > 0 && _toolbarW > 0)
+            {
+                if (_placement == Placement.Inside)
+                {
+                    // Overlaid on the image: keep the strip as narrow as the toolbar itself.
+                    Rectangle pill = new Rectangle(_toolbarOffset.X, _toolbarOffset.Y, _toolbarW, _toolbarH);
+                    int radius = S(6);
+                    PopupTheme.FillRoundRect(g, pill, radius, PopupTheme.FooterBackground);
+                    using (Pen pen = new Pen(PopupTheme.Border))
+                    using (GraphicsPath path = PopupTheme.RoundedPath(new Rectangle(pill.X, pill.Y, pill.Width - 1, pill.Height - 1), radius))
+                    {
+                        g.DrawPath(pen, path);
+                    }
+                }
+                else
+                {
+                    Rectangle strip = new Rectangle(0, _toolbarOffset.Y, ClientSize.Width, _toolbarH);
+                    using (SolidBrush brush = new SolidBrush(PopupTheme.FooterBackground))
+                    {
+                        g.FillRectangle(brush, strip);
+                    }
+                    int lineY = _placement == Placement.Above ? strip.Bottom - 1 : strip.Top;
+                    using (Pen pen = new Pen(PopupTheme.Divider))
+                    {
+                        g.DrawLine(pen, strip.Left, lineY, strip.Right, lineY);
+                    }
+                }
+
+                PaintToolbar(g);
+            }
+
+            FireFirstResultPainted();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            UninstallKeyboardHook();
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                CloseUserInitiated();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == PopupNative.WM_MOUSEACTIVATE)
+            {
+                m.Result = (IntPtr)PopupNative.MA_NOACTIVATE;
+                return;
+            }
+
+            if (m.Msg == PopupNative.WM_DPICHANGED)
+            {
+                // Swallow the suggested rectangle: this window is positioned in physical pixels.
+                if (_probe) return;
+                HandleDpiChanged(m.WParam, m.LParam);
+                return;
+            }
+
+            if (m.Msg == PopupNative.WM_ERASEBKGND)
+            {
+                m.Result = (IntPtr)1;
+                return;
+            }
+
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (!Visible) return;
+
+            int hit = HitTest(e.Location);
+            switch (hit)
+            {
+                case 0:
+                    _showTranslated = false;
+                    Invalidate();
+                    return;
+                case 1:
+                    _showTranslated = true;
+                    Invalidate();
+                    return;
+                case 2:
+                    CopyTranslations();
+                    return;
+                case 3:
+                    CloseUserInitiated();
+                    return;
+                case 4:
+                    _retrySubmitted = true;
+                    Invalidate(_retryRect);
+                    RaiseRetryRequested();
+                    return;
+            }
+
+            // A click on a disabled retry button must not turn into a drag.
+            if (_mode == Mode.Error && _canRetry && _retryRect.Contains(e.Location)) return;
+            BeginDrag(e.Location);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+
+            if (_dragging)
+            {
+                MoveDrag();
+                return;
+            }
+
+            if (!Visible) return;
+
+            int hit = HitTest(e.Location);
+            if (hit != _hover)
+            {
+                _hover = hit;
+                Cursor = hit >= 0 ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left) EndDrag(false);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hover == -1) return;
+            _hover = -1;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (_dragging && !Capture) EndDrag(false);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                UninstallKeyboardHook();
+                StopStatusTimer();
+                if (_statusTimer != null)
+                {
+                    _statusTimer.Tick -= OnStatusTick;
+                    _statusTimer.Dispose();
+                    _statusTimer = null;
+                }
+                DisposeCrop();
+                DisposeLayer();
+                DisposeFonts();
+                if (_measureGraphics != null)
+                {
+                    _measureGraphics.Dispose();
+                    _measureGraphics = null;
+                }
+                if (_measureBitmap != null)
+                {
+                    _measureBitmap.Dispose();
+                    _measureBitmap = null;
+                }
+                if (_centerFormat != null) _centerFormat.Dispose();
+                if (_leftMiddleFormat != null) _leftMiddleFormat.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        // ----- layout -----
+
+        private void Relayout(bool show, bool choosePlacement)
+        {
+            LayoutToolbar();
+            if (IsHandleCreated)
+            {
+                if (choosePlacement) _placement = ChoosePlacement(WorkAreaForImage());
+                PlaceWindow(show);
+                // Offsets changed: the hit rects have to follow the toolbar to its final row.
+                LayoutToolbar();
+            }
+            Invalidate();
+        }
+
+        private Rectangle WorkAreaForImage()
+        {
+            Point center = new Point(_screenRect.Left + _screenRect.Width / 2, _screenRect.Top + _screenRect.Height / 2);
+            Rectangle work = PopupNative.GetWorkArea(center);
+            if (work.IsEmpty) work = Screen.FromPoint(center).WorkingArea;
+            return work;
+        }
+
+        private Placement ChoosePlacement(Rectangle work)
+        {
+            if (_screenRect.Y - _toolbarH >= work.Top) return Placement.Above;
+            if (_screenRect.Bottom + _toolbarH <= work.Bottom) return Placement.Below;
+            return Placement.Inside;
+        }
+
+        private void PlaceWindow(bool show)
+        {
+            int winW = Math.Max(_imageW, _toolbarW);
+            int x = _screenRect.X;
+            int y;
+            int winH;
+
+            switch (_placement)
+            {
+                case Placement.Above:
+                    y = _screenRect.Y - _toolbarH;
+                    winH = _toolbarH + _imageH;
+                    _imageOffset = new Point(0, _toolbarH);
+                    _toolbarOffset = new Point(0, 0);
+                    break;
+                case Placement.Below:
+                    y = _screenRect.Y;
+                    winH = _imageH + _toolbarH;
+                    _imageOffset = new Point(0, 0);
+                    _toolbarOffset = new Point(0, _imageH);
+                    break;
+                default:
+                    y = _screenRect.Y;
+                    winH = _imageH;
+                    _imageOffset = new Point(0, 0);
+                    _toolbarOffset = new Point(0, 0);
+                    break;
+            }
+
+            int w = Math.Max(1, winW);
+            int h = Math.Max(1, winH);
+
+            if (show && !Visible && IsHandleCreated && !IsDisposed)
+            {
+                // Mirror the physical rect into the form state so Show() cannot move it.
+                Bounds = new Rectangle(x, y, w, h);
+                Show();
+            }
+
+            uint flags = PopupNative.SWP_NOACTIVATE | (show ? PopupNative.SWP_SHOWWINDOW : 0u);
+            PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, w, h, flags);
+        }
+
+        private void LayoutToolbar()
+        {
+            EnsureMeasure();
+            if (_buttonFont == null) RebuildFonts();
+
+            int pad = S(ToolbarPadLogical);
+            int gap = S(ItemGapLogical);
+            int buttonH = S(ButtonHeightLogical);
+            int buttonPad = S(ButtonPadLogical);
+            _toolbarH = S(ToolbarHeightLogical);
+
+            int ox = _toolbarOffset.X;
+            int oy = _toolbarOffset.Y;
+            int y = oy + Math.Max(0, (_toolbarH - buttonH) / 2);
+
+            _originalRect = Rectangle.Empty;
+            _translatedRect = Rectangle.Empty;
+            _copyRect = Rectangle.Empty;
+            _closeRect = Rectangle.Empty;
+            _retryRect = Rectangle.Empty;
+            _labelRect = Rectangle.Empty;
+            _labelText = "";
+            _labelColor = PopupTheme.TextSecondary;
+
+            int x = ox + pad;
+            int closeW = buttonH;
+
+            switch (_mode)
+            {
+                case Mode.Translated:
+                {
+                    _originalRect = new Rectangle(x, y, ButtonWidth("原文", buttonPad), buttonH);
+                    x = _originalRect.Right + S(2);
+                    _translatedRect = new Rectangle(x, y, ButtonWidth("译文", buttonPad), buttonH);
+                    x = _translatedRect.Right + gap;
+                    _copyRect = new Rectangle(x, y, ButtonWidth("复制", buttonPad), buttonH);
+                    x = _copyRect.Right + gap + S(StatusSlotLogical) + gap;
+                    _closeRect = new Rectangle(x, y, closeW, buttonH);
+                    _toolbarW = _closeRect.Right + pad - ox;
+                    break;
+                }
+                case Mode.Error:
+                {
+                    _labelText = PopupForm.ErrorText(_error);
+                    _labelColor = PopupTheme.Error;
+                    int labelW = Math.Min(LabelWidth(_labelText), S(MaxLabelLogical));
+                    _labelRect = new Rectangle(x, oy, labelW, _toolbarH);
+                    x = _labelRect.Right + gap;
+                    if (_canRetry)
+                    {
+                        _retryRect = new Rectangle(x, y, ButtonWidth("重试", buttonPad), buttonH);
+                        x = _retryRect.Right + gap;
+                    }
+                    _closeRect = new Rectangle(x, y, closeW, buttonH);
+                    _toolbarW = _closeRect.Right + pad - ox;
+                    break;
+                }
+                default:
+                {
+                    _labelText = "正在翻译…";
+                    _labelColor = PopupTheme.TextSecondary;
+                    int labelW = Math.Min(LabelWidth(_labelText), S(MaxLabelLogical));
+                    _labelRect = new Rectangle(x, oy, labelW, _toolbarH);
+                    x = _labelRect.Right + gap;
+                    _closeRect = new Rectangle(x, y, closeW, buttonH);
+                    _toolbarW = _closeRect.Right + pad - ox;
+                    break;
+                }
+            }
+
+            if (_toolbarW < buttonH) _toolbarW = buttonH;
+
+            // An attached strip spans the whole window: keep the controls at its right edge
+            // instead of stranding the close button in the middle of a wide crop.
+            if (_placement != Placement.Inside)
+            {
+                int predicted = Math.Max(_imageW, _toolbarW);
+                int shift = Math.Max(0, predicted - _toolbarW);
+                if (shift > 0)
+                {
+                    if (_originalRect.Width > 0) _originalRect.Offset(shift, 0);
+                    if (_translatedRect.Width > 0) _translatedRect.Offset(shift, 0);
+                    if (_copyRect.Width > 0) _copyRect.Offset(shift, 0);
+                    if (_retryRect.Width > 0) _retryRect.Offset(shift, 0);
+                    if (_closeRect.Width > 0) _closeRect.Offset(shift, 0);
+                    if (_labelRect.Width > 0) _labelRect.Offset(shift, 0);
+                }
+            }
+        }
+
+        private int ButtonWidth(string text, int pad)
+        {
+            return (int)Math.Ceiling(PopupTheme.Measure(_measureGraphics, text, _buttonFont)) + 2 * pad;
+        }
+
+        private int LabelWidth(string text)
+        {
+            return (int)Math.Ceiling(PopupTheme.Measure(_measureGraphics, text, _labelFont)) + S(4);
+        }
+
+        // ----- painting -----
+
+        private void PaintToolbar(Graphics g)
+        {
+            if (_mode == Mode.Translated)
+            {
+                PaintButton(g, _originalRect, "原文", !_showTranslated, false, 0);
+                PaintButton(g, _translatedRect, "译文", _showTranslated, false, 1);
+                PaintButton(g, _copyRect, "复制", false, CopyText().Length == 0, 2);
+                if (!string.IsNullOrEmpty(_status))
+                {
+                    Rectangle slot = new Rectangle(_copyRect.Right + S(ItemGapLogical), _toolbarOffset.Y, S(StatusSlotLogical), _toolbarH);
+                    using (SolidBrush brush = new SolidBrush(PopupTheme.Accent))
+                    {
+                        g.DrawString(_status, _labelFont, brush, slot, _centerFormat);
+                    }
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(_labelText) && _labelRect.Width > 0)
+                {
+                    string text = PopupTheme.Ellipsize(g, _labelText, _labelFont, _labelRect.Width);
+                    using (SolidBrush brush = new SolidBrush(_labelColor))
+                    {
+                        g.DrawString(text, _labelFont, brush, _labelRect, _leftMiddleFormat);
+                    }
+                }
+                if (_mode == Mode.Error && _canRetry)
+                {
+                    PaintButton(g, _retryRect, "重试", true, _retrySubmitted, 4);
+                }
+            }
+
+            PaintButton(g, _closeRect, "×", false, false, 3);
+        }
+
+        private void PaintButton(Graphics g, Rectangle rect, string text, bool active, bool disabled, int index)
+        {
+            if (rect.Width <= 0 || rect.Height <= 0) return;
+
+            Color fill;
+            Color fore;
+            if (disabled)
+            {
+                fill = PopupTheme.DisabledBackground;
+                fore = PopupTheme.Hint;
+            }
+            else if (active)
+            {
+                fill = PopupTheme.AccentSoft;
+                fore = PopupTheme.Accent;
+            }
+            else
+            {
+                fill = _hover == index ? PopupTheme.ButtonHover : PopupTheme.ButtonBackground;
+                fore = PopupTheme.TextPrimary;
+            }
+
+            PopupTheme.FillRoundRect(g, rect, S(5), fill);
+            using (SolidBrush brush = new SolidBrush(fore))
+            {
+                g.DrawString(text, _buttonFont, brush, rect, _centerFormat);
+            }
+        }
+
+        private void FireFirstResultPainted()
+        {
+            if (!_pendingPaintGeneration.HasValue) return;
+            if (!Visible || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+
+            int generation = _pendingPaintGeneration.Value;
+            _pendingPaintGeneration = null;
+            if (_paintedGenerations.Contains(generation)) return;
+            if (_paintedGenerations.Count > MaxPaintedGenerations) _paintedGenerations.Clear();
+            _paintedGenerations.Add(generation);
+
+            EventHandler<long> handler = FirstResultPainted;
+            if (handler == null) return;
+            long timestamp = Stopwatch.GetTimestamp();
+            handler(this, timestamp);
+        }
+
+        // ----- translated layer -----
+
+        private void BuildTranslatedLayer()
+        {
+            DisposeLayer();
+            if (_crop == null || _crop.Width <= 0 || _crop.Height <= 0) return;
+            if (_blocks == null || _translations == null) return;
+
+            Bitmap layer = new Bitmap(_crop.Width, _crop.Height, PixelFormat.Format32bppPArgb);
+            try
+            {
+                using (Graphics g = Graphics.FromImage(layer))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+                    int count = Math.Min(_blocks.Length, _translations.Length);
+                    for (int i = 0; i < count; i++)
+                    {
+                        string translation = _translations[i];
+                        if (string.IsNullOrWhiteSpace(translation)) continue;
+                        if (_blocks[i] == null) continue;
+                        DrawBlock(g, i, translation);
+                    }
+                }
+            }
+            catch
+            {
+                layer.Dispose();
+                throw;
+            }
+
+            _translatedLayer = layer;
+        }
+
+        private void DrawBlock(Graphics g, int index, string text)
+        {
+            Rectangle r = Rectangle.Intersect(_blocks[index].Bounds, new Rectangle(0, 0, _crop.Width, _crop.Height));
+            if (r.Width < 3 || r.Height < 3) return;
+
+            Color background = SampleBackground(_crop, r);
+            Color foreground = ContrastText(background);
+
+            int pad = Math.Max(1, S(2));
+            int innerPad = Math.Max(1, S(2));
+
+            int left = Math.Max(0, r.Left - pad);
+            int top = Math.Max(0, r.Top - pad);
+            int right = Math.Min(_crop.Width, r.Right + pad);
+            int hardBottom = FindBottomLimit(index, r);
+
+            int maxW = right - left - 2 * innerPad;
+            int maxH = hardBottom - top - innerPad;
+            if (maxW < 8 || maxH < 6) return;
+
+            float maxSize = Math.Max(S(10), r.Height * 1.15f);
+            float size = maxSize;
+            List<string> lines = null;
+            Font font = null;
+
+            while (size > 6f)
+            {
+                Font probe = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
+                List<string> probeLines;
+                try
+                {
+                    probeLines = PopupTheme.Wrap(g, text, probe, maxW, 0);
+                }
+                finally
+                {
+                    probe.Dispose();
+                }
+
+                if (probeLines.Count == 0) probeLines.Add(text);
+                if (probeLines.Count * size * 1.2f <= maxH)
+                {
+                    font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
+                    lines = PopupTheme.Wrap(g, text, font, maxW, 0);
+                    if (lines.Count == 0) lines.Add(text);
+                    break;
+                }
+
+                size -= 0.5f;
+            }
+
+            if (font == null || lines == null) return;
+
+            try
+            {
+                float lineH = size * 1.2f;
+                int textH = (int)Math.Ceiling(lines.Count * lineH) + 2 * innerPad;
+                int patchBottom = Math.Min(hardBottom, top + Math.Max(r.Height + 2 * pad, textH));
+                if (patchBottom <= top + 2) return;
+
+                Rectangle patch = new Rectangle(left, top, right - left, patchBottom - top);
+                PopupTheme.FillRoundRect(g, patch, Math.Min(S(4), Math.Min(patch.Width, patch.Height) / 2), background);
+
+                GraphicsState state = g.Save();
+                g.SetClip(patch);
+                using (SolidBrush brush = new SolidBrush(foreground))
+                {
+                    float y = patch.Top + innerPad;
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        g.DrawString(lines[i], font, brush, new PointF(patch.Left + innerPad, y), PopupTheme.LineFormat);
+                        y += lineH;
+                    }
+                }
+                g.Restore(state);
+            }
+            finally
+            {
+                font.Dispose();
+            }
+        }
+
+        private int FindBottomLimit(int index, Rectangle block)
+        {
+            int limit = _crop.Height;
+            if (_blocks == null) return limit;
+
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                if (i == index) continue;
+                if (_blocks[i] == null) continue;
+
+                Rectangle other = _blocks[i].Bounds;
+                if (other.Top < block.Bottom) continue;
+                if (other.Right <= block.Left || other.Left >= block.Right) continue;
+                if (other.Top < limit) limit = other.Top;
+            }
+
+            return limit;
+        }
+
+        private static Color SampleBackground(Bitmap crop, Rectangle block)
+        {
+            int w = crop.Width;
+            int h = crop.Height;
+            int left = Math.Max(0, block.Left);
+            int right = Math.Min(w - 1, block.Right - 1);
+            int top = Math.Max(0, block.Top);
+            int bottom = Math.Min(h - 1, block.Bottom - 1);
+            if (right < left || bottom < top) return Color.FromArgb(128, 128, 128);
+
+            List<byte> reds = new List<byte>();
+            List<byte> greens = new List<byte>();
+            List<byte> blues = new List<byte>();
+
+            // Sample just outside the block; fall back to the inner edge when flush with the crop.
+            int[] columnsLeft = block.Left >= 2
+                ? new int[] { block.Left - 1, block.Left - 2 }
+                : new int[] { left, Math.Min(w - 1, left + 1) };
+            int[] columnsRight = block.Right <= w - 2
+                ? new int[] { block.Right, block.Right + 1 }
+                : new int[] { right, Math.Max(0, right - 1) };
+            int[] rowsTop = block.Top >= 2
+                ? new int[] { block.Top - 1, block.Top - 2 }
+                : new int[] { top, Math.Min(h - 1, top + 1) };
+            int[] rowsBottom = block.Bottom <= h - 2
+                ? new int[] { block.Bottom, block.Bottom + 1 }
+                : new int[] { bottom, Math.Max(0, bottom - 1) };
+
+            for (int c = 0; c < columnsLeft.Length; c++)
+                for (int y = top; y <= bottom; y++) AddPixel(crop, columnsLeft[c], y, reds, greens, blues);
+            for (int c = 0; c < columnsRight.Length; c++)
+                for (int y = top; y <= bottom; y++) AddPixel(crop, columnsRight[c], y, reds, greens, blues);
+            for (int c = 0; c < rowsTop.Length; c++)
+                for (int x = left; x <= right; x++) AddPixel(crop, x, rowsTop[c], reds, greens, blues);
+            for (int c = 0; c < rowsBottom.Length; c++)
+                for (int x = left; x <= right; x++) AddPixel(crop, x, rowsBottom[c], reds, greens, blues);
+
+            if (reds.Count == 0) return Color.FromArgb(128, 128, 128);
+            return Color.FromArgb(Median(reds), Median(greens), Median(blues));
+        }
+
+        private static void AddPixel(Bitmap crop, int x, int y, List<byte> reds, List<byte> greens, List<byte> blues)
+        {
+            if (x < 0 || y < 0 || x >= crop.Width || y >= crop.Height) return;
+            Color c = crop.GetPixel(x, y);
+            reds.Add(c.R);
+            greens.Add(c.G);
+            blues.Add(c.B);
+        }
+
+        private static int Median(List<byte> values)
+        {
+            values.Sort();
+            return values[values.Count / 2];
+        }
+
+        private static Color ContrastText(Color background)
+        {
+            double relative = 0.2126 * Linear(background.R) + 0.7152 * Linear(background.G) + 0.0722 * Linear(background.B);
+            return relative > 0.42 ? Color.FromArgb(20, 24, 28) : Color.White;
+        }
+
+        private static double Linear(byte channel)
+        {
+            double s = channel / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+
+        // ----- actions -----
+
+        private string CopyText()
+        {
+            if (_translations == null || _translations.Length == 0) return "";
+            List<string> parts = new List<string>();
+            for (int i = 0; i < _translations.Length; i++)
+            {
+                string part = _translations[i];
+                if (string.IsNullOrWhiteSpace(part)) continue;
+                parts.Add(part.Trim());
+            }
+            return string.Join("\n", parts.ToArray());
+        }
+
+        private void CopyTranslations()
+        {
+            string text = CopyText();
+            if (text.Length == 0) return;
+
+            try
+            {
+                Clipboard.SetText(text);
+            }
+            catch (ExternalException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            SetTransientStatus("已复制");
+        }
+
+        private void SetTransientStatus(string text)
+        {
+            _status = text;
+            _statusGeneration = _generation;
+            if (_statusTimer == null)
+            {
+                _statusTimer = new Timer();
+                _statusTimer.Tick += OnStatusTick;
+            }
+            _statusTimer.Interval = StatusIntervalMs;
+            _statusTimer.Stop();
+            _statusTimer.Start();
+            Invalidate();
+        }
+
+        private void OnStatusTick(object sender, EventArgs e)
+        {
+            StopStatusTimer();
+            if (_statusGeneration != _generation) return;
+            _status = "";
+            Invalidate();
+        }
+
+        private void StopStatusTimer()
+        {
+            if (_statusTimer == null) return;
+            _statusTimer.Stop();
+        }
+
+        private int HitTest(Point point)
+        {
+            if (_mode == Mode.Translated)
+            {
+                if (_originalRect.Contains(point)) return 0;
+                if (_translatedRect.Contains(point)) return 1;
+                // A disabled copy button lets the click fall through to the drag area.
+                if (_copyRect.Contains(point) && CopyText().Length > 0) return 2;
+                if (_closeRect.Contains(point)) return 3;
+                return -1;
+            }
+
+            if (_mode == Mode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(point)) return 4;
+            if (_closeRect.Contains(point)) return 3;
+            return -1;
+        }
+
+        private void RaiseRetryRequested()
+        {
+            EventHandler handler = RetryRequested;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
+        private void RaiseDismissed()
+        {
+            EventHandler handler = Dismissed;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
+        private void CloseUserInitiated()
+        {
+            HideInternal(true);
+        }
+
+        private void HideInternal(bool userInitiated)
+        {
+            UninstallKeyboardHook();
+            StopStatusTimer();
+            _status = "";
+            _hover = -1;
+            _retrySubmitted = false;
+            _pendingPaintGeneration = null;
+            EndDrag(true);
+
+            bool wasVisible = Visible;
+            if (IsHandleCreated && !IsDisposed) Hide();
+
+            DisposeCrop();
+            DisposeLayer();
+
+            if (wasVisible && userInitiated) RaiseDismissed();
+        }
+
+        // ----- drag -----
+
+        private void BeginDrag(Point point)
+        {
+            _dragging = true;
+            PopupNative.POINT cursor;
+            if (PopupNative.GetCursorPos(out cursor)) _dragOrigin = cursor;
+            else _dragOrigin = new PopupNative.POINT(Cursor.Position.X, Cursor.Position.Y);
+            _dragWindowOrigin = new Point(Left, Top);
+            Capture = true;
+        }
+
+        private void MoveDrag()
+        {
+            PopupNative.POINT cursor;
+            if (!PopupNative.GetCursorPos(out cursor)) return;
+
+            int x = _dragWindowOrigin.X + (cursor.X - _dragOrigin.X);
+            int y = _dragWindowOrigin.Y + (cursor.Y - _dragOrigin.Y);
+            PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, 0, 0,
+                PopupNative.SWP_NOSIZE | PopupNative.SWP_NOACTIVATE);
+        }
+
+        private void EndDrag(bool releaseCapture)
+        {
+            bool wasDragging = _dragging;
+            _dragging = false;
+            if (releaseCapture && Capture) Capture = false;
+            if (!wasDragging || !IsHandleCreated || IsDisposed) return;
+
+            // Remember the new image origin so later DPI changes and relayouts keep it there.
+            _screenRect = new Rectangle(Left + _imageOffset.X, Top + _imageOffset.Y, _screenRect.Width, _screenRect.Height);
+        }
+
+        // ----- dpi -----
+
+        private void HandleDpiChanged(IntPtr wParam, IntPtr lParam)
+        {
+            int dpi = (int)((long)wParam & 0xFFFF);
+            if (dpi <= 0) dpi = PopupNative.GetDpiForWindowSafe(Handle);
+            _scale = Math.Max(0.5f, dpi / 96f);
+            RebuildFonts();
+            if (_mode == Mode.Translated) BuildTranslatedLayer();
+
+            if (!IsHandleCreated || IsDisposed) return;
+            _screenRect = new Rectangle(Left + _imageOffset.X, Top + _imageOffset.Y, _screenRect.Width, _screenRect.Height);
+            Relayout(Visible, false);
+        }
+
+        // ----- keyboard -----
+
+        private void InstallKeyboardHook()
+        {
+            if (_kbHook != IntPtr.Zero) return;
+            if (!IsHandleCreated || IsDisposed) return;
+
+            _kbProc = KeyboardHookProc;
+            _kbHook = PopupNative.SetWindowsHookEx(PopupNative.WH_KEYBOARD_LL, _kbProc, PopupNative.GetModuleHandle(null), 0);
+        }
+
+        private void UninstallKeyboardHook()
+        {
+            if (_kbHook != IntPtr.Zero)
+            {
+                try
+                {
+                    PopupNative.UnhookWindowsHookEx(_kbHook);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                }
+                _kbHook = IntPtr.Zero;
+            }
+            _kbProc = null;
+            _consumedKeys.Clear();
+        }
+
+        private IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode < 0) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+
+            int message = wParam.ToInt32();
+            bool down = message == PopupNative.WM_KEYDOWN || message == PopupNative.WM_SYSKEYDOWN;
+            bool up = message == PopupNative.WM_KEYUP || message == PopupNative.WM_SYSKEYUP;
+            if (!down && !up) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+
+            PopupNative.KBDLLHOOKSTRUCT info = (PopupNative.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(PopupNative.KBDLLHOOKSTRUCT));
+            int key = info.vkCode;
+
+            if (up)
+            {
+                if (_consumedKeys.Remove(key)) return (IntPtr)1;
+                return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+            }
+
+            if (_consumedKeys.Contains(key)) return (IntPtr)1;
+            if (!Visible) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+            if (!IsShortcutContext() || HasModifier()) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+            if (!ShouldHandleKey(key)) return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+
+            _consumedKeys.Add(key);
+            PostKeyAction(key);
+            return (IntPtr)1;
+        }
+
+        private bool IsShortcutContext()
+        {
+            if (!Visible) return false;
+
+            IntPtr foreground = PopupNative.GetForegroundWindow();
+            if (foreground == IntPtr.Zero) return false;
+            if (foreground == Handle) return true;
+            return _sourceWindow != IntPtr.Zero && foreground == _sourceWindow;
+        }
+
+        private bool ShouldHandleKey(int key)
+        {
+            if (key == PopupNative.VK_ESCAPE) return true;
+            if (_mode != Mode.Translated) return false;
+            if (key == PopupNative.VK_TAB) return true;
+            if (key == PopupNative.VK_C) return CopyText().Length > 0;
+            return false;
+        }
+
+        private static bool HasModifier()
+        {
+            return IsDown(PopupNative.VK_CONTROL)
+                || IsDown(PopupNative.VK_MENU)
+                || IsDown(PopupNative.VK_SHIFT)
+                || IsDown(PopupNative.VK_LWIN)
+                || IsDown(PopupNative.VK_RWIN);
+        }
+
+        private static bool IsDown(int key)
+        {
+            return (PopupNative.GetKeyState(key) & 0x8000) != 0;
+        }
+
+        private void PostKeyAction(int key)
+        {
+            int generation = _generation;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (generation != _generation) return;
+                    if (!IsShortcutContext()) return;
+                    HandleShortcut(key);
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private void HandleShortcut(int key)
+        {
+            if (key == PopupNative.VK_ESCAPE)
+            {
+                CloseUserInitiated();
+                return;
+            }
+
+            if (_mode != Mode.Translated) return;
+
+            if (key == PopupNative.VK_TAB)
+            {
+                _showTranslated = !_showTranslated;
+                Invalidate();
+                return;
+            }
+
+            if (key == PopupNative.VK_C && CopyText().Length > 0)
+            {
+                CopyTranslations();
+            }
+        }
+
+        // ----- infrastructure -----
+
+        private void EnsureHandle()
+        {
+            if (IsHandleCreated) return;
+            _probe = true;
+            try
+            {
+                IntPtr created = Handle;
+                if (created == IntPtr.Zero) return;
+            }
+            finally
+            {
+                _probe = false;
+            }
+        }
+
+        private void EnsureMeasure()
+        {
+            if (_measureGraphics != null) return;
+            _measureBitmap = new Bitmap(1, 1, PixelFormat.Format32bppPArgb);
+            _measureGraphics = Graphics.FromImage(_measureBitmap);
+            _measureGraphics.SmoothingMode = SmoothingMode.AntiAlias;
+            _measureGraphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        }
+
+        private void RebuildFonts()
+        {
+            DisposeFonts();
+            _buttonFont = new Font(TextFamily, 12f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            _labelFont = new Font(TextFamily, 11.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+
+        private void DisposeFonts()
+        {
+            if (_buttonFont != null)
+            {
+                _buttonFont.Dispose();
+                _buttonFont = null;
+            }
+            if (_labelFont != null)
+            {
+                _labelFont.Dispose();
+                _labelFont = null;
+            }
+        }
+
+        private void DisposeCrop()
+        {
+            if (_crop != null)
+            {
+                _crop.Dispose();
+                _crop = null;
+            }
+        }
+
+        private void DisposeLayer()
+        {
+            if (_translatedLayer != null)
+            {
+                _translatedLayer.Dispose();
+                _translatedLayer = null;
+            }
+        }
+
+        private int S(int logical)
+        {
+            return Math.Max(1, (int)Math.Round(logical * _scale));
+        }
+    }
+}

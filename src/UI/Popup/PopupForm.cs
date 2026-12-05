@@ -432,7 +432,6 @@ namespace ScreenDict.UI.Popup
             _pendingFirstPaint = _mode != Mode.Loading;
             if (!Visible) Show();
             PlaceWindow(true);
-            PopupNative.ExcludeFromCapture(Handle);
             UpdateRegion();
             InstallHooks(boundSource);
             Invalidate();
@@ -888,7 +887,7 @@ namespace ScreenDict.UI.Popup
             return string.Join("  ·  ", parts.ToArray());
         }
 
-        private static string ErrorText(ErrorCode code)
+        internal static string ErrorText(ErrorCode code)
         {
             switch (code)
             {
@@ -1355,12 +1354,6 @@ namespace ScreenDict.UI.Popup
                 Region = new Region(path);
                 if (old != null) old.Dispose();
             }
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            PopupNative.ExcludeFromCapture(Handle);
         }
 
         protected override void OnHandleDestroyed(EventArgs e)

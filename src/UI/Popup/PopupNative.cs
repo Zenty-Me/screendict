@@ -24,7 +24,6 @@ namespace ScreenDict.UI.Popup
 
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
-        public const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
 
         public const int MONITOR_DEFAULTTONEAREST = 2;
 
@@ -39,6 +38,7 @@ namespace ScreenDict.UI.Popup
         public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
         public const int VK_MENU = 0x12;
+        public const int VK_TAB = 0x09;
         public const int VK_ESCAPE = 0x1B;
         public const int VK_RETURN = 0x0D;
         public const int VK_SPACE = 0x20;
@@ -130,9 +130,6 @@ namespace ScreenDict.UI.Popup
         public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
         [DllImport("user32.dll")]
-        public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
-
-        [DllImport("user32.dll")]
         public static extern uint GetDpiForWindow(IntPtr hwnd);
 
         [DllImport("user32.dll")]
@@ -169,21 +166,6 @@ namespace ScreenDict.UI.Popup
             catch (DllNotFoundException)
             {
                 return 96;
-            }
-        }
-
-        public static void ExcludeFromCapture(IntPtr hwnd)
-        {
-            if (hwnd == IntPtr.Zero) return;
-            try
-            {
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            }
-            catch (EntryPointNotFoundException)
-            {
-            }
-            catch (DllNotFoundException)
-            {
             }
         }
     }
