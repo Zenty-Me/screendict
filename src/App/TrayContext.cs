@@ -41,6 +41,7 @@ namespace ScreenDict.App
 
         private SelectionForm _selection;
         private PopupForm _popup;
+        private InPlaceTranslationForm _overlay;
         private ReviewForm _review;
         private QuickLauncherForm _quickLauncher;
         private LookupCoordinator _coordinator;
@@ -76,6 +77,7 @@ namespace ScreenDict.App
         // Generation that already produced a card (result or error); -1 when none is.
         private int _settledGeneration = -1;
         private RetryContext _retry;
+        private OverlayRetryContext _overlayRetry;
 
         public TrayContext(AppOptions options)
         {
@@ -199,7 +201,10 @@ namespace ScreenDict.App
             try { if (_selection != null && _selection.IsSelecting) _selection.CancelSelection(); }
             catch (Exception) { }
             ReleaseFrame();
+            _overlayRetry = null;
             try { if (_popup != null) _popup.Dismiss(); }
+            catch (Exception) { }
+            try { if (_overlay != null) _overlay.Dismiss(); }
             catch (Exception) { }
             try { if (_coordinator != null) _coordinator.CancelAll(); }
             catch (Exception) { }
@@ -213,6 +218,7 @@ namespace ScreenDict.App
             if (_quickLauncher != null) { try { _quickLauncher.Dispose(); } catch (Exception) { } _quickLauncher = null; }
             if (_review != null) { try { _review.Dispose(); } catch (Exception) { } _review = null; }
             if (_popup != null) { try { _popup.Dispose(); } catch (Exception) { } _popup = null; }
+            if (_overlay != null) { try { _overlay.Dispose(); } catch (Exception) { } _overlay = null; }
             if (_selection != null) { try { _selection.Dispose(); } catch (Exception) { } _selection = null; }
 
             // drains every cache/settings/timing write already posted, then stops the writer thread
@@ -529,6 +535,7 @@ namespace ScreenDict.App
 
             try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
             catch (Exception) { }
+            DismissOverlaySilently();
 
             IntPtr sourceWindow = PopupNative.GetForegroundWindow();
             if (sourceWindow == IntPtr.Zero) sourceWindow = NativeMethods.GetForegroundWindow();
@@ -591,6 +598,7 @@ namespace ScreenDict.App
             CancelActiveLookup();
             try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
             catch (Exception) { }
+            DismissOverlaySilently();
         }
 
         private void OnCancelRequested()
@@ -600,6 +608,7 @@ namespace ScreenDict.App
             CancelActiveLookup();
             try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
             catch (Exception) { }
+            DismissOverlaySilently();
         }
 
         private void BeginSelection(bool forceSentence)
@@ -635,6 +644,8 @@ namespace ScreenDict.App
             ReleaseFrame();
             try { if (_popup != null && _popup.Visible) { _popup.Dismiss(); hadOverlay = true; } }
             catch (Exception) { }
+            // The in-place overlay of the previous round covers its own crop: it must be gone too.
+            if (DismissOverlaySilently()) hadOverlay = true;
 
             // Make sure a just-dismissed overlay/popup is really gone before the screen is grabbed.
             if (hadOverlay)
@@ -693,6 +704,7 @@ namespace ScreenDict.App
             if (handle == IntPtr.Zero) return false;
             if (_selection != null && _selection.Handle == handle) return true;
             if (_popup != null && _popup.Handle == handle) return true;
+            if (_overlay != null && _overlay.Handle == handle) return true;
             if (_quickLauncher != null && _quickLauncher.Handle == handle) return true;
             if (_hotkey != null && _hotkey.Handle == handle) return true;
             return false;
@@ -717,8 +729,15 @@ namespace ScreenDict.App
             if (frame == null) return;
 
             double captureMs = _captureMs;
-            Bitmap crop;
-            try { crop = VirtualScreenCapture.CropPhysical(frame, e.PhysicalRect); }
+            Bitmap crop = null;
+            // Same intersection as CropPhysical: the crop's own origin on the virtual desktop, so the
+            // in-place overlay can put it back at the exact physical position (negative origins too).
+            Rectangle cropScreenRect = Rectangle.Empty;
+            try
+            {
+                cropScreenRect = Rectangle.Intersect(e.PhysicalRect, frame.VirtualBounds);
+                crop = VirtualScreenCapture.CropPhysical(frame, e.PhysicalRect);
+            }
             catch (Exception) { crop = null; }
             finally { frame.Dispose(); }
 
@@ -727,94 +746,356 @@ namespace ScreenDict.App
             var cts = new CancellationTokenSource();
             _activeCts = cts;
             _hotkey.ArmCancel(_selectionSourceWindow, generation);
-            RunPipeline(generation, crop, cts, captureMs, e.ConfirmTimestamp, e.ForceSentence, e.PhysicalRect,
-                _selectionSourceWindow);
+            RunPipeline(generation, crop, cropScreenRect, cts, captureMs, e.ConfirmTimestamp, e.ForceSentence,
+                e.PhysicalRect, _selectionSourceWindow);
         }
 
         // ---------------------------------------------------------------- pipeline
 
-        private async void RunPipeline(int generation, Bitmap crop, CancellationTokenSource cts,
+        private async void RunPipeline(int generation, Bitmap crop, Rectangle cropScreenRect, CancellationTokenSource cts,
             double captureMs, long confirmTimestamp, bool forceSentence, Rectangle anchor, IntPtr sourceWindow)
         {
             CancellationToken ct = cts.Token;
-            double ocrMs = 0;
-            LookupResult<string> ocr = null;
-
-            // Starts with the pipeline, not after OCR: the user waits for both stages.
-            StartLoadingHint(generation, ct, anchor, sourceWindow, confirmTimestamp);
+            // The bitmap is released here unless the overlay takes it over below.
+            Bitmap owned = crop;
 
             try
             {
-                IOcrService service = null;
-                try { service = await Task.Run(new Func<IOcrService>(EnsureOcr)); }
-                catch (Exception) { service = null; }
+                double ocrMs = 0;
+                ErrorCode ocrError = ErrorCode.None;
+                OcrLayout layout = null;
 
-                if (service == null)
+                // Starts with the pipeline, not after OCR: the user waits for both stages.
+                StartLoadingHint(generation, ct, anchor, sourceWindow, confirmTimestamp);
+
+                try
                 {
-                    ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable };
+                    IOcrService service = null;
+                    try { service = await Task.Run(new Func<IOcrService>(EnsureOcr)); }
+                    catch (Exception) { service = null; }
+
+                    if (service == null)
+                    {
+                        ocrError = ErrorCode.OcrUnavailable;
+                    }
+                    else
+                    {
+                        long ocrStart = Stopwatch.GetTimestamp();
+                        ILayoutOcrService layoutService = service as ILayoutOcrService;
+                        if (layoutService != null)
+                        {
+                            LookupResult<OcrLayout> result = await layoutService.RecognizeLayoutAsync(owned, ct);
+                            ocrMs = TimingLog.ElapsedMs(ocrStart, Stopwatch.GetTimestamp());
+                            if (result == null) ocrError = ErrorCode.OcrUnavailable;
+                            else
+                            {
+                                ocrError = result.Error;
+                                layout = result.Value;
+                            }
+                        }
+                        else
+                        {
+                            // Text-only service: grouping degrades to one block over the whole crop.
+                            LookupResult<string> result = await service.RecognizeAsync(owned, ct);
+                            ocrMs = TimingLog.ElapsedMs(ocrStart, Stopwatch.GetTimestamp());
+                            if (result == null) ocrError = ErrorCode.OcrUnavailable;
+                            else
+                            {
+                                ocrError = result.Error;
+                                layout = new OcrLayout(result.Value, new OcrTextRegion[0]);
+                            }
+                        }
+                    }
                 }
-                else
+                catch (OperationCanceledException)
                 {
-                    long ocrStart = Stopwatch.GetTimestamp();
-                    ocr = await service.RecognizeAsync(crop, ct);
-                    ocrMs = TimingLog.ElapsedMs(ocrStart, Stopwatch.GetTimestamp());
+                    if (generation == _lookupGen) CancelSupersededLookups(true);
+                    DropResult(generation);
+                    return;
+                }
+                catch (Exception) { ocrError = ErrorCode.OcrUnavailable; }
+
+                if (generation != _lookupGen || ct.IsCancellationRequested) { DropResult(generation); return; }
+                if (layout == null) layout = new OcrLayout("", new OcrTextRegion[0]);
+
+                string rawText = layout.Text ?? "";
+                if (ocrError != ErrorCode.None || string.IsNullOrWhiteSpace(rawText))
+                {
+                    ShowOcrError(generation, ocrError, captureMs, ocrMs, rawText, anchor, confirmTimestamp, sourceWindow);
+                    return;
+                }
+
+                // A single look-up word keeps the compact dictionary card; everything else is
+                // translated in place over the crop it came from.
+                if (TextRules.IsCaptureDictionaryWord(rawText, forceSentence))
+                {
+                    try
+                    {
+                        await RunLookupAsync(generation, rawText, false, anchor, sourceWindow, captureMs, ocrMs,
+                            confirmTimestamp, ct, true);
+                    }
+                    catch (Exception ex)
+                    {
+                        // RunPipeline is async void: a leak here would end the process.
+                        _pending = null;
+                        CrashLog.Write(_dataDir, ex);
+                    }
+                    return;
+                }
+
+                OcrTextRegion[] blocks = ParagraphLayout.Group(layout, owned.Size);
+                if (blocks == null || blocks.Length == 0)
+                {
+                    ShowOcrError(generation, ErrorCode.OcrEmpty, captureMs, ocrMs, rawText, anchor, confirmTimestamp,
+                        sourceWindow);
+                    return;
+                }
+
+                // The in-place overlay replaces the loading card: hide it silently and make a queued
+                // 120 ms hint return before it paints.
+                try { if (_popup != null && _popup.Visible) _popup.Dismiss(); }
+                catch (Exception) { }
+                try { _hotkey.DisarmCancel(); }
+                catch (Exception) { }
+                _settledGeneration = generation;
+                _loadingGeneration = -1;
+
+                string[] blockTexts = new string[blocks.Length];
+                for (int i = 0; i < blocks.Length; i++) blockTexts[i] = blocks[i].Text ?? "";
+
+                // This continuation runs on the UI thread, which is where the form must be touched.
+                try
+                {
+                    EnsureOverlay().ShowCapture(generation, owned, cropScreenRect, sourceWindow, blocks);
+                    owned = null; // The overlay owns the bitmap from here on.
+                }
+                catch (Exception ex)
+                {
+                    if (owned != null) { try { owned.Dispose(); } catch (Exception) { } owned = null; }
+                    _pending = null;
+                    CrashLog.Write(_dataDir, ex);
+                    DropResult(generation);
+                    return;
+                }
+
+                var retry = new OverlayRetryContext
+                {
+                    Blocks = blocks,
+                    BlockTexts = blockTexts,
+                    Text = rawText,
+                    ScreenRect = cropScreenRect,
+                    SourceWindow = sourceWindow,
+                    CaptureMs = captureMs,
+                    OcrMs = ocrMs,
+                    ConfirmTimestamp = confirmTimestamp,
+                    Generation = generation
+                };
+                _overlayRetry = retry;
+
+                try
+                {
+                    await TranslateOverlayAsync(generation, retry, ct, true);
+                }
+                catch (Exception ex)
+                {
+                    _pending = null;
+                    CrashLog.Write(_dataDir, ex);
                 }
             }
-            catch (OperationCanceledException)
-            {
-                if (generation == _lookupGen) CancelSupersededLookups(true);
-                DropResult(generation);
-                return;
-            }
-            catch (Exception) { ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable }; }
             finally
             {
-                // The OCR service must be done with the bitmap before it is released.
-                try { crop.Dispose(); }
-                catch (Exception) { }
-            }
-
-            if (generation != _lookupGen || ct.IsCancellationRequested) { DropResult(generation); return; }
-            if (ocr == null) ocr = new LookupResult<string> { Error = ErrorCode.OcrUnavailable };
-
-            string rawText = ocr.Value ?? "";
-            if (ocr.Error != ErrorCode.None || string.IsNullOrWhiteSpace(rawText))
-            {
-                // No key from OCR: nothing can be handed over, so the old attempts are dropped.
-                CancelSupersededLookups(true);
-                ErrorCode ocrError = ocr.Error == ErrorCode.None ? ErrorCode.OcrEmpty : ocr.Error;
-                if (ocrError == ErrorCode.OcrUnavailable && !_ocrUnavailableNotified)
+                // The overlay took the bitmap over on the in-place path; every other path releases it here.
+                if (owned != null)
                 {
-                    _ocrUnavailableNotified = true;
-                    ShowBalloon("OCR 语言包不可用，请在 Windows 设置中安装英文识别语言。");
+                    try { owned.Dispose(); }
+                    catch (Exception) { }
                 }
-
-                var ocrRecord = new TimingRecord
-                {
-                    Ts = DateTime.UtcNow,
-                    Kind = "ocr",
-                    Text = rawText,
-                    Chars = rawText.Length,
-                    Capture = captureMs,
-                    Ocr = ocrMs,
-                    Ok = false,
-                    Error = ocrError
-                };
-                ShowResult(generation, ocrRecord, ocrError, rawText, null, null, anchor, false, confirmTimestamp, sourceWindow);
-                return;
             }
+        }
 
-            bool isSentence = TextRules.IsSentence(rawText, forceSentence);
+        /// <summary>
+        /// One in-place paragraph attempt. The caller owns the generation and the crop; a manual retry
+        /// replays the stored blocks without another OCR pass.
+        /// </summary>
+        private async Task TranslateOverlayAsync(int generation, OverlayRetryContext retry, CancellationToken ct,
+            bool useCache)
+        {
+            LookupResult<string[]> result = null;
+            Task<LookupResult<string[]>> task = null;
+            try { task = EnsureCoordinator().TranslateBlocksAsync(retry.BlockTexts, ct, useCache); }
+            catch (Exception) { task = null; }
+
+            // The hand-over is done: the superseded generations may now stop waiting.
+            CancelSupersededLookups(false);
+
             try
             {
-                await RunLookupAsync(generation, rawText, isSentence, anchor, sourceWindow, captureMs, ocrMs,
-                    confirmTimestamp, ct, true);
+                if (task != null) result = await task;
+            }
+            catch (OperationCanceledException) { DropResult(generation); return; }
+            catch (Exception) { result = null; }
+
+            // Stale generation: drop the result and the error alike, never touch the window.
+            if (generation != _lookupGen || ct.IsCancellationRequested) { DropResult(generation); return; }
+
+            ShowOverlayResult(generation, retry, result);
+        }
+
+        /// <summary>Paints one overlay attempt and records its timing on the first painted frame.</summary>
+        private void ShowOverlayResult(int generation, OverlayRetryContext retry, LookupResult<string[]> result)
+        {
+            InPlaceTranslationForm overlay = _overlay;
+            if (overlay == null || retry == null) return;
+
+            ErrorCode error = result == null ? ErrorCode.Network : result.Error;
+            string[] translations = result == null ? null : result.Value;
+            string source = result == null ? "" : (result.Source ?? "");
+            double netMs = result == null ? 0 : result.NetMs;
+            double decodeMs = result == null ? 0 : result.DecodeMs;
+
+            if (error == ErrorCode.None && (translations == null || translations.Length != retry.Blocks.Length))
+                error = ErrorCode.Parse;
+
+            string text = retry.Text ?? "";
+            var record = new TimingRecord
+            {
+                Ts = DateTime.UtcNow,
+                Kind = "sentence",
+                Text = text,
+                Chars = text.Length,
+                Capture = retry.CaptureMs,
+                Ocr = retry.OcrMs,
+                Net = netMs,
+                Decode = decodeMs,
+                Ok = error == ErrorCode.None,
+                Source = source,
+                Error = error
+            };
+
+            _hotkey.DisarmCancel();
+            _settledGeneration = generation;
+            _loadingGeneration = -1;
+            _pending = new PendingPaint
+            {
+                Record = record,
+                Generation = generation,
+                RenderStart = Stopwatch.GetTimestamp(),
+                ConfirmTimestamp = retry.ConfirmTimestamp
+            };
+
+            try
+            {
+                if (error == ErrorCode.None) overlay.ShowTranslation(generation, translations, source);
+                else overlay.ShowFailure(generation, error, IsRetryableError(error));
             }
             catch (Exception ex)
             {
-                // RunPipeline is async void: a leak here would end the process.
                 _pending = null;
                 CrashLog.Write(_dataDir, ex);
+            }
+
+            // A dismissed overlay must not leave a pending record behind.
+            if (!overlay.Visible) _pending = null;
+        }
+
+        /// <summary>
+        /// One surface for every round that produced nothing to translate: no key can be handed
+        /// over, so the old attempts are dropped and the popup states the failure.
+        /// </summary>
+        private void ShowOcrError(int generation, ErrorCode error, double captureMs, double ocrMs, string rawText,
+            Rectangle anchor, long confirmTimestamp, IntPtr sourceWindow)
+        {
+            CancelSupersededLookups(true);
+            ErrorCode ocrError = error == ErrorCode.None ? ErrorCode.OcrEmpty : error;
+            if (ocrError == ErrorCode.OcrUnavailable && !_ocrUnavailableNotified)
+            {
+                _ocrUnavailableNotified = true;
+                ShowBalloon("OCR 语言包不可用，请在 Windows 设置中安装英文识别语言。");
+            }
+
+            var ocrRecord = new TimingRecord
+            {
+                Ts = DateTime.UtcNow,
+                Kind = "ocr",
+                Text = rawText,
+                Chars = rawText.Length,
+                Capture = captureMs,
+                Ocr = ocrMs,
+                Ok = false,
+                Error = ocrError
+            };
+            ShowResult(generation, ocrRecord, ocrError, rawText, null, null, anchor, false, confirmTimestamp, sourceWindow);
+        }
+
+        /// <summary>Hides the overlay without its Dismissed event; true when it was visible.</summary>
+        private bool DismissOverlaySilently()
+        {
+            _overlayRetry = null;
+            InPlaceTranslationForm overlay = _overlay;
+            if (overlay == null || !overlay.Visible) return false;
+            try { overlay.Dismiss(); }
+            catch (Exception) { }
+            return true;
+        }
+
+        private void OnOverlayDismissed(object sender, EventArgs e)
+        {
+            _pending = null;
+            OverlayRetryContext retry = _overlayRetry;
+            _overlayRetry = null;
+            if (_shuttingDown || retry == null) return;
+            if (retry.Generation != _lookupGen) return;
+
+            // Esc or the close button: the round is over, so a late result must not repaint.
+            _lookupGen++;
+            CancelActiveLookup();
+        }
+
+        private void OnOverlayRetryRequested(object sender, EventArgs e)
+        {
+            if (_shuttingDown) return;
+
+            OverlayRetryContext retry = _overlayRetry;
+            InPlaceTranslationForm overlay = _overlay;
+            // One retry per attempt: the button disables itself, and a stale click of a superseded
+            // round must not queue another generation.
+            if (retry == null || overlay == null || retry.InFlight) return;
+            if (retry.Generation != _lookupGen) return;
+
+            retry.InFlight = true;
+            _lookupGen++;
+            int generation = _lookupGen;
+            CancelActiveLookup();
+            ReleaseFrame();
+
+            // Capture and OCR do not run again: this attempt only costs the network round.
+            retry.Generation = generation;
+            retry.CaptureMs = 0;
+            retry.OcrMs = 0;
+            retry.ConfirmTimestamp = Stopwatch.GetTimestamp();
+            try { overlay.BeginRetry(generation); }
+            catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+
+            var cts = new CancellationTokenSource();
+            _activeCts = cts;
+            _hotkey.ArmCancel(retry.SourceWindow, generation);
+            RetryOverlay(generation, retry, cts);
+        }
+
+        private async void RetryOverlay(int generation, OverlayRetryContext retry, CancellationTokenSource cts)
+        {
+            try
+            {
+                await TranslateOverlayAsync(generation, retry, cts.Token, false);
+            }
+            catch (Exception ex)
+            {
+                _pending = null;
+                CrashLog.Write(_dataDir, ex);
+            }
+            finally
+            {
+                retry.InFlight = false;
             }
         }
 
@@ -1517,6 +1798,24 @@ namespace ScreenDict.App
             }
         }
 
+        private InPlaceTranslationForm EnsureOverlay()
+        {
+            InPlaceTranslationForm form = _overlay;
+            if (form != null) return form;
+            lock (_lazyGate)
+            {
+                if (_overlay == null)
+                {
+                    var created = new InPlaceTranslationForm();
+                    created.Dismissed += OnOverlayDismissed;
+                    created.RetryRequested += OnOverlayRetryRequested;
+                    created.FirstResultPainted += OnFirstResultPainted;
+                    _overlay = created;
+                }
+                return _overlay;
+            }
+        }
+
         private QuickLauncherForm EnsureQuickLauncher()
         {
             QuickLauncherForm form = _quickLauncher;
@@ -1710,6 +2009,20 @@ namespace ScreenDict.App
             public bool IsSentence;
             public Rectangle Anchor;
             public IntPtr SourceWindow;
+        }
+
+        private sealed class OverlayRetryContext
+        {
+            public OcrTextRegion[] Blocks;
+            public string[] BlockTexts;
+            public string Text;
+            public Rectangle ScreenRect;
+            public IntPtr SourceWindow;
+            public double CaptureMs;
+            public double OcrMs;
+            public long ConfirmTimestamp;
+            public int Generation;
+            public bool InFlight;
         }
 
         private sealed class PendingPaint
