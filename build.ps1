@@ -85,7 +85,7 @@ switch ($Target) {
     'Ocr'       { $roots = @('src\Ocr');   $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Ocr.dll';   $manifest = $false }
     'Capture'   { $roots = @('src\Capture'); $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Capture.dll'; $manifest = $false }
     'Selection' { $roots = @('src\UI\Selection'); $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Selection.dll'; $manifest = $false }
-    'Popup'     { $roots = @('src\UI\Popup'); $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Popup.dll'; $manifest = $false }
+    'Popup'     { $roots = @('src\UI\Popup'); $explicit = @('src\Core\Contracts.cs', 'src\Core\TextRules.cs', 'src\Core\ToolbarSampling.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Popup.dll'; $manifest = $false }
     'Bench'     { $roots = @('src\Core', 'src\Capture', 'src\Ocr', 'src\Net', 'tools\Bench'); $asmKind = 'exe'; $asmName = 'Bench.exe'; $manifest = $true }
     'App'       { $roots = @('src\Core', 'src\Capture', 'src\Ocr', 'src\Net', 'src\UI', 'src\App'); $asmKind = 'winexe'; $asmName = 'ScreenDict.exe'; $manifest = $true }
     default     { Fail "Unhandled target '$Target'." }
