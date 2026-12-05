@@ -322,6 +322,17 @@ namespace ScreenDict.App
                 if (pair.Value.LogicalId == logicalId && pair.Value.Chord.Equals(chord)) return true;
             }
 
+            // A different logical role already owns this chord: fail instead of stealing its physical id.
+            foreach (KeyValuePair<int, HotkeyBinding> pair in _active)
+            {
+                if (pair.Value.LogicalId != logicalId && pair.Value.Chord.Equals(chord))
+                {
+                    errorCode = ErrorHotkeyTaken;
+                    LastError = ErrorHotkeyTaken;
+                    return false;
+                }
+            }
+
             int physicalId = FindReusablePhysical(chord);
             if (physicalId == 0)
             {
@@ -676,8 +687,9 @@ namespace ScreenDict.App
                 // Ctrl+Shift+Esc (Task Manager) and similar chords belong to the system.
                 if (ModifierDown()) return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
                 // Generation-scoped: another window in front keeps its own Escape.
-                if (owner._generationArmed && owner._cancelSource != IntPtr.Zero
-                    && NativeMethods.GetForegroundWindow() != owner._cancelSource)
+                if (owner._generationArmed
+                    && (owner._cancelSource == IntPtr.Zero
+                        || NativeMethods.GetForegroundWindow() != owner._cancelSource))
                     return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
 
                 owner._swallowingEsc = true;
