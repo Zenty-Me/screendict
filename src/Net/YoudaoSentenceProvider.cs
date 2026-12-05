@@ -14,7 +14,7 @@ namespace ScreenDict.Net
     /// fanyi.youdao.com/webtranslate client: signed key exchange, AES-128-CBC payloads,
     /// and a single cache-refresh retry when the cached key stops working.
     /// </summary>
-    public sealed class YoudaoSentenceProvider : ISentenceProvider
+    public sealed class YoudaoSentenceProvider : ICaptureSentenceProvider
     {
         private const string ClientName = "fanyideskweb";
         private const string ProductName = "webfanyi";
@@ -52,14 +52,53 @@ namespace ScreenDict.Net
             _totalTimeoutMs = totalTimeoutMs > 0 ? totalTimeoutMs : WinHttpTransport.DefaultTotalTimeoutMs;
         }
 
+        /// <summary>Auto-detect source and translate to the account default target.</summary>
         public async Task<LookupResult<string>> TranslateAsync(string text, CancellationToken ct)
         {
-            var result = new LookupResult<string>();
+            PostOutcome post = await TranslateCoreAsync(text, "", ct).ConfigureAwait(false);
+            var result = new LookupResult<string>
+            {
+                Error = post.Error,
+                NetMs = post.NetMs,
+                DecodeMs = post.DecodeMs
+            };
+            if (post.Error == ErrorCode.None)
+            {
+                result.Value = post.Text;
+                result.Source = "webtranslate";
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Same request path with to=zh-CHS. Outer translateResult slots are preserved in order,
+        /// each as src text plus its concatenated tgt text.
+        /// </summary>
+        public async Task<LookupResult<TextPair[]>> TranslateToChineseParagraphsAsync(string text, CancellationToken ct)
+        {
+            PostOutcome post = await TranslateCoreAsync(text, "zh-CHS", ct).ConfigureAwait(false);
+            var result = new LookupResult<TextPair[]>
+            {
+                Error = post.Error,
+                NetMs = post.NetMs,
+                DecodeMs = post.DecodeMs
+            };
+            if (post.Error == ErrorCode.None)
+            {
+                result.Value = post.Pairs;
+                result.Source = "webtranslate";
+            }
+            return result;
+        }
+
+        private async Task<PostOutcome> TranslateCoreAsync(string text, string to, CancellationToken ct)
+        {
+            var outcome = new PostOutcome();
             string input = (text ?? "").Trim();
             if (input.Length == 0)
             {
-                result.Error = ErrorCode.Parse;
-                return result;
+                outcome.Error = ErrorCode.Parse;
+                return outcome;
             }
 
             var stopwatch = Stopwatch.StartNew();
@@ -73,7 +112,7 @@ namespace ScreenDict.Net
                 int remaining = RemainingMs(stopwatch);
                 if (remaining <= 0)
                 {
-                    result.Error = ErrorCode.Timeout;
+                    outcome.Error = ErrorCode.Timeout;
                     break;
                 }
 
@@ -83,36 +122,37 @@ namespace ScreenDict.Net
 
                 if (keyFetch.Key == null)
                 {
-                    result.Error = keyFetch.Error;
+                    outcome.Error = keyFetch.Error;
                     break;
                 }
 
                 remaining = RemainingMs(stopwatch);
                 if (remaining <= 0)
                 {
-                    result.Error = ErrorCode.Timeout;
+                    outcome.Error = ErrorCode.Timeout;
                     break;
                 }
 
-                PostOutcome post = await PostAsync(input, keyFetch.Key, userId, remaining, ct).ConfigureAwait(false);
+                PostOutcome post = await PostAsync(input, to, keyFetch.Key, userId, remaining, ct)
+                    .ConfigureAwait(false);
                 netMs += post.NetMs;
                 decodeMs += post.DecodeMs;
 
-                if (post.TransportError != ErrorCode.None)
+                if (post.Error != ErrorCode.None)
                 {
-                    result.Error = post.TransportError;
+                    outcome.Error = post.Error;
                     break;
                 }
                 if (post.Success)
                 {
-                    result.Error = ErrorCode.None;
-                    result.Value = post.Text;
-                    result.Source = "webtranslate";
+                    outcome.Success = true;
+                    outcome.Text = post.Text;
+                    outcome.Pairs = post.Pairs;
                     break;
                 }
                 if (post.RateLimited)
                 {
-                    result.Error = ErrorCode.RateLimited;
+                    outcome.Error = ErrorCode.RateLimited;
                     break;
                 }
 
@@ -121,15 +161,15 @@ namespace ScreenDict.Net
                 InvalidateKeyCache();
                 if (refreshed)
                 {
-                    result.Error = ErrorCode.KeyPoisoned;
+                    outcome.Error = ErrorCode.KeyPoisoned;
                     break;
                 }
                 refreshed = true;
             }
 
-            result.NetMs = netMs;
-            result.DecodeMs = decodeMs;
-            return result;
+            outcome.NetMs = netMs;
+            outcome.DecodeMs = decodeMs;
+            return outcome;
         }
 
         public void InvalidateKeyCache()
@@ -243,8 +283,8 @@ namespace ScreenDict.Net
             }
         }
 
-        private async Task<PostOutcome> PostAsync(string input, KeyData key, string userId, int remainingMs,
-            CancellationToken ct)
+        private async Task<PostOutcome> PostAsync(string input, string to, KeyData key, string userId,
+            int remainingMs, CancellationToken ct)
         {
             var outcome = new PostOutcome();
 
@@ -253,7 +293,7 @@ namespace ScreenDict.Net
                                           "&product=" + ProductName + "&key=" + key.SecretKey);
 
             string form = "i=" + Uri.EscapeDataString(input)
-                          + "&from=auto&to=&useTerm=false&dictResult=true"
+                          + "&from=auto&to=" + (to ?? "") + "&useTerm=false&dictResult=true"
                           + "&keyid=" + KeyId
                           + "&sign=" + sign
                           + "&client=" + ClientName
@@ -271,8 +311,8 @@ namespace ScreenDict.Net
                 Math.Min(_connectTimeoutMs, remainingMs), remainingMs, ct).ConfigureAwait(false);
 
             outcome.NetMs = response.NetMs;
-            outcome.TransportError = HttpOutcome.Classify(response);
-            if (outcome.TransportError != ErrorCode.None) return outcome;
+            outcome.Error = HttpOutcome.Classify(response);
+            if (outcome.Error != ErrorCode.None) return outcome;
 
             var decodeWatch = Stopwatch.StartNew();
             DecodePayload(response.Body, key, outcome);
@@ -315,17 +355,28 @@ namespace ScreenDict.Net
             }
 
             var segments = new List<string>();
+            var pairs = new List<TextPair>();
             foreach (object paragraph in YoudaoJson.Items(YoudaoJson.Get(root, "translateResult")))
             {
-                var sb = new StringBuilder();
+                var src = new StringBuilder();
+                var tgt = new StringBuilder();
                 foreach (object segment in YoudaoJson.Items(paragraph))
                 {
                     IDictionary<string, object> dict = YoudaoJson.Dict(segment);
-                    sb.Append(dict != null
-                        ? YoudaoJson.TextOf(YoudaoJson.Get(dict, "tgt"))
-                        : YoudaoJson.TextOf(segment));
+                    if (dict != null)
+                    {
+                        src.Append(YoudaoJson.TextOf(YoudaoJson.Get(dict, "src")));
+                        tgt.Append(YoudaoJson.TextOf(YoudaoJson.Get(dict, "tgt")));
+                    }
+                    else
+                    {
+                        tgt.Append(YoudaoJson.TextOf(segment));
+                    }
                 }
-                string line = sb.ToString().Trim();
+
+                // Every outer slot is kept, empty ones included, so paragraph order survives.
+                string line = tgt.ToString().Trim();
+                pairs.Add(new TextPair { Text = src.ToString().Trim(), Meaning = line });
                 if (line.Length > 0) segments.Add(line);
             }
 
@@ -334,6 +385,7 @@ namespace ScreenDict.Net
 
             outcome.Success = true;
             outcome.Text = translated;
+            outcome.Pairs = pairs.ToArray();
         }
 
         private static long ReadCode(object node)
@@ -483,10 +535,11 @@ namespace ScreenDict.Net
 
         private sealed class PostOutcome
         {
-            public ErrorCode TransportError = ErrorCode.None;
+            public ErrorCode Error = ErrorCode.None;
             public bool Success;
             public bool RateLimited;
             public string Text = "";
+            public TextPair[] Pairs;
             public double NetMs;
             public double DecodeMs;
         }
