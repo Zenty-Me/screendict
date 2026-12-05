@@ -17,6 +17,9 @@ namespace ScreenDict.Bench
     public static class AppCommand
     {
         private const string Hotkey = "Alt+Z";
+        private const string PopupTitle = "ScreenDict";
+        private const string OverlayTitle = "ScreenDict 原位翻译";
+        private const string ReviewTitle = "ScreenDict 复习";
 
         public static int RunE2E(string[] argv)
         {
@@ -152,6 +155,9 @@ namespace ScreenDict.Bench
                 CheckMultiscreen(result, driver);
                 CheckEscCancel(result, driver);
                 CheckShiftSentence(result, driver);
+                CheckWordRoute(result, driver);
+                CheckPhraseRoute(result, driver);
+                CheckSentenceOverlay(result, driver);
                 CheckShortcutsAndSave(result, driver, online);
             }
 
@@ -162,7 +168,7 @@ namespace ScreenDict.Bench
 
         private sealed class AppTiming
         {
-            public double Capture, Ocr, Net, Decode, Render, Total;
+            public double Capture, Ocr, Net, Decode, Render, Total, Window;
         }
 
         private sealed class GroupTotals
@@ -187,6 +193,7 @@ namespace ScreenDict.Bench
                     case "net": return t.Net;
                     case "decode": return t.Decode;
                     case "render": return t.Render;
+                    case "window": return t.Window;
                     default: return t.Total;
                 }
             }
@@ -195,6 +202,8 @@ namespace ScreenDict.Bench
         private static GroupTotals RunGroup(BenchResult result, string group, List<SampleItem> items, AppDriver driver)
         {
             var totals = new GroupTotals();
+            var expectedTitle = group == "sentence" ? OverlayTitle : PopupTitle;
+            var wrongTitle = group == "sentence" ? PopupTitle : OverlayTitle;
             foreach (var item in items)
             {
                 var id = "e2e/" + group + "/" + item.Id;
@@ -206,43 +215,67 @@ namespace ScreenDict.Bench
                     {
                         window.ShowAndActivate();
                         var foreground = Native.GetForegroundWindow();
+                        var selection = Shrink(window.ScreenRect, 3);
                         InputSim.HotkeyAltZ();
                         Thread.Sleep(400);
+                        var watch = Stopwatch.StartNew();
                         InputSim.Drag(window.ScreenRect, 3);
 
                         Dictionary<string, object> record;
                         var got = driver.WaitTimingAfter(fromLine, out record, 15000);
+                        var shown = WindowProbe.WaitVisibleHandle(driver.ProcessId, expectedTitle, got ? 3000 : 0);
+                        var windowMs = watch.ElapsedMilliseconds;
+                        var rect = WindowProbe.RectOf(shown);
+                        var wrongVisible = StillVisible(driver.ProcessId, wrongTitle, 600);
                         var focusKept = Native.GetForegroundWindow() == foreground;
-                        if (!got)
+                        var titles = WindowProbe.TitlesText(driver.ProcessId);
+
+                        AppTiming timing = null;
+                        var failure = got ? null : "no timing.jsonl record within 15s (windows: " + titles + ")";
+                        if (got)
                         {
-                            totals.Failures++;
-                            result.Fail(id, "no timing.jsonl record within 15s");
-                        }
-                        else
-                        {
-                            var timing = new AppTiming
+                            timing = new AppTiming
                             {
                                 Capture = Num(record, "capture"),
                                 Ocr = Num(record, "ocr"),
                                 Net = Num(record, "net"),
                                 Decode = Num(record, "decode"),
                                 Render = Num(record, "render"),
-                                Total = Num(record, "total")
+                                Total = Num(record, "total"),
+                                Window = windowMs
                             };
-                            var failure = ValidateRecord(group, item.Text, record, focusKept);
-                            if (failure == null)
-                            {
-                                totals.Successes.Add(timing);
-                                result.Pass(id, "total=" + timing.Total.ToString("0.0") + "ms, ocr matched, focus kept", timing.Total);
-                            }
-                            else
-                            {
-                                totals.Failures++;
-                                result.Fail(id, failure + " (total=" + timing.Total.ToString("0.0") + "ms)");
-                            }
+                            failure = ValidateRecord(group, item.Text, record, focusKept);
                         }
+                        if (failure == null && shown == IntPtr.Zero)
+                            failure = "'" + expectedTitle + "' not visible within 3000ms of the timing record (windows: " + titles + ")";
+                        if (failure == null && wrongVisible)
+                            failure = "wrong card: '" + wrongTitle + "' is visible for kind=" + group;
+                        if (failure == null && group == "sentence" &&
+                            !WindowProbe.HasExStyle(shown, WindowProbe.WsExNoActivate))
+                            failure = "overlay lacks WS_EX_NOACTIVATE (exStyle=0x" +
+                                      WindowProbe.ExStyle(shown).ToString("X8") + ")";
+                        if (failure == null && group == "sentence" &&
+                            !(rect.HasValue && OverlayCovers(rect.Value, selection)))
+                            failure = "overlay " + RectText(rect) + " is not in place over selection " + selection;
+
                         InputSim.Escape();
-                        Thread.Sleep(250);
+                        var closed = shown == IntPtr.Zero || WindowProbe.WaitGone(driver.ProcessId, expectedTitle, 1500);
+                        if (failure == null && !closed)
+                            failure = "'" + expectedTitle + "' stayed visible 1.5s after Esc";
+
+                        if (failure == null)
+                        {
+                            totals.Successes.Add(timing);
+                            result.Pass(id, "total=" + timing.Total.ToString("0.0") + "ms, window=" + windowMs +
+                                "ms, kind=" + group + ", ocr matched, '" + expectedTitle + "' shown, focus kept", timing.Total);
+                        }
+                        else
+                        {
+                            totals.Failures++;
+                            result.Fail(id, failure + (timing == null ? "" :
+                                " (total=" + timing.Total.ToString("0.0") + "ms, window=" + windowMs + "ms)") +
+                                " windows: " + titles);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -279,7 +312,7 @@ namespace ScreenDict.Bench
             result.AddTable(new[] { "e2e", "group", "attempts", "ok", "fail" },
                 new[] { "e2e", group, totals.Attempts.ToString(), totals.Successes.Count.ToString(), totals.Failures.ToString() });
 
-            var stages = new[] { "capture", "ocr", "net", "decode", "render", "total" };
+            var stages = new[] { "capture", "ocr", "net", "decode", "render", "window", "total" };
             var data = new Dictionary<string, object>();
             foreach (var stage in stages)
             {
@@ -363,9 +396,9 @@ namespace ScreenDict.Bench
                     Dictionary<string, object> record;
                     var got = driver.WaitTimingAfter(fromLine, out record, 15000);
                     var focusKept = Native.GetForegroundWindow() == foreground;
-                    InputSim.Escape();
                     if (!got)
                     {
+                        InputSim.Escape();
                         result.Fail(id, "no timing record from " + label + " " + area +
                             " foreground=" + WindowProbe.ForegroundInfo() +
                             " sampleForeground=" + (Native.GetForegroundWindow() == window.Handle) +
@@ -373,6 +406,15 @@ namespace ScreenDict.Bench
                         return;
                     }
                     var failure = ValidateRecord("word", "monitor", record, focusKept);
+                    if (failure == null)
+                    {
+                        var popup = WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle);
+                        var overlay = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle);
+                        if (popup == IntPtr.Zero || overlay != IntPtr.Zero)
+                            failure = "single-word route showed" +
+                                      " popup=" + (popup != IntPtr.Zero) + " overlay=" + (overlay != IntPtr.Zero);
+                    }
+                    InputSim.Escape();
                     if (failure != null)
                         failure += " foreground=" + WindowProbe.ForegroundInfo();
                     result.Check(failure == null, id,
@@ -420,43 +462,333 @@ namespace ScreenDict.Bench
         private static void CheckShiftSentence(BenchResult result, AppDriver driver)
         {
             const string id = "workflow/shift_sentence";
+            const string truth = "anchor";
             try
             {
-                using (var image = SyntheticSamples.Render("anchor"))
+                using (var image = SyntheticSamples.Render(truth))
                 using (var window = new ForegroundSample(image))
                 {
                     window.ShowAndActivate();
                     var foreground = Native.GetForegroundWindow();
+                    var selection = Shrink(window.ScreenRect, 3);
                     var fromLine = driver.CountTimingLines();
                     InputSim.HotkeyAltZ(true);
                     Thread.Sleep(400);
                     InputSim.Drag(window.ScreenRect, 3);
+
                     Dictionary<string, object> record;
                     var got = driver.WaitTimingAfter(fromLine, out record, 15000);
+                    var overlay = WindowProbe.WaitVisibleHandle(driver.ProcessId, OverlayTitle, got ? 3000 : 0);
+                    var rect = WindowProbe.RectOf(overlay);
+                    var popupVisible = StillVisible(driver.ProcessId, PopupTitle, 600);
                     var focusKept = Native.GetForegroundWindow() == foreground;
-                    if (!got)
-                    {
-                        result.Fail(id, "Shift+hotkey produced no timing record");
-                        InputSim.Escape();
-                        return;
-                    }
-                    var kind = Str(record, "kind");
+                    var kind = got ? Str(record, "kind") : "";
                     object okValue;
-                    var ok = record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
-                    result.Check(ok && kind == "sentence" && focusKept, id,
-                        "forced sentence route on a single word (kind=sentence, focus kept)",
-                        "ok=" + ok + " kind=" + kind + " focusKept=" + focusKept);
+                    var ok = got && record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
+                    var textOk = got && TextMatch.WordOk(truth, Str(record, "text"));
+                    var placed = rect.HasValue && OverlayCovers(rect.Value, selection);
+                    var noActivate = WindowProbe.HasExStyle(overlay, WindowProbe.WsExNoActivate);
+
                     InputSim.Escape();
+                    var closed = overlay == IntPtr.Zero || WindowProbe.WaitGone(driver.ProcessId, OverlayTitle, 1500);
+                    result.Check(ok && kind == "sentence" && textOk && overlay != IntPtr.Zero && !popupVisible &&
+                                 placed && noActivate && focusKept && closed, id,
+                        "Shift+Alt+Z on a single word forced the sentence route into '" + OverlayTitle +
+                        "' (kind=sentence, in place, no activation, focus kept, Esc closed)",
+                        "ok=" + ok + " kind=" + kind + " textOk=" + textOk + " overlay=" + (overlay != IntPtr.Zero) +
+                        " popupVisible=" + popupVisible + " placed=" + placed + " noActivate=" + noActivate +
+                        " focusKept=" + focusKept + " escClosed=" + closed +
+                        " windows=" + WindowProbe.TitlesText(driver.ProcessId));
                 }
             }
             catch (Exception ex)
             {
                 result.Fail(id, ex.GetType().Name + ": " + ex.Message);
             }
+            finally
+            {
+                CloseCards(driver.ProcessId);
+            }
         }
 
-        private const string PopupTitle = "ScreenDict";
-        private const string ReviewTitle = "ScreenDict 复习";
+        private static void CheckWordRoute(BenchResult result, AppDriver driver)
+        {
+            const string id = "workflow/word_route";
+            const string truth = "candle";
+            try
+            {
+                using (var image = SyntheticSamples.Render(truth))
+                using (var window = new ForegroundSample(image))
+                {
+                    window.ShowAndActivate();
+                    var foreground = Native.GetForegroundWindow();
+                    var fromLine = driver.CountTimingLines();
+                    InputSim.HotkeyAltZ();
+                    Thread.Sleep(400);
+                    InputSim.Drag(window.ScreenRect, 3);
+
+                    Dictionary<string, object> record;
+                    var got = driver.WaitTimingAfter(fromLine, out record, 15000);
+                    var popup = WindowProbe.WaitVisibleHandle(driver.ProcessId, PopupTitle, got ? 3000 : 0);
+                    var overlayVisible = StillVisible(driver.ProcessId, OverlayTitle, 600);
+                    var focusKept = Native.GetForegroundWindow() == foreground;
+                    var kind = got ? Str(record, "kind") : "";
+                    object okValue;
+                    var ok = got && record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
+                    var textOk = got && TextMatch.WordOk(truth, Str(record, "text"));
+
+                    InputSim.Escape();
+                    var closed = popup == IntPtr.Zero || WindowProbe.WaitGone(driver.ProcessId, PopupTitle, 1500);
+                    result.Check(ok && kind == "word" && textOk && popup != IntPtr.Zero && !overlayVisible &&
+                                 focusKept && closed, id,
+                        "Alt+Z on a single word opened the dictionary card '" + PopupTitle +
+                        "' (kind=word, focus kept, Esc closed)",
+                        "ok=" + ok + " kind=" + kind + " textOk=" + textOk + " popup=" + (popup != IntPtr.Zero) +
+                        " overlayVisible=" + overlayVisible + " focusKept=" + focusKept + " escClosed=" + closed +
+                        " windows=" + WindowProbe.TitlesText(driver.ProcessId));
+                }
+            }
+            catch (Exception ex)
+            {
+                result.Fail(id, ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                CloseCards(driver.ProcessId);
+            }
+        }
+
+        private static void CheckPhraseRoute(BenchResult result, AppDriver driver)
+        {
+            const string id = "workflow/phrase_route";
+            const string truth = "red apple";
+            try
+            {
+                using (var image = SyntheticSamples.Render(truth))
+                using (var window = new ForegroundSample(image))
+                {
+                    window.ShowAndActivate();
+                    var foreground = Native.GetForegroundWindow();
+                    var selection = Shrink(window.ScreenRect, 3);
+                    var fromLine = driver.CountTimingLines();
+                    InputSim.HotkeyAltZ();
+                    Thread.Sleep(400);
+                    InputSim.Drag(window.ScreenRect, 3);
+
+                    Dictionary<string, object> record;
+                    var got = driver.WaitTimingAfter(fromLine, out record, 15000);
+                    var overlay = WindowProbe.WaitVisibleHandle(driver.ProcessId, OverlayTitle, got ? 3000 : 0);
+                    var rect = WindowProbe.RectOf(overlay);
+                    var popupVisible = StillVisible(driver.ProcessId, PopupTitle, 600);
+                    var focusKept = Native.GetForegroundWindow() == foreground;
+                    var kind = got ? Str(record, "kind") : "";
+                    var text = got ? Str(record, "text") : "";
+                    var placed = rect.HasValue && OverlayCovers(rect.Value, selection);
+                    var noActivate = WindowProbe.HasExStyle(overlay, WindowProbe.WsExNoActivate);
+
+                    InputSim.Escape();
+                    var closed = overlay == IntPtr.Zero || WindowProbe.WaitGone(driver.ProcessId, OverlayTitle, 1500);
+                    result.Check(!string.IsNullOrEmpty(text) && kind == "sentence" && overlay != IntPtr.Zero &&
+                                 !popupVisible && placed && noActivate && focusKept && closed, id,
+                        "a multi-word phrase opened the in-place overlay '" + OverlayTitle +
+                        "' (kind=sentence, in place, no activation, focus kept, Esc closed)",
+                        "kind=" + kind + " text='" + text + "' overlay=" + (overlay != IntPtr.Zero) +
+                        " popupVisible=" + popupVisible + " placed=" + placed + " noActivate=" + noActivate +
+                        " focusKept=" + focusKept + " escClosed=" + closed +
+                        " windows=" + WindowProbe.TitlesText(driver.ProcessId));
+                }
+            }
+            catch (Exception ex)
+            {
+                result.Fail(id, ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                CloseCards(driver.ProcessId);
+            }
+        }
+
+        private static void CheckSentenceOverlay(BenchResult result, AppDriver driver)
+        {
+            const string routeId = "workflow/overlay_route";
+            const string manualId = "workflow/overlay_manual";
+            const string keysId = "workflow/overlay_keys";
+            const string escId = "workflow/overlay_esc";
+            var truth = SyntheticSamples.Sentences[0];
+            IDataObject savedData = null;
+            var savedText = "";
+            var routeChecked = false;
+            try
+            {
+                savedData = ReadClipboardData();
+                savedText = ReadClipboardText();
+                using (var image = SyntheticSamples.Render(truth))
+                // Non-topmost source: the topmost overlay must stay above it when either is raised.
+                using (var window = new ForegroundSample(image, new Point(180, 180), false))
+                {
+                    window.ShowAndActivate();
+                    var foreground = Native.GetForegroundWindow();
+                    var selection = Shrink(window.ScreenRect, 3);
+                    var fromLine = driver.CountTimingLines();
+                    InputSim.HotkeyAltZ();
+                    Thread.Sleep(400);
+                    InputSim.Drag(window.ScreenRect, 3);
+
+                    Dictionary<string, object> record;
+                    var got = driver.WaitTimingAfter(fromLine, out record, 15000);
+                    var overlay = WindowProbe.WaitVisibleHandle(driver.ProcessId, OverlayTitle, got ? 3000 : 0);
+                    var rect = WindowProbe.RectOf(overlay);
+                    var popupVisible = StillVisible(driver.ProcessId, PopupTitle, 600);
+                    var focusKept = Native.GetForegroundWindow() == foreground;
+                    var kind = got ? Str(record, "kind") : "";
+                    object okValue;
+                    var ok = got && record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
+                    var textOk = got && TextMatch.SentenceOk(truth, Str(record, "text"));
+                    var placed = rect.HasValue && OverlayCovers(rect.Value, selection);
+                    var noActivate = WindowProbe.HasExStyle(overlay, WindowProbe.WsExNoActivate);
+
+                    result.Check(ok && kind == "sentence" && textOk && overlay != IntPtr.Zero && !popupVisible &&
+                                 placed && noActivate && focusKept, routeId,
+                        "multi-word capture opened the in-place overlay '" + OverlayTitle +
+                        "' over the selection (kind=sentence, no activation, focus kept)",
+                        "ok=" + ok + " kind=" + kind + " textOk=" + textOk + " overlay=" + (overlay != IntPtr.Zero) +
+                        " popupVisible=" + popupVisible + " placed=" + placed + " noActivate=" + noActivate +
+                        " focusKept=" + focusKept + " windows=" + WindowProbe.TitlesText(driver.ProcessId));
+                    routeChecked = true;
+                    if (overlay == IntPtr.Zero)
+                    {
+                        result.Skip(manualId, "overlay not visible; manual non-modal checks need it");
+                        result.Skip(keysId, "overlay not visible; Tab/C checks need it");
+                        result.Skip(escId, "overlay not visible; Esc check needs it");
+                        return;
+                    }
+
+                    // Manual, non-modal: clicking and dragging the overlay must not activate it or hide it.
+                    Thread.Sleep(200);
+                    var current = WindowProbe.RectOf(overlay) ?? rect.Value;
+                    var center = new Point(current.Left + current.Width / 2, current.Top + current.Height / 2);
+                    InputSim.ClickAt(center.X, center.Y);
+                    Thread.Sleep(150);
+                    var clickFocus = Native.GetForegroundWindow() == foreground;
+                    var clickVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) == overlay;
+
+                    var dragStart = WindowProbe.RectOf(overlay) ?? current;
+                    InputSim.DragBy(center.X, center.Y, 60, 40);
+                    Thread.Sleep(200);
+                    var dragFocus = Native.GetForegroundWindow() == foreground;
+                    var dragged = WindowProbe.RectOf(overlay);
+                    var moved = dragged.HasValue &&
+                                (Math.Abs(dragged.Value.Left - dragStart.Left) >= 30 ||
+                                 Math.Abs(dragged.Value.Top - dragStart.Top) >= 30);
+                    var dragVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) == overlay;
+                    var outside = PickOutsidePoint(window.ScreenRect, dragged ?? dragStart);
+                    InputSim.ClickAt(outside.X, outside.Y);
+                    var outsideKept = WaitVisibleFor(driver.ProcessId, OverlayTitle, 600);
+                    var outsideFocus = Native.GetForegroundWindow() == foreground;
+
+                    // Foreground switch keeps it; Tab/C/Esc must pass through to the other app.
+                    var switchFocus = false;
+                    var switchKept = false;
+                    var passTab = false;
+                    var passC = false;
+                    var passEsc = false;
+                    using (var other = new ForegroundSample(image, new Point(8, 8), false))
+                    {
+                        other.TrackKeys = true;
+                        other.ShowAndActivate();
+                        switchFocus = WindowProbe.IsForeground(other.Handle);
+                        switchKept = WaitVisibleFor(driver.ProcessId, OverlayTitle, 600);
+                        InputSim.Key(0x09);
+                        InputSim.Key(0x43);
+                        InputSim.Key(0x1B);
+                        Pump(500);
+                        passTab = other.ReceivedKeys.Contains(0x09);
+                        passC = other.ReceivedKeys.Contains(0x43);
+                        passEsc = other.ReceivedKeys.Contains(0x1B);
+                    }
+
+                    result.Check(clickFocus && clickVisible && dragFocus && moved && dragVisible &&
+                                 outsideKept && outsideFocus && switchFocus && switchKept &&
+                                 passTab && passC && passEsc, manualId,
+                        "overlay stayed visible through outside click, drag and foreground switch without focus loss; " +
+                        "Tab/C/Esc passed through to the other app",
+                        "clickFocus=" + clickFocus + " clickVisible=" + clickVisible + " dragFocus=" + dragFocus +
+                        " moved=" + moved + " dragVisible=" + dragVisible + " outsideKept=" + outsideKept +
+                        " outsideFocus=" + outsideFocus + " switchFocus=" + switchFocus + " switchKept=" + switchKept +
+                        " passTab=" + passTab + " passC=" + passC + " passEsc=" + passEsc);
+
+                    // Back to the source window; activation must not raise it over the topmost overlay.
+                    for (var attempt = 0; attempt < 3 && !WindowProbe.IsForeground(window.Handle); attempt++)
+                    {
+                        WindowProbe.ForceForeground(window.Handle);
+                        Pump(150);
+                    }
+                    var sourceBack = WindowProbe.IsForeground(window.Handle);
+                    var stillOpen = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) != IntPtr.Zero;
+
+                    var toggleA = false;
+                    var toggleB = false;
+                    var copyOk = false;
+                    var copyFocus = false;
+                    var copyVisible = false;
+                    var copied = "";
+                    if (ok)
+                    {
+                        var live = WindowProbe.RectOf(overlay) ?? current;
+                        Thread.Sleep(200);
+                        var hash0 = ScreenHash(live);
+                        InputSim.Key(0x09); // Tab: original
+                        toggleA = WaitScreenChange(live, hash0, 1500);
+                        var hash1 = ScreenHash(live);
+                        InputSim.Key(0x09); // Tab: translated
+                        toggleB = WaitScreenChange(live, hash1, 1500);
+
+                        var sentinel = "screendict-bench-clipboard-" + Guid.NewGuid().ToString("N");
+                        SetClipboardText(sentinel);
+                        InputSim.Key(0x43); // C: copy all translations
+                        copied = WaitClipboardText(sentinel, 2000);
+                        copyOk = copied != null && copied.Length > 0;
+                        copyFocus = Native.GetForegroundWindow() == foreground;
+                        copyVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) != IntPtr.Zero;
+                    }
+
+                    if (ok)
+                    {
+                        result.Check(sourceBack && stillOpen && toggleA && toggleB && copyOk && copyFocus && copyVisible,
+                            keysId,
+                            "Tab toggled original/translated and C copied translations to the clipboard ('" +
+                            ProvidersCommand.Shorten(copied, 30) + "') without closing the overlay or losing focus",
+                            "sourceBack=" + sourceBack + " stillOpen=" + stillOpen + " toggleA=" + toggleA +
+                            " toggleB=" + toggleB + " copyOk=" + copyOk + " copied='" +
+                            ProvidersCommand.Shorten(copied, 30) + "' copyFocus=" + copyFocus +
+                            " copyVisible=" + copyVisible);
+                    }
+                    else
+                    {
+                        result.Skip(keysId, "lookup failed (ok=false); Tab/C need a translated overlay");
+                    }
+
+                    // Esc from the source window closes it.
+                    var escForeground = Native.GetForegroundWindow() == foreground;
+                    InputSim.Escape();
+                    var closed = WindowProbe.WaitGone(driver.ProcessId, OverlayTitle, 2000);
+                    var escFocus = Native.GetForegroundWindow() == foreground;
+                    result.Check(escForeground && closed && escFocus, escId,
+                        "Esc over the source window closed the overlay and kept focus",
+                        "escForeground=" + escForeground + " closed=" + closed + " escFocus=" + escFocus);
+                }
+            }
+            catch (Exception ex)
+            {
+                result.Fail(routeChecked ? manualId : routeId, ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                // A thrown check must not leave a manual overlay on screen for the next workflow step.
+                CloseCards(driver.ProcessId);
+                RestoreClipboard(savedData, savedText);
+            }
+        }
 
         private static void CheckShortcutsAndSave(BenchResult result, AppDriver driver, bool online)
         {
@@ -541,7 +873,7 @@ namespace ScreenDict.Bench
                         // close button does.
                         var point = PickOutsidePoint(window.ScreenRect, popup.Value);
                         InputSim.ClickAt(point.X, point.Y);
-                        var clickKept = WaitPopupStillVisible(driver.ProcessId, 600);
+                        var clickKept = WaitVisibleFor(driver.ProcessId, PopupTitle, 600);
                         var focusKept = Native.GetForegroundWindow() == foreground;
 
                         bool switchFocus, switchKept;
@@ -549,13 +881,13 @@ namespace ScreenDict.Bench
                         {
                             other.ShowAndActivate();
                             switchFocus = WindowProbe.IsForeground(other.Handle);
-                            switchKept = WaitPopupStillVisible(driver.ProcessId, 600);
+                            switchKept = WaitVisibleFor(driver.ProcessId, PopupTitle, 600);
                         }
 
                         window.ShowAndActivate();
                         var sourceBack = WindowProbe.IsForeground(window.Handle);
                         InputSim.Escape();
-                        var closed = WaitPopupClosed(driver.ProcessId, 1500);
+                        var closed = WindowProbe.WaitGone(driver.ProcessId, PopupTitle, 1500);
                         result.Check(clickKept && focusKept && switchFocus && switchKept && sourceBack && closed,
                             "workflow/outside_click",
                             "outside click at (" + point.X + "," + point.Y + ") and foreground switch kept the popup; " +
@@ -897,27 +1229,145 @@ namespace ScreenDict.Bench
             return new Point(sample.Left + sample.Width / 2, sample.Bottom - 5);
         }
 
-        /// <summary>True while the popup stays visible for the whole grace window (no light dismiss).</summary>
-        private static bool WaitPopupStillVisible(uint processId, int windowMs)
+        /// <summary>True while the titled window stays visible for the whole grace window (no light dismiss).</summary>
+        private static bool WaitVisibleFor(uint processId, string title, int windowMs)
         {
             var watch = Stopwatch.StartNew();
             while (watch.ElapsedMilliseconds < windowMs)
             {
-                if (!WindowProbe.FindVisible(processId, PopupTitle).HasValue) return false;
+                if (WindowProbe.FindVisibleHandle(processId, title) == IntPtr.Zero) return false;
                 Thread.Sleep(50);
             }
             return true;
         }
 
-        private static bool WaitPopupClosed(uint processId, int timeoutMs)
+        /// <summary>True when the titled window is still on screen after a short settle window.</summary>
+        private static bool StillVisible(uint processId, string title, int graceMs)
+        {
+            return WindowProbe.FindVisibleHandle(processId, title) != IntPtr.Zero &&
+                   !WindowProbe.WaitGone(processId, title, graceMs);
+        }
+
+        /// <summary>Dismisses a card left behind by a thrown check so the next step starts clean.</summary>
+        private static void CloseCards(uint processId)
+        {
+            var popup = WindowProbe.FindVisibleHandle(processId, PopupTitle);
+            if (popup != IntPtr.Zero)
+            {
+                WindowProbe.ForceForeground(popup);
+                InputSim.Escape();
+                WindowProbe.WaitGone(processId, PopupTitle, 1000);
+            }
+            var overlay = WindowProbe.FindVisibleHandle(processId, OverlayTitle);
+            if (overlay != IntPtr.Zero)
+            {
+                WindowProbe.ForceForeground(overlay);
+                InputSim.Escape();
+                WindowProbe.WaitGone(processId, OverlayTitle, 1000);
+            }
+        }
+
+        /// <summary>Shrinks a drag rectangle to the selection the overlay crops.</summary>
+        private static Rectangle Shrink(Rectangle rect, int inset)
+        {
+            return Rectangle.FromLTRB(rect.Left + inset, rect.Top + inset, rect.Right - inset, rect.Bottom - inset);
+        }
+
+        /// <summary>
+        /// In-place check: the overlay must cover the selection center and be at least as large
+        /// as the cropped selection (it may add a toolbar above or below).
+        /// </summary>
+        private static bool OverlayCovers(Rectangle overlay, Rectangle selection)
+        {
+            if (overlay.Width + 1 < selection.Width || overlay.Height + 1 < selection.Height) return false;
+            var center = new Point(selection.Left + selection.Width / 2, selection.Top + selection.Height / 2);
+            return overlay.Contains(center);
+        }
+
+        private static string RectText(Rectangle? rect)
+        {
+            return rect.HasValue ? rect.Value.ToString() : "<none>";
+        }
+
+        /// <summary>Cheap sampled hash of a screen rectangle, used to prove the overlay repainted.</summary>
+        private static long ScreenHash(Rectangle rect)
+        {
+            using (var bitmap = new Bitmap(rect.Width, rect.Height))
+            {
+                using (var g = Graphics.FromImage(bitmap))
+                    g.CopyFromScreen(rect.Location, Point.Empty, rect.Size);
+                long hash = 17;
+                for (var y = 0; y < bitmap.Height; y += 4)
+                    for (var x = 0; x < bitmap.Width; x += 4)
+                        hash = hash * 31 + bitmap.GetPixel(x, y).ToArgb();
+                return hash;
+            }
+        }
+
+        private static bool WaitScreenChange(Rectangle rect, long baseline, int timeoutMs)
         {
             var watch = Stopwatch.StartNew();
             while (watch.ElapsedMilliseconds < timeoutMs)
             {
-                if (!WindowProbe.FindVisible(processId, PopupTitle).HasValue) return true;
-                Thread.Sleep(50);
+                if (ScreenHash(rect) != baseline) return true;
+                Thread.Sleep(100);
             }
             return false;
+        }
+
+        private static void Pump(int windowMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < windowMs)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+        }
+
+        private static IDataObject ReadClipboardData()
+        {
+            try { return Clipboard.GetDataObject(); }
+            catch (Exception) { return null; }
+        }
+
+        private static string ReadClipboardText()
+        {
+            try { return Clipboard.ContainsText() ? Clipboard.GetText() : ""; }
+            catch (Exception) { return ""; }
+        }
+
+        private static void SetClipboardText(string text)
+        {
+            try { Clipboard.SetText(text); }
+            catch (Exception) { }
+        }
+
+        /// <summary>Waits for the overlay's C key to replace the sentinel; null means it never did.</summary>
+        private static string WaitClipboardText(string previous, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                var text = ReadClipboardText();
+                if (text.Length > 0 && text != previous) return text;
+                Thread.Sleep(50);
+            }
+            return null;
+        }
+
+        /// <summary>Puts the caller's clipboard back; a locked clipboard must not fail the run.</summary>
+        private static void RestoreClipboard(IDataObject data, string text)
+        {
+            try
+            {
+                if (data != null) Clipboard.SetDataObject(data, true);
+                else if (!string.IsNullOrEmpty(text)) Clipboard.SetText(text);
+                else Clipboard.Clear();
+            }
+            catch (Exception)
+            {
+            }
         }
 
         private static VocabItem FindSaved(JsonStore store, string word)
@@ -975,10 +1425,7 @@ namespace ScreenDict.Bench
         public static Rectangle? FindVisible(uint processId, string title)
         {
             var hwnd = FindVisibleHandle(processId, title);
-            if (hwnd == IntPtr.Zero) return null;
-            Rect rect;
-            if (!GetWindowRect(hwnd, out rect)) return null;
-            return Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            return RectOf(hwnd);
         }
 
         public static IntPtr FindVisibleHandle(uint processId, string title)
@@ -996,6 +1443,77 @@ namespace ScreenDict.Bench
                 return false;
             }, IntPtr.Zero);
             return found;
+        }
+
+        public static IntPtr WaitVisibleHandle(uint processId, string title, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (true)
+            {
+                var hwnd = FindVisibleHandle(processId, title);
+                if (hwnd != IntPtr.Zero) return hwnd;
+                if (watch.ElapsedMilliseconds >= timeoutMs) return IntPtr.Zero;
+                Thread.Sleep(40);
+            }
+        }
+
+        public static bool WaitGone(uint processId, string title, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                if (FindVisibleHandle(processId, title) == IntPtr.Zero) return true;
+                Thread.Sleep(40);
+            }
+            return false;
+        }
+
+        public static List<string> VisibleTitles(uint processId)
+        {
+            var titles = new List<string>();
+            EnumWindows((hWnd, lParam) =>
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid != processId || !IsWindowVisible(hWnd)) return true;
+                var text = new StringBuilder(256);
+                GetWindowText(hWnd, text, text.Capacity);
+                var title = text.ToString();
+                if (title.Length > 0) titles.Add(title);
+                return true;
+            }, IntPtr.Zero);
+            titles.Sort(StringComparer.Ordinal);
+            return titles;
+        }
+
+        public static string TitlesText(uint processId)
+        {
+            var titles = VisibleTitles(processId);
+            return titles.Count == 0 ? "<none>" : string.Join(" | ", titles.ToArray());
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        public const int WsExNoActivate = 0x08000000;
+        private const int GwlExStyle = -20;
+
+        public static int ExStyle(IntPtr hwnd)
+        {
+            return hwnd == IntPtr.Zero ? 0 : GetWindowLong(hwnd, GwlExStyle);
+        }
+
+        public static bool HasExStyle(IntPtr hwnd, int style)
+        {
+            return hwnd != IntPtr.Zero && (ExStyle(hwnd) & style) == style;
+        }
+
+        public static Rectangle? RectOf(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return null;
+            Rect rect;
+            if (!GetWindowRect(hwnd, out rect)) return null;
+            return Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
         }
 
         public static bool IsForeground(IntPtr hwnd)
@@ -1064,6 +1582,11 @@ namespace ScreenDict.Bench
         }
 
         public ForegroundSample(Bitmap image, Point location)
+            : this(image, location, true)
+        {
+        }
+
+        public ForegroundSample(Bitmap image, Point location, bool topMost)
         {
             _image = image;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -1073,8 +1596,26 @@ namespace ScreenDict.Bench
             ClientSize = image.Size;
             BackColor = Color.White;
             DoubleBuffered = true;
-            TopMost = true;
+            TopMost = topMost;
             Text = "ScreenDict bench sample";
+        }
+
+        /// <summary>Records keys this sample receives, for pass-through assertions.</summary>
+        public bool TrackKeys;
+
+        public readonly List<int> ReceivedKeys = new List<int>();
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            var key = keyData & Keys.KeyCode;
+            if (key == Keys.Tab || key == Keys.Escape || key == Keys.C) return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (TrackKeys) ReceivedKeys.Add(e.KeyValue);
+            base.OnKeyDown(e);
         }
 
         public void ShowAndActivate()
@@ -1391,6 +1932,23 @@ namespace ScreenDict.Bench
         public static void ReleaseMouseLeft()
         {
             mouse_event(MouseLeftUp, 0, 0, 0, UIntPtr.Zero);
+        }
+
+        /// <summary>Drags by a delta from one point, for the overlay no-activate drag test.</summary>
+        public static void DragBy(int x, int y, int dx, int dy)
+        {
+            SetCursorPos(x, y);
+            Thread.Sleep(80);
+            mouse_event(MouseLeftDown, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(80);
+            const int steps = 8;
+            for (var i = 1; i <= steps; i++)
+            {
+                SetCursorPos(x + dx * i / steps, y + dy * i / steps);
+                Thread.Sleep(20);
+            }
+            mouse_event(MouseLeftUp, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(100);
         }
     }
 }
