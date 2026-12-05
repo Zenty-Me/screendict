@@ -158,6 +158,7 @@ namespace ScreenDict.Bench
                 CheckWordRoute(result, driver);
                 CheckPhraseRoute(result, driver);
                 CheckSentenceOverlay(result, driver);
+                CheckQuickLauncher(result, driver);
                 CheckShortcutsAndSave(result, driver, online);
             }
 
@@ -836,6 +837,183 @@ namespace ScreenDict.Bench
                 // another app changed in the meantime must be left exactly as it is.
                 if (clipboardMutated && GetClipboardSequenceNumber() == ownedClipboardSeq)
                     RestoreClipboard(backupKnown, backupWasEmpty, savedData, savedText);
+            }
+        }
+
+        // ---- quick launcher (Alt+Q) --------------------------------------------------------------
+
+        /// <summary>Height a rendered card adds over the hint row; smaller differences are layout noise.</summary>
+        private const int QuickCardGrowth = 20;
+
+        private static int HeightOrZero(Rectangle? rect)
+        {
+            return rect.HasValue ? rect.Value.Height : 0;
+        }
+
+        /// <summary>Foregrounds the sample window, presses Alt+Q and waits for one launcher window.</summary>
+        /// <remarks>
+        /// Returns <see cref="IntPtr.Zero"/> with <paramref name="problem"/> set when the bench itself
+        /// could not raise its sample: the app then remembers another source window and the Esc check
+        /// would blame the app for a bench problem.
+        /// </remarks>
+        private static IntPtr OpenQuickLauncher(AppDriver driver, ForegroundSample source, out string problem)
+        {
+            problem = null;
+            source.ShowAndActivate();
+            if (!WindowProbe.IsForeground(source.Handle))
+            {
+                problem = "bench could not foreground its sample window: " + WindowProbe.ForegroundInfo();
+                return IntPtr.Zero;
+            }
+            // The launcher takes the foreground itself, so the app needs permission for that.
+            Native.AllowSetForegroundWindow((int)driver.ProcessId);
+            InputSim.HotkeyAltQ();
+            return WindowProbe.WaitVisibleHandle(driver.ProcessId, PopupTitle, 5000);
+        }
+
+        /// <summary>Waits for the launcher to grow past its hint row, which only a rendered card does.</summary>
+        private static bool WaitCardGrowth(IntPtr launcher, Rectangle? hintRect, int timeoutMs)
+        {
+            if (!hintRect.HasValue) return false;
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                var rect = WindowProbe.RectOf(launcher);
+                if (rect.HasValue && rect.Value.Height > hintRect.Value.Height + QuickCardGrowth) return true;
+                Thread.Sleep(50);
+            }
+            return false;
+        }
+
+        /// <summary>Skips every launcher check that needs a working Alt+Q open.</summary>
+        private static void SkipQuickRest(BenchResult result, string reason)
+        {
+            result.Skip("workflow/quick_single_char", reason);
+            result.Skip("workflow/quick_inline", reason);
+            result.Skip("workflow/quick_cjk", reason);
+            result.Skip("workflow/quick_esc_restore", reason);
+            result.Skip("workflow/quick_light_dismiss", reason);
+        }
+
+        /// <summary>
+        /// The quick launcher draws its card in its own window, so a lookup must never add a second
+        /// card window, and only Esc may hand the foreground back to the window Alt+Q was pressed on.
+        /// </summary>
+        private static void CheckQuickLauncher(BenchResult result, AppDriver driver)
+        {
+            try
+            {
+                using (var image = SyntheticSamples.Render("candle"))
+                using (var source = new ForegroundSample(image))
+                using (var other = new ForegroundSample(image, new Point(40, 40)))
+                {
+                    var sourceWindow = source.Handle;
+                    string openProblem;
+                    var launcher = OpenQuickLauncher(driver, source, out openProblem);
+                    var input = WindowProbe.FindChildByClass(launcher, "EDIT");
+                    var windows = WindowProbe.CountVisible(driver.ProcessId, PopupTitle);
+                    var activating = launcher != IntPtr.Zero &&
+                                     !WindowProbe.HasExStyle(launcher, WindowProbe.WsExNoActivate);
+                    var focused = launcher != IntPtr.Zero && WindowProbe.WaitForeground(launcher, 1500);
+                    result.Check(launcher != IntPtr.Zero && windows == 1 && input != IntPtr.Zero &&
+                                 activating && focused, "workflow/quick_open",
+                        "Alt+Q opened one activating launcher window with an input box",
+                        (openProblem != null ? openProblem + "; " : "") +
+                        "launcher=" + (launcher != IntPtr.Zero) + " count=" + windows + " input=" +
+                        (input != IntPtr.Zero) + " activating=" + activating + " foreground=" + focused +
+                        " titles=" + WindowProbe.TitlesText(driver.ProcessId));
+
+                    if (launcher == IntPtr.Zero || input == IntPtr.Zero)
+                    {
+                        SkipQuickRest(result, openProblem ??
+                            "Alt+Q did not open a launcher window with an input box");
+                        return;
+                    }
+
+                    // One ASCII character stays under the auto-lookup threshold; only Enter may act.
+                    var hintHeight = WindowProbe.RectOf(launcher);
+                    InputSim.TypeAscii("c");
+                    Thread.Sleep(1200);
+                    var typed = WindowProbe.TextOf(input);
+                    var singleHeight = WindowProbe.RectOf(launcher);
+                    var singleOk = hintHeight.HasValue && singleHeight.HasValue &&
+                                   singleHeight.Value.Height <= hintHeight.Value.Height + QuickCardGrowth &&
+                                   string.Equals(typed, "c", StringComparison.OrdinalIgnoreCase);
+                    result.Check(singleOk, "workflow/quick_single_char",
+                        "one ASCII character left the launcher on its hint row",
+                        "text='" + typed + "' height=" + HeightOrZero(hintHeight) + "->" +
+                        HeightOrZero(singleHeight) + " foreground=" + WindowProbe.IsForeground(launcher));
+
+                    // The second character crosses the threshold: the card must land in this window.
+                    InputSim.TypeAscii("andle");
+                    var grew = WaitCardGrowth(launcher, hintHeight, 8000);
+                    var query = WindowProbe.TextOf(input);
+                    var inline = grew &&
+                                 WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher &&
+                                 WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
+                    // Enter re-runs the same lookup in place instead of closing the launcher.
+                    InputSim.Enter();
+                    Thread.Sleep(1500);
+                    var keptAfterEnter = WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher &&
+                                         WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
+                    result.Check(inline && keptAfterEnter &&
+                                 string.Equals(query, "candle", StringComparison.OrdinalIgnoreCase),
+                        "workflow/quick_inline",
+                        "the typed card rendered in the launcher window and Enter kept it there",
+                        "grew=" + grew + " query='" + query + "' inline=" + inline + " afterEnter=" +
+                        keptAfterEnter + " titles=" + WindowProbe.TitlesText(driver.ProcessId));
+
+                    // Esc is the explicit close: hide the launcher and hand the foreground back.
+                    InputSim.Escape();
+                    var hid = WindowProbe.WaitGone(driver.ProcessId, PopupTitle, 2000);
+                    var restored = WindowProbe.WaitForeground(sourceWindow, 2000);
+                    result.Check(hid && restored, "workflow/quick_esc_restore",
+                        "Esc hid the launcher and restored the window Alt+Q was pressed on",
+                        "hid=" + hid + " restored=" + restored + " foreground=" +
+                        WindowProbe.ForegroundInfo());
+
+                    // A single CJK character is a whole query, so it must start the lookup alone.
+                    string reopenProblem;
+                    launcher = OpenQuickLauncher(driver, source, out reopenProblem);
+                    input = WindowProbe.FindChildByClass(launcher, "EDIT");
+                    var cjkHint = WindowProbe.RectOf(launcher);
+                    if (launcher == IntPtr.Zero || input == IntPtr.Zero || !cjkHint.HasValue)
+                    {
+                        var reason = reopenProblem ??
+                                     "launcher did not reopen with an input box after Esc";
+                        result.Skip("workflow/quick_cjk", reason);
+                        result.Skip("workflow/quick_light_dismiss", reason);
+                        return;
+                    }
+
+                    InputSim.PostChar(input, '\u4e2d');
+                    var cjkGrew = WaitCardGrowth(launcher, cjkHint, 8000);
+                    var cjkInline = WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher &&
+                                    WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
+                    result.Check(cjkGrew && cjkInline, "workflow/quick_cjk",
+                        "one CJK character started a lookup in the launcher window",
+                        "grew=" + cjkGrew + " inline=" + cjkInline + " text='" +
+                        WindowProbe.TextOf(input) + "' titles=" + WindowProbe.TitlesText(driver.ProcessId));
+
+                    // Activating another window is a light dismiss: the foreground stays there.
+                    other.Show();
+                    if (!WindowProbe.ForceForeground(other.Handle))
+                    {
+                        result.Skip("workflow/quick_light_dismiss",
+                            "bench could not activate a second window: " + WindowProbe.ForegroundInfo());
+                        return;
+                    }
+                    var dismissed = WindowProbe.WaitGone(driver.ProcessId, PopupTitle, 2000);
+                    var stayed = WindowProbe.WaitForeground(other.Handle, 1000);
+                    result.Check(dismissed && stayed, "workflow/quick_light_dismiss",
+                        "activating another window dismissed the launcher and left that window in front",
+                        "dismissed=" + dismissed + " foregroundKept=" + stayed + " foreground=" +
+                        WindowProbe.ForegroundInfo());
+                }
+            }
+            finally
+            {
+                CloseCards(driver.ProcessId);
             }
         }
 
@@ -1575,6 +1753,12 @@ namespace ScreenDict.Bench
         private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
 
         [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int maxCount);
+
+        [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -1607,6 +1791,53 @@ namespace ScreenDict.Bench
                 return false;
             }, IntPtr.Zero);
             return found;
+        }
+
+        /// <summary>Number of visible top-level windows of one process carrying the exact title.</summary>
+        public static int CountVisible(uint processId, string title)
+        {
+            var count = 0;
+            EnumWindows((hWnd, lParam) =>
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid != processId || !IsWindowVisible(hWnd)) return true;
+                var text = new StringBuilder(256);
+                GetWindowText(hWnd, text, text.Capacity);
+                if (text.ToString() == title) count++;
+                return true;
+            }, IntPtr.Zero);
+            return count;
+        }
+
+        /// <summary>
+        /// First visible child whose class name contains the fragment, or <see cref="IntPtr.Zero"/>.
+        /// A WinForms TextBox registers a subclassed class such as "WindowsForms10.EDIT.app.0...",
+        /// so the class name is matched as a case-insensitive fragment, not as an exact name.
+        /// </summary>
+        public static IntPtr FindChildByClass(IntPtr parent, string fragment)
+        {
+            if (parent == IntPtr.Zero) return IntPtr.Zero;
+            var found = IntPtr.Zero;
+            EnumChildWindows(parent, (hWnd, lParam) =>
+            {
+                if (found != IntPtr.Zero || !IsWindowVisible(hWnd)) return true;
+                var name = new StringBuilder(128);
+                GetClassName(hWnd, name, name.Capacity);
+                if (name.ToString().IndexOf(fragment, StringComparison.OrdinalIgnoreCase) < 0) return true;
+                found = hWnd;
+                return false;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        /// <summary>Current window text, used to prove typed characters reached a control.</summary>
+        public static string TextOf(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            var text = new StringBuilder(256);
+            GetWindowText(hwnd, text, text.Capacity);
+            return text.ToString();
         }
 
         public static IntPtr WaitVisibleHandle(uint processId, string title, int timeoutMs)
@@ -1654,6 +1885,18 @@ namespace ScreenDict.Bench
         {
             var titles = VisibleTitles(processId);
             return titles.Count == 0 ? "<none>" : string.Join(" | ", titles.ToArray());
+        }
+
+        /// <summary>Waits until the given window holds the foreground.</summary>
+        public static bool WaitForeground(IntPtr hwnd, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                if (IsForeground(hwnd)) return true;
+                Thread.Sleep(50);
+            }
+            return false;
         }
 
         [DllImport("user32.dll")]
@@ -2018,10 +2261,16 @@ namespace ScreenDict.Bench
         private const byte VkMenu = 0x12;
         private const byte VkShift = 0x10;
         private const byte VkZ = 0x5A;
+        private const byte VkQ = 0x51;
+        private const byte VkReturn = 0x0D;
         private const byte VkEscape = 0x1B;
+        private const int WmChar = 0x0102;
 
         [DllImport("user32.dll")]
         private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         private static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
@@ -2049,14 +2298,49 @@ namespace ScreenDict.Bench
 
         public static void HotkeyAltZ(bool shift = false)
         {
+            HotkeyAlt(VkZ, shift);
+        }
+
+        /// <summary>Alt+Q, the Quick Launcher hotkey.</summary>
+        public static void HotkeyAltQ()
+        {
+            HotkeyAlt(VkQ);
+        }
+
+        private static void HotkeyAlt(byte vk, bool shift = false)
+        {
             keybd_event(VkMenu, 0, KeyDown, UIntPtr.Zero);
             if (shift) keybd_event(VkShift, 0, KeyDown, UIntPtr.Zero);
             Thread.Sleep(20);
-            keybd_event(VkZ, 0, KeyDown, UIntPtr.Zero);
+            keybd_event(vk, 0, KeyDown, UIntPtr.Zero);
             Thread.Sleep(50);
-            keybd_event(VkZ, 0, KeyUp, UIntPtr.Zero);
+            keybd_event(vk, 0, KeyUp, UIntPtr.Zero);
             if (shift) keybd_event(VkShift, 0, KeyUp, UIntPtr.Zero);
             keybd_event(VkMenu, 0, KeyUp, UIntPtr.Zero);
+        }
+
+        /// <summary>Types ASCII through the keyboard queue, one key at a time, so the debounce sees each edit.</summary>
+        public static void TypeAscii(string text)
+        {
+            foreach (var ch in text)
+            {
+                if (ch >= 'a' && ch <= 'z') Key((byte)(ch - 'a' + 0x41));
+                else if (ch >= 'A' && ch <= 'Z') Key((byte)ch);
+                else if (ch == ' ') Key(0x20);
+            }
+        }
+
+        public static void Enter()
+        {
+            Key(VkReturn);
+        }
+
+        /// <summary>Posts one character straight into a control, so CJK input needs no IME layout.</summary>
+        public static void PostChar(IntPtr hwnd, char ch)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            PostMessage(hwnd, WmChar, new IntPtr(ch), IntPtr.Zero);
+            Thread.Sleep(80);
         }
 
         public static void Escape()
