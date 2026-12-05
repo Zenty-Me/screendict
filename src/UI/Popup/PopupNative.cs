@@ -25,8 +25,6 @@ namespace ScreenDict.UI.Popup
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
         public const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
-        public const int EVENT_SYSTEM_FOREGROUND = 0x0003;
-        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
 
         public const int MONITOR_DEFAULTTONEAREST = 2;
 
@@ -48,6 +46,7 @@ namespace ScreenDict.UI.Popup
         public const int VK_UP = 0x26;
         public const int VK_RIGHT = 0x27;
         public const int VK_DOWN = 0x28;
+        public const int VK_C = 0x43;
         public const int VK_P = 0x50;
         public const int VK_S = 0x53;
         public const int VK_LWIN = 0x5B;
@@ -106,9 +105,6 @@ namespace ScreenDict.UI.Popup
 
         public delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
 
-        public delegate void WinEventProc(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
-            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
-
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
 
@@ -145,13 +141,6 @@ namespace ScreenDict.UI.Popup
 
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT pt);
-
-        [DllImport("user32.dll")]
-        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
-            WinEventProc lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
-
-        [DllImport("user32.dll")]
-        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
         public static Rectangle GetWorkArea(Point physicalPoint)
         {

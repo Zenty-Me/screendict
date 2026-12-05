@@ -76,8 +76,15 @@ namespace ScreenDict.UI.Popup
         private int _titleTop;
         private bool _probe;
         private bool _pendingFirstPaint;
-        private bool _closePosted;
         private int _hoverButton = -1;
+
+        private int _lookupGeneration;
+        private bool _userDragged;
+        private bool _hasManualLocation;
+        private Point _manualLocation;
+        private bool _dragging;
+        private PopupNative.POINT _dragCursorOrigin;
+        private Point _dragWindowOrigin;
 
         private const int AnchorGapPx = 8;
 
@@ -87,6 +94,8 @@ namespace ScreenDict.UI.Popup
         private Rectangle _audioRect;
         private Rectangle _expandRect;
         private Rectangle _retryRect;
+        private Rectangle _closeRect;
+        private Rectangle _copyRect;
 
         private PopupFonts _fonts;
         private Bitmap _measureBitmap;
@@ -99,12 +108,11 @@ namespace ScreenDict.UI.Popup
         private IntPtr _sourceForeground;
         private IntPtr _kbHook;
         private IntPtr _mouseHook;
-        private IntPtr _winEventHook;
         private PopupNative.LowLevelProc _kbProc;
         private PopupNative.LowLevelProc _mouseProc;
-        private PopupNative.WinEventProc _winEventProc;
         private bool _swallowingEsc;
         private Timer _escTimer;
+        private Timer _statusTimer;
 
         public PopupForm()
         {
@@ -303,7 +311,30 @@ namespace ScreenDict.UI.Popup
                 BeginInvoke(new Action<string>(SetStatusMessage), message);
                 return;
             }
+            if (_statusTimer != null) _statusTimer.Stop();
             _status = message ?? "";
+            Invalidate();
+        }
+
+        /// <summary>Short-lived feedback (copy result) that fades back to the shortcut hints.</summary>
+        private void SetTransientStatus(string message)
+        {
+            _status = message ?? "";
+            if (_statusTimer == null)
+            {
+                _statusTimer = new Timer();
+                _statusTimer.Interval = 1800;
+                _statusTimer.Tick += OnStatusTimeout;
+            }
+            _statusTimer.Stop();
+            _statusTimer.Start();
+            Invalidate();
+        }
+
+        private void OnStatusTimeout(object sender, EventArgs e)
+        {
+            _statusTimer.Stop();
+            _status = "";
             Invalidate();
         }
 
@@ -311,6 +342,21 @@ namespace ScreenDict.UI.Popup
         public void Dismiss()
         {
             HideInternal(false);
+        }
+
+        /// <summary>
+        /// Starts a new lookup round: the next card anchors at <paramref name="anchorPhysical"/> and the
+        /// popup forgets where the user dragged the previous round's popup to.
+        /// </summary>
+        public void BeginLookup(int generation, Rectangle anchorPhysical, IntPtr sourceWindow)
+        {
+            EndDrag(true);
+            _lookupGeneration = generation;
+            _anchor = anchorPhysical;
+            _sourceForeground = sourceWindow == Handle ? IntPtr.Zero : sourceWindow;
+            _userDragged = false;
+            _hasManualLocation = false;
+            _manualLocation = Point.Empty;
         }
 
         protected override bool ShowWithoutActivation
@@ -343,6 +389,7 @@ namespace ScreenDict.UI.Popup
         private void ShowInternal(Rectangle anchor, IntPtr sourceWindow)
         {
             StopEscSwallow(false);
+            EndDrag(true);
 
             _anchor = anchor;
             if (_anchor.Width <= 0 && _anchor.Height <= 0)
@@ -351,24 +398,16 @@ namespace ScreenDict.UI.Popup
                 if (PopupNative.GetCursorPos(out cursor)) _anchor = new Rectangle(cursor.X, cursor.Y, 0, 0);
             }
 
-            _closePosted = false;
             _hoverButton = -1;
             _retryDown = false;
             _retrySubmitted = false;
             Cursor = Cursors.Default;
             EnsureMeasure();
 
-            // Results arrive after OCR/network waits. If the user moved to another window meanwhile,
-            // a popup here would cover that window and steal its keys, so the result is dropped.
+            // The card always renders non-actively. TrayContext decides whether a stale round may
+            // still show at all; the popup itself never drops a requested card silently.
             IntPtr currentFg = PopupNative.GetForegroundWindow();
-            bool explicitSource = sourceWindow != IntPtr.Zero && sourceWindow != Handle;
-            if (explicitSource && currentFg != IntPtr.Zero && currentFg != Handle && currentFg != sourceWindow)
-            {
-                HideInternal(false);
-                return;
-            }
-
-            IntPtr boundSource = explicitSource
+            IntPtr boundSource = sourceWindow != IntPtr.Zero && sourceWindow != Handle
                 ? sourceWindow
                 : (currentFg == Handle ? IntPtr.Zero : currentFg);
 
@@ -385,7 +424,7 @@ namespace ScreenDict.UI.Popup
                 }
             }
 
-            ProbeMonitor();
+            if (!_hasManualLocation) ProbeMonitor();
             _dpi = PopupNative.GetDpiForWindowSafe(Handle);
             _scale = Math.Max(0.5f, _dpi / 96f);
             Reflow();
@@ -419,13 +458,14 @@ namespace ScreenDict.UI.Popup
 
         private void Reflow()
         {
+            Reflow(PlacementCenter());
+        }
+
+        private void Reflow(Point center)
+        {
             EnsureMeasure();
             _scale = Math.Max(0.5f, _dpi / 96f);
             if (_fonts == null) _fonts = new PopupFonts(_scale);
-
-            Point center = _anchor.Width <= 0 && _anchor.Height <= 0
-                ? _anchor.Location
-                : new Point(_anchor.Left + _anchor.Width / 2, _anchor.Top + _anchor.Height / 2);
 
             Rectangle work = PopupNative.GetWorkArea(center);
             if (work.Width <= 0 || work.Height <= 0)
@@ -444,6 +484,18 @@ namespace ScreenDict.UI.Popup
             BuildLayout();
         }
 
+        /// <summary>Monitor probe point: the dragged position wins over the capture anchor.</summary>
+        private Point PlacementCenter()
+        {
+            if (_hasManualLocation)
+            {
+                return new Point(_manualLocation.X + _clientWidth / 2, _manualLocation.Y + _totalHeight / 2);
+            }
+            return _anchor.Width <= 0 && _anchor.Height <= 0
+                ? _anchor.Location
+                : new Point(_anchor.Left + _anchor.Width / 2, _anchor.Top + _anchor.Height / 2);
+        }
+
         private int DesiredWidth()
         {
             switch (_mode)
@@ -455,7 +507,8 @@ namespace ScreenDict.UI.Popup
                 case Mode.Loading:
                     return 240;
                 default:
-                    return 400;
+                    // Wide enough for a word title next to five chrome buttons.
+                    return 440;
             }
         }
 
@@ -463,23 +516,64 @@ namespace ScreenDict.UI.Popup
         {
             if (!IsHandleCreated) return;
             Rectangle work = _workArea;
-            int x = _anchor.Left + (_anchor.Width - _clientWidth) / 2;
-            int y = _anchor.Bottom + AnchorGapPx;
-
-            if (y + _totalHeight > work.Bottom)
+            if (work.Width <= 0 || work.Height <= 0)
             {
-                int above = _anchor.Top - _totalHeight - AnchorGapPx;
-                y = above >= work.Top ? above : work.Bottom - _totalHeight;
+                work = PopupNative.GetWorkArea(PlacementCenter());
             }
-            if (y < work.Top) y = work.Top;
+            if (work.Width <= 0 || work.Height <= 0)
+            {
+                work = Screen.FromPoint(PlacementCenter()).WorkingArea;
+            }
 
-            int maxX = work.Right - _clientWidth;
-            if (x > maxX) x = maxX;
-            if (x < work.Left) x = work.Left;
-            if (x < work.Left) x = work.Left;
+            int x;
+            int y;
+            if (_hasManualLocation)
+            {
+                // A dragged popup keeps its top-left corner for the rest of the lookup generation.
+                x = _manualLocation.X;
+                y = _manualLocation.Y;
+            }
+            else
+            {
+                Point origin = AnchorOrigin();
+                x = origin.X;
+                y = origin.Y;
+            }
+
+            Point clamped = ClampToWork(work, x, y, _clientWidth, _totalHeight);
+            if (_hasManualLocation) _manualLocation = clamped;
 
             uint flags = PopupNative.SWP_NOACTIVATE | (show ? PopupNative.SWP_SHOWWINDOW : 0);
-            PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, _clientWidth, _totalHeight, flags);
+            PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, clamped.X, clamped.Y,
+                _clientWidth, _totalHeight, flags);
+        }
+
+        /// <summary>Unclamped top-left for anchor placement: below the selection, else above it.</summary>
+        private Point AnchorOrigin()
+        {
+            int x = _anchor.Left + (_anchor.Width - _clientWidth) / 2;
+            int y = _anchor.Bottom + AnchorGapPx;
+            if (y + _totalHeight > _workArea.Bottom)
+            {
+                int above = _anchor.Top - _totalHeight - AnchorGapPx;
+                y = above >= _workArea.Top ? above : _workArea.Bottom - _totalHeight;
+            }
+            return new Point(x, y);
+        }
+
+        private static Point ClampToWork(Rectangle work, int x, int y, int width, int height)
+        {
+            int maxX = work.Right - width;
+            if (maxX < work.Left) maxX = work.Left;
+            if (x > maxX) x = maxX;
+            if (x < work.Left) x = work.Left;
+
+            int maxY = work.Bottom - height;
+            if (maxY < work.Top) maxY = work.Top;
+            if (y > maxY) y = maxY;
+            if (y < work.Top) y = work.Top;
+
+            return new Point(x, y);
         }
 
         private void BuildLayout()
@@ -501,13 +595,20 @@ namespace ScreenDict.UI.Popup
             _expandRect = Rectangle.Empty;
             _retryRect = Rectangle.Empty;
 
+            // Close (x) is always right-most; the copy button sits next to it.
+            int btnWidth = S(30);
+            int btnHeight = S(26);
+            int gap = S(4);
+            int buttonTop = S(10);
+            _closeRect = new Rectangle(_clientWidth - pad - btnWidth, buttonTop, btnWidth, btnHeight);
+            _copyRect = new Rectangle(_closeRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
+
             if (_mode == Mode.Word)
             {
-                int btnWidth = S(30);
-                int btnHeight = S(26);
-                int gap = S(4);
-                int buttonTop = S(12);
-                _expandRect = new Rectangle(_clientWidth - pad - btnWidth, buttonTop, btnWidth, btnHeight);
+                buttonTop = S(12);
+                _closeRect.Y = buttonTop;
+                _copyRect.Y = buttonTop;
+                _expandRect = new Rectangle(_copyRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
                 _audioRect = new Rectangle(_expandRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
                 _starRect = new Rectangle(_audioRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
 
@@ -525,10 +626,13 @@ namespace ScreenDict.UI.Popup
             else if (_mode == Mode.Loading)
             {
                 // One-row card: indicator + message, no body to measure.
+                buttonTop = S(8);
+                _closeRect.Y = buttonTop;
+                _copyRect.Y = buttonTop;
                 _titleTop = S(10);
                 _titleHeight = LineHeight(g, _fonts.Body);
                 _subHeight = 0;
-                _headerHeight = _titleTop * 2 + _titleHeight;
+                _headerHeight = Math.Max(_titleTop * 2 + _titleHeight, buttonTop + btnHeight + S(8));
                 y = 0;
             }
             else
@@ -536,11 +640,11 @@ namespace ScreenDict.UI.Popup
                 _titleTop = S(12);
                 _titleHeight = LineHeight(g, _fonts.Title);
                 _subHeight = 0;
-                _headerHeight = _titleTop + _titleHeight + S(10);
+                _headerHeight = Math.Max(_titleTop + _titleHeight + S(10), buttonTop + btnHeight + S(10));
 
                 if (_mode == Mode.Error && _canRetry)
                 {
-                    _retryRect = new Rectangle(_clientWidth - pad - S(58), S(10), S(58), S(26));
+                    _retryRect = new Rectangle(_copyRect.X - S(8) - S(58), S(10), S(58), S(26));
                 }
 
                 if (_mode == Mode.Sentence)
@@ -816,16 +920,79 @@ namespace ScreenDict.UI.Popup
 
         private string HintText()
         {
+            if (_mode == Mode.Loading) return "Esc 取消";
+
+            var parts = new List<string>();
+            // Copy is advertised only when something would actually reach the clipboard.
+            if (CanCopy) parts.Add("C 复制");
+            if (_mode == Mode.Word)
+            {
+                parts.Add("S 收藏");
+                parts.Add("P 发音");
+                parts.Add(_expanded ? "← 收起" : "→ 展开");
+            }
+            parts.Add("Esc 关闭");
+            return string.Join(" · ", parts.ToArray());
+        }
+
+        /// <summary>Plain-text payload of the current card; empty means copy is unavailable.</summary>
+        private string CopyText()
+        {
             switch (_mode)
             {
                 case Mode.Word:
-                    return _expanded
-                        ? "← 收起 · S 收藏 · P 发音 · Esc 关闭"
-                        : "S 收藏 · P 发音 · → 展开 · Esc 关闭";
-                case Mode.Loading:
-                    return "Esc 取消";
+                    if (_word == null) return "";
+                    string word = _word.Word ?? "";
+                    var lines = new List<string>();
+                    if (!string.IsNullOrEmpty(word)) lines.Add(word);
+                    string[] definitions = _word.Definitions;
+                    if (definitions != null)
+                    {
+                        for (int i = 0; i < definitions.Length; i++)
+                        {
+                            string definition = definitions[i];
+                            if (!string.IsNullOrEmpty(definition) && definition.Trim().Length > 0)
+                            {
+                                lines.Add(definition.Trim());
+                            }
+                        }
+                    }
+                    return string.Join("\r\n", lines.ToArray());
+                case Mode.Sentence:
+                    return _sentenceTranslation ?? "";
+                case Mode.Error:
+                    return _errorOriginal ?? "";
                 default:
-                    return "Esc 关闭";
+                    return "";
+            }
+        }
+
+        private bool CanCopy
+        {
+            get { return CopyText().Length > 0; }
+        }
+
+        private void CopyCurrentContent()
+        {
+            string text = CopyText();
+            if (text.Length == 0) return;
+            try
+            {
+                Clipboard.SetText(text);
+                SetTransientStatus("已复制");
+            }
+            catch (ExternalException)
+            {
+                SetTransientStatus("剪贴板被占用，复制失败");
+            }
+        }
+
+        private Rectangle ScrollbarRect
+        {
+            get
+            {
+                if (!CanScroll || _viewportHeight <= S(10)) return Rectangle.Empty;
+                return new Rectangle(_clientWidth - S(12), _contentRect.Top, S(12), _viewportHeight);
             }
         }
 
@@ -940,7 +1107,8 @@ namespace ScreenDict.UI.Popup
                 PopupTheme.DrawSpinner(g, new RectangleF(pad, ringTop, ring, ring), PopupTheme.Accent);
 
                 int textX = pad + ring + S(9);
-                int textWidth = Math.Max(S(40), _clientWidth - textX - pad);
+                int rightLimit = _copyRect.Width > 0 ? _copyRect.Left - S(6) : _clientWidth - pad;
+                int textWidth = Math.Max(S(40), rightLimit - textX);
                 using (var brush = new SolidBrush(PopupTheme.TextPrimary))
                 {
                     g.DrawString(PopupTheme.Ellipsize(g, _loadingMessage, _fonts.Body, textWidth),
@@ -977,7 +1145,7 @@ namespace ScreenDict.UI.Popup
             }
 
             bool isError = _mode == Mode.Error;
-            float headerRight = isError && _retryRect.Width > 0 ? _retryRect.Left - S(8) : _clientWidth - pad;
+            float headerRight = _copyRect.Width > 0 ? _copyRect.Left - S(8) : _clientWidth - pad;
             headerRight -= PaintStaleBadge(g, headerRight);
             string header = isError ? "查询失败" : "句子翻译";
             int headerWidth = Math.Max(S(40), (int)Math.Round(headerRight - pad));
@@ -1011,10 +1179,15 @@ namespace ScreenDict.UI.Popup
 
         private void PaintChromeButtons(Graphics g)
         {
-            if (_mode != Mode.Word) return;
-            PaintIconButton(g, _starRect, 0, _saved ? PopupTheme.Star : PopupTheme.TextSecondary);
-            PaintIconButton(g, _audioRect, 1, PopupTheme.TextSecondary);
-            PaintIconButton(g, _expandRect, 2, PopupTheme.TextSecondary);
+            if (_mode == Mode.Word)
+            {
+                PaintIconButton(g, _starRect, 0, _saved ? PopupTheme.Star : PopupTheme.TextSecondary);
+                PaintIconButton(g, _audioRect, 1, PopupTheme.TextSecondary);
+                PaintIconButton(g, _expandRect, 2, PopupTheme.TextSecondary);
+            }
+            bool canCopy = CanCopy;
+            PaintIconButton(g, _copyRect, 5, canCopy ? PopupTheme.TextSecondary : PopupTheme.Hint);
+            PaintIconButton(g, _closeRect, 4, PopupTheme.TextSecondary);
         }
 
         private void PaintIconButton(Graphics g, Rectangle rect, int kind, Color iconColor)
@@ -1036,9 +1209,49 @@ namespace ScreenDict.UI.Popup
                 case 1:
                     PopupTheme.DrawSpeaker(g, iconBox, iconColor);
                     break;
+                case 4:
+                    DrawCloseGlyph(g, iconBox, iconColor);
+                    break;
+                case 5:
+                    DrawCopyGlyph(g, iconBox, iconColor, fill);
+                    break;
                 default:
                     PopupTheme.DrawArrow(g, iconBox, iconColor, _expanded);
                     break;
+            }
+        }
+
+        private static void DrawCloseGlyph(Graphics g, RectangleF box, Color color)
+        {
+            float size = Math.Min(box.Width, box.Height);
+            float inset = size * 0.3f;
+            float stroke = PopupTheme.StrokeFor(size);
+            using (var pen = new Pen(color, stroke))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, box.X + inset, box.Y + inset, box.Right - inset, box.Bottom - inset);
+                g.DrawLine(pen, box.Right - inset, box.Y + inset, box.X + inset, box.Bottom - inset);
+            }
+        }
+
+        /// <summary>Two offset rounded sheets; the front sheet is filled with the button surface.</summary>
+        private static void DrawCopyGlyph(Graphics g, RectangleF box, Color color, Color surface)
+        {
+            float size = Math.Min(box.Width, box.Height);
+            float sheet = size * 0.66f;
+            float stroke = PopupTheme.StrokeFor(size);
+            var back = new RectangleF(box.X + size * 0.02f, box.Y + size * 0.08f, sheet, sheet);
+            var front = new RectangleF(box.X + size * 0.32f, box.Y + size * 0.32f, sheet, sheet);
+            int radius = Math.Max(2, (int)Math.Round(size * 0.16f));
+
+            using (var pen = new Pen(color, stroke))
+            using (GraphicsPath backPath = PopupTheme.RoundedPath(Rectangle.Round(back), radius))
+            using (GraphicsPath frontPath = PopupTheme.RoundedPath(Rectangle.Round(front), radius))
+            {
+                g.DrawPath(pen, backPath);
+                using (var brush = new SolidBrush(surface)) g.FillPath(brush, frontPath);
+                g.DrawPath(pen, frontPath);
             }
         }
 
@@ -1171,33 +1384,101 @@ namespace ScreenDict.UI.Popup
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (_mode == Mode.Error && _canRetry && !_retrySubmitted)
+            if (e.Button != MouseButtons.Left) return;
+
+            if (_closeRect.Contains(e.Location))
             {
-                if (_retryRect.Contains(e.Location))
-                {
-                    _retryDown = true;
-                    Invalidate(_retryRect);
-                }
+                // Works from any foreground window: the card never takes focus.
+                HideInternal(true);
                 return;
             }
-            if (_mode != Mode.Word) return;
-            if (_starRect.Contains(e.Location))
+            if (_copyRect.Contains(e.Location))
             {
-                RaiseSaveRequested();
+                if (CanCopy) CopyCurrentContent();
+                return;
             }
-            else if (_audioRect.Contains(e.Location))
+            if (_mode == Mode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(e.Location))
             {
-                RaiseAudioRequested();
+                _retryDown = true;
+                Invalidate(_retryRect);
+                return;
             }
-            else if (_expandRect.Contains(e.Location))
+            if (_mode == Mode.Word)
             {
-                SetExpanded(!_expanded);
+                if (_starRect.Contains(e.Location))
+                {
+                    RaiseSaveRequested();
+                    return;
+                }
+                if (_audioRect.Contains(e.Location))
+                {
+                    RaiseAudioRequested();
+                    return;
+                }
+                if (_expandRect.Contains(e.Location))
+                {
+                    SetExpanded(!_expanded);
+                    return;
+                }
+            }
+            if (ScrollbarRect.Contains(e.Location))
+            {
+                ScrollBy(e.Y < _contentRect.Top + _viewportHeight / 2 ? -_viewportHeight : _viewportHeight);
+                return;
+            }
+
+            BeginDrag();
+        }
+
+        private void BeginDrag()
+        {
+            PopupNative.POINT cursor;
+            if (!PopupNative.GetCursorPos(out cursor)) return;
+            _dragCursorOrigin = cursor;
+            _dragWindowOrigin = new Point(Left, Top);
+            _dragging = true;
+            Capture = true;
+        }
+
+        /// <summary>Moves the window from physical cursor deltas; the form never activates.</summary>
+        private void MoveDrag()
+        {
+            PopupNative.POINT cursor;
+            if (!PopupNative.GetCursorPos(out cursor)) return;
+            int x = _dragWindowOrigin.X + (cursor.X - _dragCursorOrigin.X);
+            int y = _dragWindowOrigin.Y + (cursor.Y - _dragCursorOrigin.Y);
+            if (x == Left && y == Top) return;
+
+            _userDragged = true;
+            _hasManualLocation = true;
+            _manualLocation = new Point(x, y);
+            PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, 0, 0,
+                PopupNative.SWP_NOSIZE | PopupNative.SWP_NOACTIVATE);
+        }
+
+        private void EndDrag(bool releaseCapture)
+        {
+            bool wasDragging = _dragging;
+            _dragging = false;
+            if (releaseCapture && Capture) Capture = false;
+            if (!wasDragging) return;
+
+            Cursor = Cursors.Default;
+            // Persist the final top-left only when the window actually moved (not a stray click,
+            // and not a capture loss during a Show that re-anchors the card).
+            var now = new Point(Left, Top);
+            if (now != _dragWindowOrigin)
+            {
+                _userDragged = true;
+                _hasManualLocation = true;
+                _manualLocation = now;
             }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            EndDrag(true);
             if (!_retryDown) return;
             _retryDown = false;
             bool inside = _retryRect.Contains(e.Location) && !_retrySubmitted;
@@ -1212,11 +1493,26 @@ namespace ScreenDict.UI.Popup
             if (inside) RaiseRetryRequested();
         }
 
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            // Only a lost capture ends the drag; acquiring capture also raises this event.
+            if (_dragging && !Capture) EndDrag(false);
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (_dragging)
+            {
+                MoveDrag();
+                return;
+            }
+
             int hover = -1;
-            if (_mode == Mode.Word)
+            if (_closeRect.Contains(e.Location)) hover = 4;
+            else if (_copyRect.Contains(e.Location) && CanCopy) hover = 5;
+            else if (_mode == Mode.Word)
             {
                 if (_starRect.Contains(e.Location)) hover = 0;
                 else if (_audioRect.Contains(e.Location)) hover = 1;
@@ -1263,13 +1559,11 @@ namespace ScreenDict.UI.Popup
 
             if (m.Msg == PopupNative.WM_DPICHANGED)
             {
+                // The probe move only asks which monitor the anchor sits on; it is not a real DPI change.
                 if (_probe) return;
-                base.WndProc(ref m);
-                _dpi = PopupNative.GetDpiForWindowSafe(Handle);
-                Reflow();
-                PlaceWindow(Visible);
-                UpdateRegion();
-                Invalidate();
+                // Fully owned: WinForms would re-apply its own centered bounds after this message,
+                // which snaps a dragged card away from the suggested rectangle.
+                HandleDpiChanged(m.WParam, m.LParam);
                 return;
             }
 
@@ -1297,6 +1591,60 @@ namespace ScreenDict.UI.Popup
             base.WndProc(ref m);
         }
 
+        private void HandleDpiChanged(IntPtr wParam, IntPtr lParam)
+        {
+            int dpi = (int)((long)wParam & 0xFFFF);
+            if (dpi <= 0) dpi = PopupNative.GetDpiForWindowSafe(Handle);
+
+            var suggested = (PopupNative.RECT)Marshal.PtrToStructure(lParam, typeof(PopupNative.RECT));
+            var suggestedCenter = new Point(suggested.Left + (suggested.Right - suggested.Left) / 2,
+                suggested.Top + (suggested.Bottom - suggested.Top) / 2);
+
+            _dpi = dpi;
+            _scale = Math.Max(0.5f, _dpi / 96f);
+            Reflow(suggestedCenter);
+
+            bool manual = _dragging || _userDragged || _hasManualLocation;
+            int x;
+            int y;
+            if (manual)
+            {
+                // Keep the user's placement on the new monitor, clamped unless mid-drag.
+                x = suggested.Left;
+                y = suggested.Top;
+                if (!_dragging)
+                {
+                    Point clamped = ClampToWork(_workArea, x, y, _clientWidth, _totalHeight);
+                    x = clamped.X;
+                    y = clamped.Y;
+                }
+                _userDragged = true;
+                _hasManualLocation = true;
+                _manualLocation = new Point(x, y);
+            }
+            else
+            {
+                Point origin = AnchorOrigin();
+                Point clamped = ClampToWork(_workArea, origin.X, origin.Y, _clientWidth, _totalHeight);
+                x = clamped.X;
+                y = clamped.Y;
+            }
+
+            PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, _clientWidth, _totalHeight,
+                PopupNative.SWP_NOACTIVATE);
+
+            if (_dragging)
+            {
+                // Re-sample the drag origin so crossing mixed-DPI monitors does not jump.
+                PopupNative.POINT cursor;
+                if (PopupNative.GetCursorPos(out cursor)) _dragCursorOrigin = cursor;
+                _dragWindowOrigin = new Point(x, y);
+            }
+
+            UpdateRegion();
+            Invalidate();
+        }
+
         private bool HandleShortcut(int key)
         {
             switch (key)
@@ -1313,6 +1661,10 @@ namespace ScreenDict.UI.Popup
                 case PopupNative.VK_P:
                     if (_mode != Mode.Word) return false;
                     RaiseAudioRequested();
+                    return true;
+                case PopupNative.VK_C:
+                    if (!CanCopy) return false;
+                    CopyCurrentContent();
                     return true;
                 case PopupNative.VK_RETURN:
                 case PopupNative.VK_RIGHT:
@@ -1365,9 +1717,9 @@ namespace ScreenDict.UI.Popup
             // While the rest of an Esc press is still being swallowed, only the leftover
             // VK_ESCAPE messages need the keyboard hook; everything else is torn down.
             UninstallHooks(_swallowingEsc);
+            EndDrag(true);
             bool wasVisible = Visible;
             _pendingFirstPaint = false;
-            _closePosted = false;
             _hoverButton = -1;
             _retryDown = false;
             if (IsHandleCreated) Hide();
@@ -1384,12 +1736,8 @@ namespace ScreenDict.UI.Popup
             IntPtr module = PopupNative.GetModuleHandle(null);
             _kbProc = KeyboardHookProc;
             _mouseProc = MouseHookProc;
-            _winEventProc = ForegroundChanged;
             _kbHook = PopupNative.SetWindowsHookEx(PopupNative.WH_KEYBOARD_LL, _kbProc, module, 0);
             _mouseHook = PopupNative.SetWindowsHookEx(PopupNative.WH_MOUSE_LL, _mouseProc, module, 0);
-            _winEventHook = PopupNative.SetWinEventHook(PopupNative.EVENT_SYSTEM_FOREGROUND,
-                PopupNative.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _winEventProc, 0, 0,
-                PopupNative.WINEVENT_OUTOFCONTEXT);
         }
 
         private void UninstallHooks(bool keepKeyboardHook = false)
@@ -1408,13 +1756,7 @@ namespace ScreenDict.UI.Popup
                 PopupNative.UnhookWindowsHookEx(_mouseHook);
                 _mouseHook = IntPtr.Zero;
             }
-            if (_winEventHook != IntPtr.Zero)
-            {
-                PopupNative.UnhookWinEvent(_winEventHook);
-                _winEventHook = IntPtr.Zero;
-            }
             _mouseProc = null;
-            _winEventProc = null;
             _consumedKeys.Clear();
         }
 
@@ -1448,44 +1790,50 @@ namespace ScreenDict.UI.Popup
             if (up)
             {
                 if (_consumedKeys.Remove(key)) return (IntPtr)1;
+                return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
             }
-            else
+
+            // Intercept only while our own card sits in the window that spawned it; anything else
+            // (another app in front, loading placeholder) must receive every key untouched.
+            if (!IsShortcutContext() || HasModifier())
             {
-                IntPtr foreground = PopupNative.GetForegroundWindow();
-                bool ours = foreground == _sourceForeground || foreground == Handle;
-                if (ours && !HasModifier())
-                {
-                    if (key == PopupNative.VK_ESCAPE && _mode == Mode.Loading)
-                    {
-                        // HotkeyWindow's armed cancel hook owns Esc while the placeholder is up.
-                        // Hiding here would raise Dismissed -> cancel before that hook sees the
-                        // press, leaking the rest of the press into the app below; let it through.
-                        return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
-                    }
-
-                    if (key == PopupNative.VK_ESCAPE)
-                    {
-                        // Hide from the posted action, but keep the keyboard hook installed so key
-                        // repeat and the matching key up of this press are swallowed as well.
-                        BeginEscSwallow();
-                        PostKeyAction(key);
-                        return (IntPtr)1;
-                    }
-
-                    bool repeat = _consumedKeys.Contains(key);
-                    if (repeat && key != PopupNative.VK_UP && key != PopupNative.VK_DOWN)
-                    {
-                        return (IntPtr)1;
-                    }
-                    if (ShouldHandleKey(key))
-                    {
-                        _consumedKeys.Add(key);
-                        PostKeyAction(key);
-                        return (IntPtr)1;
-                    }
-                }
+                return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
             }
-            return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+
+            if (key == PopupNative.VK_ESCAPE)
+            {
+                // Hide from the posted action, but keep the keyboard hook installed so key
+                // repeat and the matching key up of this press are swallowed as well.
+                BeginEscSwallow();
+                PostKeyAction(key);
+                return (IntPtr)1;
+            }
+
+            bool repeat = _consumedKeys.Contains(key);
+            if (repeat && key != PopupNative.VK_UP && key != PopupNative.VK_DOWN)
+            {
+                return (IntPtr)1;
+            }
+            if (!ShouldHandleKey(key))
+            {
+                return PopupNative.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+            }
+
+            _consumedKeys.Add(key);
+            PostKeyAction(key);
+            return (IntPtr)1;
+        }
+
+        /// <summary>
+        /// True when keys belong to this card: visible, not the loading placeholder (HotkeyWindow
+        /// owns Esc there), and our source window or the popup itself still has foreground.
+        /// </summary>
+        private bool IsShortcutContext()
+        {
+            if (!Visible || _mode == Mode.Loading) return false;
+            IntPtr fg = PopupNative.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            return fg == Handle || (fg == _sourceForeground && _sourceForeground != IntPtr.Zero);
         }
 
         private void BeginEscSwallow()
@@ -1544,6 +1892,8 @@ namespace ScreenDict.UI.Popup
                 case PopupNative.VK_S:
                 case PopupNative.VK_P:
                     return _mode == Mode.Word;
+                case PopupNative.VK_C:
+                    return CanCopy;
                 case PopupNative.VK_RETURN:
                 case PopupNative.VK_RIGHT:
                     return _mode == Mode.Word && !_expanded;
@@ -1559,19 +1909,12 @@ namespace ScreenDict.UI.Popup
 
         private IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && Visible)
+            if (nCode >= 0 && Visible && wParam.ToInt32() == PopupNative.WM_MOUSEWHEEL)
             {
-                int message = wParam.ToInt32();
                 var info = (PopupNative.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam,
                     typeof(PopupNative.MSLLHOOKSTRUCT));
                 var point = new Point(info.pt.X, info.pt.Y);
-
-                if (message == PopupNative.WM_LBUTTONDOWN || message == PopupNative.WM_RBUTTONDOWN ||
-                    message == PopupNative.WM_MBUTTONDOWN)
-                {
-                    if (!Bounds.Contains(point)) PostClose();
-                }
-                else if (message == PopupNative.WM_MOUSEWHEEL && Bounds.Contains(point) && CanScroll)
+                if (Bounds.Contains(point) && CanScroll)
                 {
                     int delta = (short)((info.mouseData >> 16) & 0xFFFF);
                     if (delta != 0)
@@ -1584,15 +1927,6 @@ namespace ScreenDict.UI.Popup
             return PopupNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
-        private void ForegroundChanged(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild,
-            uint thread, uint time)
-        {
-            if (eventType != PopupNative.EVENT_SYSTEM_FOREGROUND || !Visible) return;
-            if (hwnd == IntPtr.Zero || _sourceForeground == IntPtr.Zero) return;
-            if (hwnd == _sourceForeground || hwnd == Handle) return;
-            PostClose();
-        }
-
         private static bool HasModifier()
         {
             return IsDown(PopupNative.VK_CONTROL) || IsDown(PopupNative.VK_MENU) ||
@@ -1603,27 +1937,6 @@ namespace ScreenDict.UI.Popup
         private static bool IsDown(int key)
         {
             return (PopupNative.GetKeyState(key) & 0x8000) != 0;
-        }
-
-        private void PostClose()
-        {
-            if (_closePosted || !IsHandleCreated || IsDisposed) return;
-            _closePosted = true;
-            try
-            {
-                BeginInvoke(new Action(CloseFromUser));
-            }
-            catch (InvalidOperationException)
-            {
-                _closePosted = false;
-            }
-        }
-
-        private void CloseFromUser()
-        {
-            _closePosted = false;
-            if (!Visible) return;
-            HideInternal(true);
         }
 
         private void PostScroll(int delta)
@@ -1641,9 +1954,16 @@ namespace ScreenDict.UI.Popup
         private void PostKeyAction(int key)
         {
             if (!IsHandleCreated || IsDisposed) return;
+            int generation = _lookupGeneration;
             try
             {
-                BeginInvoke(new Action<int>(k => HandleShortcut(k)), key);
+                BeginInvoke(new Action(delegate
+                {
+                    // A newer lookup or a foreground change since the hook fired means the key is stale.
+                    if (generation != _lookupGeneration) return;
+                    if (!IsShortcutContext()) return;
+                    HandleShortcut(key);
+                }));
             }
             catch (InvalidOperationException)
             {
@@ -1663,6 +1983,13 @@ namespace ScreenDict.UI.Popup
                     _escTimer = null;
                 }
                 UninstallHooks();
+                if (_statusTimer != null)
+                {
+                    _statusTimer.Stop();
+                    _statusTimer.Tick -= OnStatusTimeout;
+                    _statusTimer.Dispose();
+                    _statusTimer = null;
+                }
                 if (_fonts != null)
                 {
                     _fonts.Dispose();
