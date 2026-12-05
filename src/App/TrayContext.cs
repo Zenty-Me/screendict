@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using ScreenDict.Capture;
 using ScreenDict.Core;
 using ScreenDict.Net;
@@ -23,10 +24,21 @@ namespace ScreenDict.App
     /// </summary>
     internal sealed class TrayContext : ApplicationContext
     {
+        /// <summary>Which surface a lookup card belongs to; threaded through every callback.</summary>
+        private enum ResultHost
+        {
+            CapturePopup,
+            QuickLauncher
+        }
+
         private readonly object _lazyGate = new object();
+        private readonly AppOptions _options;
         private readonly string _dataDir;
         private readonly AppSettings _settings;
         private readonly SettingsFile _settingsFile;
+        // Last settings snapshot written to disk; only the storage queue thread advances it, so every
+        // queued mutation merges into the newest committed values instead of a stale full snapshot.
+        private AppSettings _committedSettings;
         private readonly JsonStore _store;
         private readonly TimingLog _timing;
         private readonly StorageQueue _storage;
@@ -38,6 +50,8 @@ namespace ScreenDict.App
         private ToolStripMenuItem _dueItem;
         private ToolStripMenuItem _hotkeyItem;
         private ToolStripMenuItem _staleItem;
+        private ToolStripMenuItem _startupItem;
+        private ToolStripMenuItem _usAudioItem;
 
         private SelectionForm _selection;
         private PopupForm _popup;
@@ -56,7 +70,12 @@ namespace ScreenDict.App
         private CancellationTokenSource _audioCts;
         private PendingPaint _pending;
         private bool _menuBuilt;
-        private string _currentRawContext = "";
+        // Context per host: a launcher card and a capture card must never read each other's text.
+        private string _popupRawContext = "";
+        private string _launcherRawContext = "";
+        // Source window sampled when the launcher opened; QuickLauncherForm keeps its own copy.
+        private IntPtr _quickSourceWindow;
+        private bool _startupTogglePending;
 
         private bool _replacingSelection;
         private bool _mainHotkeyRegistered;
@@ -81,6 +100,7 @@ namespace ScreenDict.App
 
         public TrayContext(AppOptions options)
         {
+            _options = options;
             _dataDir = options.DataDir;
             try { Directory.CreateDirectory(_dataDir); }
             catch (Exception) { }
@@ -94,6 +114,8 @@ namespace ScreenDict.App
             _store = new JsonStore(Path.Combine(_dataDir, "vocab.json"), _settings.DailyNewLimit, _settings.DailyReviewLimit);
             try { _store.Load(); }
             catch (Exception) { _vocabReadOnly = true; }
+
+            _committedSettings = CloneSettings(_settings);
 
             // One writer for every durable store: timing, settings and the lookup cache all post here.
             _storage = new StorageQueue();
@@ -167,6 +189,9 @@ namespace ScreenDict.App
             // Building the tray menu costs ~45ms of GDI/menu work: keep it off the ready path.
             _hotkey.Post(BuildMenu);
             _hotkey.Post(WarmUp);
+
+            // One reconciliation per start, whatever the ready probe did: the registry is the truth.
+            PostStartupSelfHeal();
         }
 
         /// <summary>Creates the heavy components only after the app is announced ready.</summary>
@@ -295,7 +320,6 @@ namespace ScreenDict.App
             _quickItem = new ToolStripMenuItem("快捷查词");
             _quickItem.Click += delegate { OpenQuickLauncher(); };
             menu.Items.Add(_quickItem);
-            menu.Items.Add(new ToolStripSeparator());
 
             // Always opens the review window, so the vocabulary tab stays reachable at 0 due.
             _dueItem = new ToolStripMenuItem("今日复习 / 词库");
@@ -303,9 +327,17 @@ namespace ScreenDict.App
             menu.Items.Add(_dueItem);
             menu.Items.Add(new ToolStripSeparator());
 
-            _hotkeyItem = new ToolStripMenuItem("快捷键设置…");
-            _hotkeyItem.Click += delegate { EditHotkey(); };
-            menu.Items.Add(_hotkeyItem);
+            var settingsItem = new ToolStripMenuItem("设置");
+            menu.Items.Add(settingsItem);
+
+            // The checkmark mirrors the registry, never the click: enable can be refused by Windows.
+            _startupItem = new ToolStripMenuItem("开机自启")
+            {
+                CheckOnClick = false,
+                Checked = _settings.RunAtStartup
+            };
+            _startupItem.Click += delegate { ToggleRunAtStartup(); };
+            settingsItem.DropDownItems.Add(_startupItem);
 
             _staleItem = new ToolStripMenuItem("允许使用缓存结果")
             {
@@ -313,8 +345,21 @@ namespace ScreenDict.App
                 Checked = _settings.AllowStaleCache
             };
             _staleItem.Click += delegate { ApplyStaleCacheSetting(); };
-            menu.Items.Add(_staleItem);
-            menu.Items.Add(new ToolStripSeparator());
+            settingsItem.DropDownItems.Add(_staleItem);
+
+            // Takes effect on the next playback; no restart needed.
+            _usAudioItem = new ToolStripMenuItem("优先美式发音")
+            {
+                CheckOnClick = true,
+                Checked = _settings.UsAudio
+            };
+            _usAudioItem.Click += delegate { ApplyUsAudioSetting(); };
+            settingsItem.DropDownItems.Add(_usAudioItem);
+
+            _hotkeyItem = new ToolStripMenuItem("快捷键设置…");
+            _hotkeyItem.Click += delegate { EditHotkey(); };
+            settingsItem.DropDownItems.Add(_hotkeyItem);
+            settingsItem.DropDownItems.Add(new ToolStripSeparator());
 
             var openDir = new ToolStripMenuItem("打开数据目录");
             openDir.Click += delegate
@@ -322,7 +367,7 @@ namespace ScreenDict.App
                 try { Process.Start(_dataDir); }
                 catch (Exception) { }
             };
-            menu.Items.Add(openDir);
+            settingsItem.DropDownItems.Add(openDir);
 
             var quit = new ToolStripMenuItem("退出");
             quit.Click += delegate { Shutdown(); };
@@ -339,23 +384,237 @@ namespace ScreenDict.App
             var quick = new HotkeyChord(_settings.QuickHotkeyModifiers, _settings.QuickHotkeyVk);
             if (_captureItem != null) _captureItem.Text = "截屏翻译 (" + capture.Format() + ")";
             if (_quickItem != null) _quickItem.Text = "快捷查词 (" + quick.Format() + ")";
-            if (_hotkeyItem != null)
-                _hotkeyItem.Text = "快捷键设置…  (" + capture.Format() + " / " + quick.Format() + ")";
         }
 
         /// <summary>Tray toggle for the stale fallback: persists at once, applies to the next lookup.</summary>
         private void ApplyStaleCacheSetting()
         {
             if (_staleItem == null) return;
-            _settings.AllowStaleCache = _staleItem.Checked;
+            bool enabled = _staleItem.Checked;
+            _settings.AllowStaleCache = enabled;
             LookupCoordinator coordinator = _coordinator;
-            if (coordinator != null) coordinator.AllowStaleCache = _settings.AllowStaleCache;
+            if (coordinator != null) coordinator.AllowStaleCache = enabled;
             if (_settingsReadOnly) return;
+            PostSettingsMutation(delegate(AppSettings candidate) { candidate.AllowStaleCache = enabled; }, null);
+        }
+
+        /// <summary>Tray toggle for the pronunciation accent: applies to the next playback.</summary>
+        private void ApplyUsAudioSetting()
+        {
+            if (_usAudioItem == null) return;
+            bool enabled = _usAudioItem.Checked;
+            _settings.UsAudio = enabled;
+            if (_settingsReadOnly) return;
+            PostSettingsMutation(delegate(AppSettings candidate) { candidate.UsAudio = enabled; }, null);
+        }
+
+        // ---------------------------------------------------------------- settings + startup
+
+        /// <summary>
+        /// Queues one settings change on the storage thread. The change is applied to the last
+        /// committed snapshot, never to the live object, so a stale full snapshot cannot win.
+        /// </summary>
+        private void PostSettingsMutation(Action<AppSettings> mutate, TaskCompletionSource<Exception> completion)
+        {
+            if (_settingsReadOnly)
+            {
+                if (completion != null) completion.TrySetResult(null);
+                return;
+            }
+
             _storage.Post(delegate
             {
-                try { _settingsFile.Save(_settings); }
-                catch (Exception) { }
+                AppSettings candidate = CloneSettings(_committedSettings);
+                try
+                {
+                    mutate(candidate);
+                    _settingsFile.Save(candidate);
+                    _committedSettings = candidate;
+                    if (completion != null) completion.TrySetResult(null);
+                }
+                catch (Exception ex)
+                {
+                    if (completion != null) completion.TrySetResult(ex);
+                }
             });
+        }
+
+        private Task<Exception> PostSettingsMutationAsync(Action<AppSettings> mutate)
+        {
+            var completion = new TaskCompletionSource<Exception>();
+            PostSettingsMutation(mutate, completion);
+            return completion.Task;
+        }
+
+        /// <summary>
+        /// One reconciliation per start, off the UI thread. Never creates the Run entry: a user
+        /// who deleted it stays opted out, and a refused enable never looks like success.
+        /// </summary>
+        private void PostStartupSelfHeal()
+        {
+            _storage.Post(delegate
+            {
+                try
+                {
+                    StartupRegistration registration = new StartupRegistration(Registry.CurrentUser);
+                    string expected = StartupPolicy.BuildCommand(Application.ExecutablePath, _options.StartupDataDir);
+                    StartupAction action = registration.Check(_settings.RunAtStartup, expected);
+                    if (action == StartupAction.RepairCommand)
+                    {
+                        registration.WriteCommand(expected);
+                        return;
+                    }
+                    if (action != StartupAction.ClearSetting) return;
+
+                    if (_settings.RunAtStartup)
+                    {
+                        try
+                        {
+                            AppSettings candidate = CloneSettings(_committedSettings);
+                            candidate.RunAtStartup = false;
+                            _settingsFile.Save(candidate);
+                            _committedSettings = candidate;
+                        }
+                        catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+                    }
+                    // The Run entry is gone either way: the checkmark must not claim otherwise.
+                    PostStartupCheck(false);
+                }
+                catch (Exception ex)
+                {
+                    // A registry or disk failure must never take the app down at startup.
+                    CrashLog.Write(_dataDir, ex);
+                }
+            });
+        }
+
+        private void PostStartupCheck(bool enabled)
+        {
+            try
+            {
+                _hotkey.Post(delegate
+                {
+                    if (_shuttingDown) return;
+                    _settings.RunAtStartup = enabled;
+                    if (_startupItem != null) _startupItem.Checked = enabled;
+                });
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>Tray toggle: the checkmark follows the registry, one operation at a time.</summary>
+        private void ToggleRunAtStartup()
+        {
+            if (_shuttingDown || _startupTogglePending) return;
+            _startupTogglePending = true;
+            bool enable = !(_startupItem != null && _startupItem.Checked);
+            if (enable) EnableRunAtStartup(); else DisableRunAtStartup();
+        }
+
+        private void EnableRunAtStartup()
+        {
+            string expected = StartupPolicy.BuildCommand(Application.ExecutablePath, _options.StartupDataDir);
+            _storage.Post(delegate
+            {
+                string message = null;
+                bool persisted = false;
+                try
+                {
+                    StartupRegistration registration = new StartupRegistration(Registry.CurrentUser);
+                    StartupApproval approval = registration.ReadApproval();
+                    if (approval == StartupApproval.Disabled)
+                    {
+                        message = "请先在 Windows 设置 → 应用 → 启动中启用 ScreenDict";
+                    }
+                    else if (approval == StartupApproval.Unknown)
+                    {
+                        message = "无法确认 Windows 启动项的启用状态，请在本机「启动应用」设置中核对。";
+                    }
+                    else
+                    {
+                        StartupRunSnapshot previous = registration.TryReadRunSnapshot();
+                        registration.WriteCommand(expected);
+                        try
+                        {
+                            AppSettings candidate = CloneSettings(_committedSettings);
+                            candidate.RunAtStartup = true;
+                            _settingsFile.Save(candidate);
+                            _committedSettings = candidate;
+                            persisted = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            bool restored = registration.RestoreRunSnapshot(previous, expected);
+                            message = "开机自启设置保存失败：" + ex.Message + (restored ? "；已恢复原启动项。" : "；且未能恢复原启动项。");
+                        }
+                    }
+                    // Windows can veto an enable through StartupApproved: the box follows reality.
+                    bool enabled = registration.IsEnabledInRegistry(expected) && approval != StartupApproval.Disabled;
+                    FinishStartupToggle(enabled, persisted, message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    message = "开机自启设置失败：" + ex.Message;
+                }
+                FinishStartupToggle(false, false, message);
+            });
+        }
+
+        private void DisableRunAtStartup()
+        {
+            string expected = StartupPolicy.BuildCommand(Application.ExecutablePath, _options.StartupDataDir);
+            _storage.Post(delegate
+            {
+                string message = null;
+                bool persisted = false;
+                try
+                {
+                    StartupRegistration registration = new StartupRegistration(Registry.CurrentUser);
+                    StartupRunSnapshot previous = registration.TryReadRunSnapshot();
+                    registration.RemoveCommand();
+                    try
+                    {
+                        AppSettings candidate = CloneSettings(_committedSettings);
+                        candidate.RunAtStartup = false;
+                        _settingsFile.Save(candidate);
+                        _committedSettings = candidate;
+                        persisted = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        registration.RestoreRunSnapshot(previous, expected);
+                        message = "开机自启设置保存失败：" + ex.Message;
+                    }
+                    FinishStartupToggle(registration.IsEnabledInRegistry(expected), persisted, message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    message = "开机自启设置失败：" + ex.Message;
+                }
+                FinishStartupToggle(false, false, message);
+            });
+        }
+
+        /// <summary>
+        /// Paints the outcome on the UI thread. The checkmark always mirrors the registry; the live
+        /// setting is only touched when the file write itself committed.
+        /// </summary>
+        private void FinishStartupToggle(bool enabled, bool persisted, string message)
+        {
+            try
+            {
+                _hotkey.Post(delegate
+                {
+                    _startupTogglePending = false;
+                    if (_shuttingDown) return;
+                    if (persisted) _settings.RunAtStartup = enabled;
+                    if (_startupItem != null) _startupItem.Checked = enabled;
+                    if (message != null) ShowBalloon(message);
+                });
+            }
+            catch (Exception) { _startupTogglePending = false; }
         }
 
         private void RegisterHotkeys()
@@ -445,18 +704,13 @@ namespace ScreenDict.App
             _settings.QuickHotkeyModifiers = quick.Modifiers;
             _settings.QuickHotkeyVk = quick.VirtualKey;
 
-            var saved = new TaskCompletionSource<Exception>();
-            _storage.Post(delegate
+            Exception saveError = await PostSettingsMutationAsync(delegate(AppSettings candidate)
             {
-                Exception failure = null;
-                try { _settingsFile.Save(_settings); }
-                catch (Exception ex) { failure = ex; }
-                saved.TrySetResult(failure);
+                candidate.HotkeyModifiers = capture.Modifiers;
+                candidate.HotkeyVk = capture.VirtualKey;
+                candidate.QuickHotkeyModifiers = quick.Modifiers;
+                candidate.QuickHotkeyVk = quick.VirtualKey;
             });
-
-            Exception saveError;
-            try { saveError = await saved.Task; }
-            catch (Exception ex) { saveError = ex; }
 
             if (saveError != null)
             {
@@ -542,33 +796,60 @@ namespace ScreenDict.App
             if (IsOverlayWindow(sourceWindow)) sourceWindow = IntPtr.Zero;
             Point cursorPhysical = Cursor.Position;
 
+            // Remember the round's source window: ShowFor keeps its own copy only while it re-shows.
+            if (_quickLauncher == null || !_quickLauncher.Visible) _quickSourceWindow = sourceWindow;
+
             try { EnsureQuickLauncher().ShowFor(sourceWindow, cursorPhysical); }
             catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
         }
 
+        // ---------------------------------------------------------------- quick launcher wiring
+
+        /// <summary>Typing replaced the previous query: the in-flight round can never land on the new text.</summary>
+        private void OnQuickInputInvalidated()
+        {
+            if (_shuttingDown) return;
+            _lookupGen++;
+            CancelActiveLookup();
+            _retry = null;
+            try { _hotkey.DisarmCancel(); }
+            catch (Exception) { }
+        }
+
+        /// <summary>Launcher closed (Esc, focus loss): its round is abandoned, no card is painted.</summary>
+        private void OnQuickCancelled()
+        {
+            if (_shuttingDown) return;
+            _lookupGen++;
+            CancelActiveLookup();
+            _retry = null;
+        }
+
         /// <summary>Launcher handed over trimmed text: starts a lookup generation of its own.</summary>
-        private void OnQuickSubmitted(string text, bool forceSentence, Rectangle launcherBounds, IntPtr sourceWindow)
+        private void OnQuickLookupRequested(string text, bool forceSentence)
         {
             if (_shuttingDown) return;
             string query = (text ?? "").Trim();
             if (query.Length == 0) return;
 
+            // A newer request supersedes the old flight only after joining, exactly like a capture.
             _lookupGen++;
             int generation = _lookupGen;
-            CancelActiveLookup();
-            ReleaseFrame();
+            _retry = null;
+            SupersedeActiveLookup();
+
+            QuickLauncherForm launcher = EnsureQuickLauncher();
+            LookupCardRenderer card = launcher.Card;
+            card.Reset(generation);
+            card.SetLoading("正在查询…");
+            launcher.RefreshCard(generation, false);
 
             var cts = new CancellationTokenSource();
             _activeCts = cts;
+            // Esc must keep cancelling while the launcher sits behind the card, so arm its window.
+            _hotkey.ArmCancel(_quickSourceWindow, generation);
 
-            PopupForm popup = EnsurePopupForm();
-            popup.BeginLookup(generation, launcherBounds, sourceWindow);
-            popup.ShowLoading(launcherBounds, sourceWindow);
-            _loadingGeneration = generation;
-            // Esc cancels this generation only while the source window still owns the foreground.
-            _hotkey.ArmCancel(sourceWindow, generation);
-
-            QuickLookup(generation, query, forceSentence, launcherBounds, sourceWindow, cts);
+            QuickLookup(generation, query, forceSentence, Rectangle.Empty, _quickSourceWindow, cts);
         }
 
         private async void QuickLookup(int generation, string text, bool forceSentence, Rectangle anchor,
@@ -577,9 +858,8 @@ namespace ScreenDict.App
             try
             {
                 // Same coordinator pipeline as the OCR path; the launcher text needs no OCR.
-                bool isSentence = TextRules.IsSentence(text, forceSentence);
-                await RunLookupAsync(generation, text, isSentence, anchor, sourceWindow, 0, 0,
-                    Stopwatch.GetTimestamp(), cts.Token, true);
+                await RunLookupAsync(generation, ResultHost.QuickLauncher, text, forceSentence, false,
+                    anchor, sourceWindow, 0, 0, Stopwatch.GetTimestamp(), cts.Token, true);
             }
             catch (Exception ex)
             {
@@ -733,10 +1013,23 @@ namespace ScreenDict.App
             // Same intersection as CropPhysical: the crop's own origin on the virtual desktop, so the
             // in-place overlay can put it back at the exact physical position (negative origins too).
             Rectangle cropScreenRect = Rectangle.Empty;
+            ToolbarLuminance luminance = default(ToolbarLuminance);
             try
             {
                 cropScreenRect = Rectangle.Intersect(e.PhysicalRect, frame.VirtualBounds);
                 crop = VirtualScreenCapture.CropPhysical(frame, e.PhysicalRect);
+                // Sampled while the frame is alive: the toolbar sits outside the crop, so the
+                // overlay must pick its border against the neighbouring pixels, not the crop.
+                Point center = new Point(cropScreenRect.X + cropScreenRect.Width / 2,
+                    cropScreenRect.Y + cropScreenRect.Height / 2);
+                MonitorMetrics monitor = GetMonitorMetrics(center);
+                int toolbarHeightPx = Math.Max(1, (int)Math.Round(ToolbarSampling.ToolbarHeightLogical * monitor.Dpi / 96.0));
+                try
+                {
+                    luminance = ToolbarSampling.SampleAdjacent(frame.Bitmap, frame.VirtualBounds,
+                        monitor.Bounds, cropScreenRect, toolbarHeightPx);
+                }
+                catch (Exception) { luminance = default(ToolbarLuminance); }
             }
             catch (Exception) { crop = null; }
             finally { frame.Dispose(); }
@@ -747,13 +1040,14 @@ namespace ScreenDict.App
             _activeCts = cts;
             _hotkey.ArmCancel(_selectionSourceWindow, generation);
             RunPipeline(generation, crop, cropScreenRect, cts, captureMs, e.ConfirmTimestamp, e.ForceSentence,
-                e.PhysicalRect, _selectionSourceWindow);
+                e.PhysicalRect, _selectionSourceWindow, luminance);
         }
 
         // ---------------------------------------------------------------- pipeline
 
         private async void RunPipeline(int generation, Bitmap crop, Rectangle cropScreenRect, CancellationTokenSource cts,
-            double captureMs, long confirmTimestamp, bool forceSentence, Rectangle anchor, IntPtr sourceWindow)
+            double captureMs, long confirmTimestamp, bool forceSentence, Rectangle anchor, IntPtr sourceWindow,
+            ToolbarLuminance luminance)
         {
             CancellationToken ct = cts.Token;
             // The bitmap is released here unless the overlay takes it over below.
@@ -766,7 +1060,7 @@ namespace ScreenDict.App
                 OcrLayout layout = null;
 
                 // Starts with the pipeline, not after OCR: the user waits for both stages.
-                StartLoadingHint(generation, ct, anchor, sourceWindow, confirmTimestamp);
+                StartLoadingHint(generation, ResultHost.CapturePopup, ct, anchor, sourceWindow, confirmTimestamp);
 
                 try
                 {
@@ -831,7 +1125,7 @@ namespace ScreenDict.App
                 {
                     try
                     {
-                        await RunLookupAsync(generation, rawText, false, anchor, sourceWindow, captureMs, ocrMs,
+                        await RunLookupAsync(generation, ResultHost.CapturePopup, rawText, false, false, anchor, sourceWindow, captureMs, ocrMs,
                             confirmTimestamp, ct, true);
                     }
                     catch (Exception ex)
@@ -869,7 +1163,7 @@ namespace ScreenDict.App
                     InPlaceTranslationForm overlay = EnsureOverlay();
                     Bitmap transfer = owned;
                     owned = null; // The overlay owns the bitmap from here on; never dispose it twice.
-                    overlay.ShowCapture(generation, transfer, cropScreenRect, sourceWindow, blocks);
+                    overlay.ShowCapture(generation, transfer, cropScreenRect, sourceWindow, blocks, luminance);
                 }
                 catch (Exception ex)
                 {
@@ -980,6 +1274,7 @@ namespace ScreenDict.App
             _pending = new PendingPaint
             {
                 Record = record,
+                Host = ResultHost.CapturePopup,
                 Generation = generation,
                 RenderStart = Stopwatch.GetTimestamp(),
                 ConfirmTimestamp = retry.ConfirmTimestamp
@@ -1026,7 +1321,8 @@ namespace ScreenDict.App
                 Ok = false,
                 Error = ocrError
             };
-            ShowResult(generation, ocrRecord, ocrError, rawText, null, null, anchor, false, confirmTimestamp, sourceWindow);
+            ShowResult(generation, ResultHost.CapturePopup, ocrRecord, ocrError, rawText, null, LookupIntent.Empty,
+                anchor, confirmTimestamp, sourceWindow);
         }
 
         /// <summary>Hides the overlay without its Dismissed event; true when it was visible.</summary>
@@ -1103,92 +1399,71 @@ namespace ScreenDict.App
 
         /// <summary>
         /// Lookup stage shared by a fresh round (after OCR) and a manual retry: one single-flight
-        /// request. The caller owns the loading hint.
+        /// request. The caller owns the loading hint. Routing (word / word→sentence fallback /
+        /// sentence) lives in RoutedLookup so both hosts paint the exact same result.
         /// </summary>
-        private async Task RunLookupAsync(int generation, string rawText, bool isSentence, Rectangle anchor,
-            IntPtr sourceWindow, double captureMs, double ocrMs, long confirmTimestamp, CancellationToken ct,
-            bool useCache)
+        private async Task RunLookupAsync(int generation, ResultHost host, string rawText, bool forceSentence,
+            bool wordFallback, Rectangle anchor, IntPtr sourceWindow, double captureMs, double ocrMs,
+            long confirmTimestamp, CancellationToken ct, bool useCache)
         {
-            ErrorCode error = ErrorCode.None;
-            string source = "";
-            double netMs = 0;
-            double decodeMs = 0;
-            WordEntry entry = null;
-            string sentence = null;
+            LookupIntent intent = TextRules.Classify(rawText, forceSentence);
 
-            Task<LookupResult<string>> sentenceTask = null;
-            Task<LookupResult<WordEntry>> wordTask = null;
+            // The task is built before the previous flight is superseded: a synchronous LRU hit
+            // still joins the same-key flight instead of starting a second request.
+            Task<RoutedCardResult> lookup = null;
             try
             {
-                LookupCoordinator coordinator = EnsureCoordinator();
-                // Starting the new request joins the same-key flight (subscribers 1 -> 2) or
-                // cancels the old one for a different key, before the old token is cancelled.
-                if (isSentence) sentenceTask = coordinator.TranslateSentenceAsync(rawText, ct, useCache);
-                else wordTask = coordinator.LookupWordAsync(rawText, ct, useCache);
+                lookup = RoutedLookup.RunAsync(EnsureCoordinator(), rawText, intent, wordFallback, ct, useCache,
+                    delegate { return IsLookupCurrent(generation, host, ct); });
             }
-            catch (Exception) { error = ErrorCode.Network; }
+            catch (Exception) { }
 
             // The hand-over is done: the superseded generations may now stop waiting.
             CancelSupersededLookups(false);
 
-            try
+            RoutedCardResult result = null;
+            if (lookup != null)
             {
-                if (sentenceTask != null)
-                {
-                    LookupResult<string> result = await sentenceTask;
-                    if (result != null)
-                    {
-                        error = result.Error;
-                        source = result.Source;
-                        netMs = result.NetMs;
-                        decodeMs = result.DecodeMs;
-                        sentence = result.Value;
-                    }
-                    else error = ErrorCode.Parse;
-                }
-                else if (wordTask != null)
-                {
-                    LookupResult<WordEntry> result = await wordTask;
-                    if (result != null)
-                    {
-                        error = result.Error;
-                        source = result.Source;
-                        netMs = result.NetMs;
-                        decodeMs = result.DecodeMs;
-                        entry = result.Value;
-                    }
-                    else error = ErrorCode.Parse;
-                }
-                else error = ErrorCode.Network;
+                try { result = await lookup; }
+                catch (OperationCanceledException) { DropResult(generation); return; }
+                catch (Exception) { }
             }
-            catch (OperationCanceledException) { DropResult(generation); return; }
-            catch (Exception) { error = ErrorCode.Network; }
 
-            // Stale generation: drop result and error alike.
-            if (generation != _lookupGen || ct.IsCancellationRequested) { DropResult(generation); return; }
+            if (!IsLookupCurrent(generation, host, ct)) { DropResult(generation); return; }
 
-            if (error == ErrorCode.None)
+            ErrorCode error = result == null ? ErrorCode.Network : result.Error;
+            if (result != null && error == ErrorCode.None)
             {
-                if (isSentence) { if (string.IsNullOrEmpty(sentence)) error = ErrorCode.Parse; }
-                else if (entry == null || string.IsNullOrWhiteSpace(entry.Word)) error = ErrorCode.Parse;
+                if (result.Intent == LookupIntent.Sentence)
+                {
+                    if (string.IsNullOrEmpty(result.Translation)) error = ErrorCode.Parse;
+                }
+                else if (result.Word == null || string.IsNullOrWhiteSpace(result.Word.Word)) error = ErrorCode.Parse;
             }
 
             var record = new TimingRecord
             {
                 Ts = DateTime.UtcNow,
-                Kind = isSentence ? "sentence" : "word",
-                Text = rawText,
-                Chars = rawText.Length,
+                Kind = intent == LookupIntent.Sentence ? "sentence" : "word",
+                Text = rawText ?? "",
+                Chars = rawText == null ? 0 : rawText.Length,
                 Capture = captureMs,
                 Ocr = ocrMs,
-                Net = netMs,
-                Decode = decodeMs,
+                Net = result == null ? 0 : result.NetMs,
+                Decode = result == null ? 0 : result.DecodeMs,
                 Ok = error == ErrorCode.None,
-                Source = source ?? "",
+                Source = result == null || result.Source == null ? "" : result.Source,
                 Error = error
             };
 
-            ShowResult(generation, record, error, rawText, entry, sentence, anchor, isSentence, confirmTimestamp, sourceWindow);
+            ShowResult(generation, host, record, error, rawText, result, intent, anchor, confirmTimestamp, sourceWindow);
+        }
+
+        /// <summary>A result may only paint over the generation and host that asked for it.</summary>
+        private bool IsLookupCurrent(int generation, ResultHost host, CancellationToken ct)
+        {
+            if (generation != _lookupGen || ct.IsCancellationRequested || _shuttingDown) return false;
+            return host != ResultHost.QuickLauncher || _quickLauncher != null;
         }
 
         /// <summary>
@@ -1196,9 +1471,12 @@ namespace ScreenDict.App
         /// was confirmed (crop + OCR included), so a memory cache hit or a fast lookup never flashes
         /// a placeholder. Generation, cancellation and the settled marker drop it once the round is over.
         /// </summary>
-        private async void StartLoadingHint(int generation, CancellationToken ct, Rectangle anchor,
+        private async void StartLoadingHint(int generation, ResultHost host, CancellationToken ct, Rectangle anchor,
             IntPtr sourceWindow, long confirmTimestamp)
         {
+            // The launcher paints its own loading card synchronously before the lookup starts.
+            if (host == ResultHost.QuickLauncher) return;
+
             // Measured from the confirm click, not from this call: OCR may already have spent the budget.
             double elapsed = TimingLog.ElapsedMs(confirmTimestamp, Stopwatch.GetTimestamp());
             if (elapsed < 120)
@@ -1258,26 +1536,30 @@ namespace ScreenDict.App
             _hotkey.DisarmCancel();
         }
 
-        private void ShowResult(int generation, TimingRecord record, ErrorCode error, string rawText,
-            WordEntry entry, string sentence, Rectangle anchor, bool isSentence, long confirmTimestamp,
+        private void ShowResult(int generation, ResultHost host, TimingRecord record, ErrorCode error, string rawText,
+            RoutedCardResult result, LookupIntent requestedIntent, Rectangle anchor, long confirmTimestamp,
             IntPtr sourceWindow)
         {
-            PopupForm popup = EnsurePopupForm();
-            // Every card of this round anchors at the selection / launcher bounds of its own generation.
-            // A loading card of this same generation already began it; beginning it again would reset
-            // the position the user dragged the card to mid-round.
-            if (_loadingGeneration != generation) popup.BeginLookup(generation, anchor, sourceWindow);
+            // A lost result falls back to the leg that was asked for, so a retry never downgrades
+            // a sentence round to a word round.
+            LookupIntent intent = result == null ? requestedIntent : result.Intent;
+            bool isSentence = intent == LookupIntent.Sentence;
+            bool wordFallback = result != null && result.WordFallback;
+            WordEntry entry = result == null ? null : result.Word;
+            string sentence = result == null ? null : result.Translation;
 
             _hotkey.DisarmCancel();
             _settledGeneration = generation;
             _loadingGeneration = -1;
-            _currentRawContext = rawText ?? "";
+            SetRawContext(host, rawText ?? "");
             // Only a retryable failure keeps enough context for the inline "重试" button.
-            _retry = IsRetryableError(error) && !string.IsNullOrEmpty(_currentRawContext)
+            _retry = IsRetryableError(error) && !string.IsNullOrEmpty(rawText)
                 ? new RetryContext
                 {
-                    Text = _currentRawContext,
-                    IsSentence = isSentence,
+                    Text = rawText,
+                    Intent = intent,
+                    WordFallback = wordFallback,
+                    Host = host,
                     Anchor = anchor,
                     SourceWindow = sourceWindow
                 }
@@ -1285,6 +1567,7 @@ namespace ScreenDict.App
             _pending = new PendingPaint
             {
                 Record = record,
+                Host = host,
                 Generation = generation,
                 RenderStart = Stopwatch.GetTimestamp(),
                 ConfirmTimestamp = confirmTimestamp
@@ -1292,41 +1575,99 @@ namespace ScreenDict.App
 
             try
             {
+                if (host == ResultHost.QuickLauncher)
+                {
+                    ShowLauncherCard(generation, record.Source, error, rawText, entry, sentence, isSentence, wordFallback);
+                    return;
+                }
+
+                PopupForm popup = EnsurePopupForm();
+                // Every card of this round anchors at the selection / launcher bounds of its own generation.
+                // A loading card of this same generation already began it; beginning it again would reset
+                // the position the user dragged the card to mid-round.
+                if (_loadingGeneration != generation) popup.BeginLookup(generation, anchor, sourceWindow);
+
                 if (error != ErrorCode.None)
                 {
                     // All wording comes from PopupForm.ErrorText: one mapping, one wording.
-                    popup.ShowError(error, "", _currentRawContext, anchor, sourceWindow, _retry != null);
+                    popup.ShowError(error, "", rawText ?? "", anchor, sourceWindow, _retry != null);
                 }
                 else if (isSentence)
                 {
-                    popup.ShowSentence(_currentRawContext, sentence ?? "", anchor, record.Source, sourceWindow);
+                    popup.ShowSentence(rawText ?? "", sentence ?? "", anchor, record.Source, sourceWindow,
+                        false, wordFallback);
                 }
                 else
                 {
-                    bool alreadySaved = false;
-                    try { alreadySaved = _store.Get(entry.Word) != null; }
-                    catch (Exception) { }
-                    popup.ShowWord(entry, _currentRawContext, anchor, alreadySaved, record.Source, sourceWindow);
+                    popup.ShowWord(entry, rawText ?? "", anchor, IsWordSaved(entry), record.Source, sourceWindow);
                 }
+
+                // The popup drops the result when the user moved to another window meanwhile.
+                if (!popup.Visible) _pending = null;
             }
             catch (Exception ex)
             {
                 _pending = null;
                 CrashLog.Write(_dataDir, ex);
             }
+        }
 
-            // The popup drops the result when the user moved to another window meanwhile.
-            if (!popup.Visible) _pending = null;
+        /// <summary>The launcher paints into its own card; the card only reports a paint, never a load.</summary>
+        private void ShowLauncherCard(int generation, string source, ErrorCode error, string rawText,
+            WordEntry entry, string sentence, bool isSentence, bool wordFallback)
+        {
+            QuickLauncherForm launcher = _quickLauncher;
+            if (launcher == null) { _pending = null; return; }
+
+            LookupCardRenderer card = launcher.Card;
+            if (error != ErrorCode.None)
+            {
+                card.SetError(error, "", rawText ?? "", _retry != null);
+            }
+            else if (isSentence)
+            {
+                card.SetSentence(rawText ?? "", sentence ?? "", source ?? "", false, wordFallback);
+            }
+            else
+            {
+                card.SetWord(entry, rawText ?? "", IsWordSaved(entry), source ?? "", false);
+            }
+            launcher.RefreshCard(generation, true);
+        }
+
+        private bool IsWordSaved(WordEntry entry)
+        {
+            if (entry == null) return false;
+            try { return _store.Get(entry.Word) != null; }
+            catch (Exception) { return false; }
         }
 
         /// <summary>`重试` on an error card: a new generation replays the saved text, mode and anchor.</summary>
-        private void OnRetryRequested(object sender, EventArgs e)
+        private void OnCardRetryRequested(ResultHost host)
         {
             if (_shuttingDown) return;
             // Capture and clear at once: a second click must not queue another generation.
             RetryContext retry = _retry;
             _retry = null;
-            if (retry == null || string.IsNullOrEmpty(retry.Text)) return;
+            if (retry == null || string.IsNullOrEmpty(retry.Text) || retry.Host != host) return;
+
+            if (host == ResultHost.QuickLauncher)
+            {
+                // The launcher still owns its input: keep the card quiet instead of dismissing it.
+                QuickLauncherForm launcher = _quickLauncher;
+                if (launcher == null) return;
+                _lookupGen++;
+                int launcherGeneration = _lookupGen;
+                SupersedeActiveLookup();
+                launcher.Card.Reset(launcherGeneration);
+                launcher.Card.SetLoading("正在重试…");
+                launcher.RefreshCard(launcherGeneration, false);
+                var launcherCts = new CancellationTokenSource();
+                _activeCts = launcherCts;
+                _hotkey.ArmCancel(retry.SourceWindow, launcherGeneration);
+                RetryLookup(launcherGeneration, retry, launcherCts);
+                return;
+            }
 
             // The popup is WS_EX_NOACTIVATE, so the foreground is the user's current window, not the
             // one the failed round was bound to. Rebind the retry to it, otherwise the 120 ms
@@ -1357,9 +1698,11 @@ namespace ScreenDict.App
             {
                 // Capture and OCR do not run again, so they cost nothing on this attempt.
                 long started = Stopwatch.GetTimestamp();
-                StartLoadingHint(generation, cts.Token, retry.Anchor, retry.SourceWindow, started);
-                await RunLookupAsync(generation, retry.Text, retry.IsSentence, retry.Anchor, retry.SourceWindow,
-                    0, 0, started, cts.Token, false);
+                StartLoadingHint(generation, retry.Host, cts.Token, retry.Anchor, retry.SourceWindow, started);
+                // A launcher retry stays client-side cached; an explicit capture retry bypasses it.
+                await RunLookupAsync(generation, retry.Host, retry.Text,
+                    retry.Intent == LookupIntent.Sentence, retry.WordFallback, retry.Anchor, retry.SourceWindow,
+                    0, 0, started, cts.Token, retry.Host == ResultHost.QuickLauncher);
             }
             catch (Exception ex)
             {
@@ -1368,11 +1711,24 @@ namespace ScreenDict.App
             }
         }
 
-        private void OnFirstResultPainted(object sender, long paintedTimestamp)
+        private void OnCardFirstPainted(ResultHost host, long paintedTimestamp)
         {
             PendingPaint pending = _pending;
             _pending = null;
             if (pending == null) return;
+            if (pending.Generation != _lookupGen || pending.Host != host) return;
+
+            TimingRecord record = pending.Record;
+            record.Render = TimingLog.ElapsedMs(pending.RenderStart, paintedTimestamp);
+            record.Total = record.Capture + TimingLog.ElapsedMs(pending.ConfirmTimestamp, paintedTimestamp);
+            if (!_shuttingDown) _timing.Append(record);
+        }
+
+        private void OnOverlayFirstResultPainted(object sender, long paintedTimestamp)
+        {
+            PendingPaint pending = _pending;
+            if (pending == null || pending.Host != ResultHost.CapturePopup) return;
+            _pending = null;
             if (pending.Generation != _lookupGen) return;
 
             TimingRecord record = pending.Record;
@@ -1394,16 +1750,17 @@ namespace ScreenDict.App
             CancelActiveLookup();
         }
 
-        private void OnSaveRequested(object sender, EventArgs e)
+        // ---------------------------------------------------------------- card actions
+
+        /// <summary>Save button of whichever card owns the round; the host decides where to paint.</summary>
+        private void OnCardSaveRequested(ResultHost host)
         {
-            PopupForm popup = _popup;
-            if (popup == null) return;
-            WordEntry entry = popup.CurrentWord;
+            WordEntry entry = CardWordFor(host);
             if (entry == null || string.IsNullOrEmpty(entry.Word)) return;
 
             if (_vocabReadOnly)
             {
-                popup.SetStatusMessage("词库文件损坏，已进入只读模式，无法保存。");
+                SetCardStatus(host, "词库文件损坏，已进入只读模式，无法保存。");
                 return;
             }
 
@@ -1418,7 +1775,7 @@ namespace ScreenDict.App
                 Word = key,
                 Phone = !string.IsNullOrEmpty(entry.UsPhone) ? entry.UsPhone : entry.UkPhone,
                 Definitions = entry.Definitions,
-                Context = _currentRawContext // the OCR text of this lookup, never a dictionary example
+                Context = RawContextFor(host) // the OCR text of this lookup, never a dictionary example
             };
 
             _storage.Post(delegate
@@ -1429,7 +1786,7 @@ namespace ScreenDict.App
                     _hotkey.Post(delegate
                     {
                         if (_shuttingDown) return;
-                        if (IsPopupShowingWord(savedKey, savedGeneration)) _popup.SetSavedState(true);
+                        if (IsCardShowingWord(host, savedKey, savedGeneration)) SetCardSaved(host, true);
                         RefreshDue();
                     });
                 }
@@ -1439,37 +1796,95 @@ namespace ScreenDict.App
                     _hotkey.Post(delegate
                     {
                         if (_shuttingDown) return;
-                        if (IsPopupShowingWord(savedKey, savedGeneration)) _popup.SetStatusMessage("保存失败: " + message);
+                        if (IsCardShowingWord(host, savedKey, savedGeneration))
+                            SetCardStatus(host, "保存失败: " + message);
                     });
                 }
             });
         }
 
-        /// <summary>True only while the popup still shows the same word in the same generation.</summary>
-        private bool IsPopupShowingWord(string key, int generation)
+        private WordEntry CardWordFor(ResultHost host)
         {
-            PopupForm current = _popup;
-            if (current == null || !current.Visible || generation != _lookupGen) return false;
-            if (string.IsNullOrEmpty(key)) return false;
-            WordEntry word = current.CurrentWord;
+            if (host == ResultHost.QuickLauncher)
+                return _quickLauncher == null ? null : _quickLauncher.Card.CurrentWord;
+            return _popup == null ? null : _popup.CurrentWord;
+        }
+
+        private string RawContextFor(ResultHost host)
+        {
+            return host == ResultHost.QuickLauncher ? _launcherRawContext : _popupRawContext;
+        }
+
+        private void SetRawContext(ResultHost host, string text)
+        {
+            if (host == ResultHost.QuickLauncher) _launcherRawContext = text ?? "";
+            else _popupRawContext = text ?? "";
+        }
+
+        /// <summary>True only while the card still shows the same word in the same generation.</summary>
+        private bool IsCardShowingWord(ResultHost host, string key, int generation)
+        {
+            if (generation != _lookupGen || string.IsNullOrEmpty(key)) return false;
+            WordEntry word = CardWordFor(host);
             if (word == null) return false;
+            if (host == ResultHost.QuickLauncher)
+            {
+                QuickLauncherForm launcher = _quickLauncher;
+                if (launcher == null || !launcher.Visible || launcher.Card.IsLoading) return false;
+            }
+            else
+            {
+                PopupForm popup = _popup;
+                if (popup == null || !popup.Visible) return false;
+            }
             return string.Equals(TextRules.NormalizeWordKey(word.Word), key, StringComparison.Ordinal);
         }
 
-        private void OnPopupAudioRequested(object sender, EventArgs e)
+        private void SetCardSaved(ResultHost host, bool saved)
         {
-            WordEntry entry = _popup != null ? _popup.CurrentWord : null;
+            if (host == ResultHost.QuickLauncher)
+            {
+                QuickLauncherForm launcher = _quickLauncher;
+                if (launcher == null) return;
+                launcher.Card.SetSavedState(saved);
+                launcher.Invalidate();
+                return;
+            }
+            if (_popup != null) _popup.SetSavedState(saved);
+        }
+
+        private void SetCardStatus(ResultHost host, string message)
+        {
+            if (host == ResultHost.QuickLauncher)
+            {
+                QuickLauncherForm launcher = _quickLauncher;
+                if (launcher == null) return;
+                launcher.Card.SetStatusMessage(message);
+                launcher.Invalidate();
+                return;
+            }
+            if (_popup != null) _popup.SetStatusMessage(message);
+        }
+
+        private void OnCardAudioRequested(ResultHost host)
+        {
+            WordEntry entry = CardWordFor(host);
             if (entry == null) return;
             // Bind the status to the card that asked for the audio.
-            PlayAudio(entry.Word, false, _lookupGen);
+            PlayCardAudio(entry.Word, host, _lookupGen);
         }
 
         private void OnReviewAudioRequested(object sender, string word)
         {
-            PlayAudio(word, true, 0);
+            PlayAudio(word, true, 0, ResultHost.CapturePopup);
         }
 
-        private void PlayAudio(string word, bool fromReview, int generation)
+        private void PlayCardAudio(string word, ResultHost host, int generation)
+        {
+            PlayAudio(word, false, generation, host);
+        }
+
+        private void PlayAudio(string word, bool fromReview, int generation, ResultHost host)
         {
             if (_shuttingDown || string.IsNullOrEmpty(word)) return;
             string key = TextRules.NormalizeWordKey(word);
@@ -1490,7 +1905,7 @@ namespace ScreenDict.App
                     LookupResult<string> result = await provider.FetchAsync(word, us, ct);
                     if (result == null || result.Error != ErrorCode.None || string.IsNullOrEmpty(result.Value))
                     {
-                        PostAudioStatus("发音暂不可用", fromReview, generation, key);
+                        PostAudioStatus("发音暂不可用", fromReview, generation, key, host);
                         return;
                     }
                     if (ct.IsCancellationRequested) return;
@@ -1499,17 +1914,17 @@ namespace ScreenDict.App
                     _hotkey.Post(delegate
                     {
                         if (_shuttingDown || ct.IsCancellationRequested) return;
-                        if (!player.Play(path)) PostAudioStatus("发音暂不可用", fromReview, generation, key);
+                        if (!player.Play(path)) PostAudioStatus("发音暂不可用", fromReview, generation, key, host);
                     });
                 }
                 catch (Exception)
                 {
-                    PostAudioStatus("发音暂不可用", fromReview, generation, key);
+                    PostAudioStatus("发音暂不可用", fromReview, generation, key, host);
                 }
             });
         }
 
-        private void PostAudioStatus(string message, bool fromReview, int generation, string key)
+        private void PostAudioStatus(string message, bool fromReview, int generation, string key, ResultHost host)
         {
             _hotkey.Post(delegate
             {
@@ -1519,7 +1934,7 @@ namespace ScreenDict.App
                     if (_review != null && _review.Visible) _review.SetAudioStatus(message);
                     return;
                 }
-                if (IsPopupShowingWord(key, generation)) _popup.SetStatusMessage(message);
+                if (IsCardShowingWord(host, key, generation)) SetCardStatus(host, message);
             });
         }
 
@@ -1717,19 +2132,16 @@ namespace ScreenDict.App
                 return;
             }
 
-            _storage.Post(delegate
+            // The live flag flips only after the queued write committed, so a failed save never
+            // reads back as the chosen preference.
+            var completion = new TaskCompletionSource<Exception>();
+            PostSettingsMutation(delegate(AppSettings candidate) { candidate.ReviewAutoAudio = enabled; }, completion);
+            completion.Task.ContinueWith(delegate(Task<Exception> task)
             {
-                // The live settings object is only touched after the file write succeeded, so a
-                // failed save can never be shown back as the chosen preference.
-                AppSettings candidate = CloneSettings(_settings);
-                candidate.ReviewAutoAudio = enabled;
-                bool ok = true;
-                string error = null;
-                try { _settingsFile.Save(candidate); }
-                catch (Exception ex) { ok = false; error = ex.Message; }
-                if (ok) _settings.ReviewAutoAudio = enabled;
-                PostAudioSettingResult(ok, error);
-            });
+                Exception failure = task.Result;
+                if (failure == null) _settings.ReviewAutoAudio = enabled;
+                PostAudioSettingResult(failure == null, failure == null ? null : failure.Message);
+            }, TaskScheduler.Default);
         }
 
         private static AppSettings CloneSettings(AppSettings source)
@@ -1745,7 +2157,8 @@ namespace ScreenDict.App
                 DailyReviewLimit = source.DailyReviewLimit,
                 UsAudio = source.UsAudio,
                 OutfoxSearchUserId = source.OutfoxSearchUserId,
-                AllowStaleCache = source.AllowStaleCache
+                AllowStaleCache = source.AllowStaleCache,
+                RunAtStartup = source.RunAtStartup
             };
         }
 
@@ -1789,11 +2202,11 @@ namespace ScreenDict.App
                 if (_popup == null)
                 {
                     var created = new PopupForm();
-                    created.SaveRequested += OnSaveRequested;
-                    created.AudioRequested += OnPopupAudioRequested;
+                    created.SaveRequested += delegate { OnCardSaveRequested(ResultHost.CapturePopup); };
+                    created.AudioRequested += delegate { OnCardAudioRequested(ResultHost.CapturePopup); };
                     created.Dismissed += OnPopupDismissed;
-                    created.FirstResultPainted += OnFirstResultPainted;
-                    created.RetryRequested += OnRetryRequested;
+                    created.FirstResultPainted += delegate(object s, long ts) { OnCardFirstPainted(ResultHost.CapturePopup, ts); };
+                    created.RetryRequested += delegate { OnCardRetryRequested(ResultHost.CapturePopup); };
                     _popup = created;
                 }
                 return _popup;
@@ -1811,7 +2224,7 @@ namespace ScreenDict.App
                     var created = new InPlaceTranslationForm();
                     created.Dismissed += OnOverlayDismissed;
                     created.RetryRequested += OnOverlayRetryRequested;
-                    created.FirstResultPainted += OnFirstResultPainted;
+                    created.FirstResultPainted += OnOverlayFirstResultPainted;
                     _overlay = created;
                 }
                 return _overlay;
@@ -1827,7 +2240,13 @@ namespace ScreenDict.App
                 if (_quickLauncher == null)
                 {
                     var created = new QuickLauncherForm();
-                    created.Submitted += OnQuickSubmitted;
+                    created.InputInvalidated += OnQuickInputInvalidated;
+                    created.LookupRequested += OnQuickLookupRequested;
+                    created.Cancelled += OnQuickCancelled;
+                    created.SaveRequested += delegate { OnCardSaveRequested(ResultHost.QuickLauncher); };
+                    created.AudioRequested += delegate { OnCardAudioRequested(ResultHost.QuickLauncher); };
+                    created.RetryRequested += delegate { OnCardRetryRequested(ResultHost.QuickLauncher); };
+                    created.FirstResultPainted += delegate(object s, long ts) { OnCardFirstPainted(ResultHost.QuickLauncher, ts); };
                     _quickLauncher = created;
                 }
                 return _quickLauncher;
@@ -1917,11 +2336,7 @@ namespace ScreenDict.App
             _settings.OutfoxSearchUserId = userId ?? "";
             if (_settingsReadOnly || _shuttingDown) return;
 
-            _storage.Post(delegate
-            {
-                try { _settingsFile.Save(_settings); }
-                catch (Exception) { }
-            });
+            PostSettingsMutation(delegate(AppSettings candidate) { candidate.OutfoxSearchUserId = userId ?? ""; }, null);
         }
 
         // ---------------------------------------------------------------- helpers
@@ -2008,7 +2423,9 @@ namespace ScreenDict.App
         private sealed class RetryContext
         {
             public string Text;
-            public bool IsSentence;
+            public LookupIntent Intent;
+            public bool WordFallback;
+            public ResultHost Host;
             public Rectangle Anchor;
             public IntPtr SourceWindow;
         }
@@ -2030,15 +2447,90 @@ namespace ScreenDict.App
         private sealed class PendingPaint
         {
             public TimingRecord Record;
+            public ResultHost Host;
             public int Generation;
             public long RenderStart;
             public long ConfirmTimestamp;
         }
 
+        /// <summary>Monitor bounds and effective DPI at one physical point.</summary>
+        private struct MonitorMetrics
+        {
+            public Rectangle Bounds;
+            public int Dpi;
+        }
+
+        /// <summary>
+        /// Full monitor rect and the effective DPI for the point. PopupNative exposes only the work
+        /// area and the DPI of our own window, both wrong for a crop on another display.
+        /// </summary>
+        private static MonitorMetrics GetMonitorMetrics(Point physical)
+        {
+            var metrics = new MonitorMetrics { Dpi = 96 };
+            try
+            {
+                NativeMethods.POINT point;
+                point.X = physical.X;
+                point.Y = physical.Y;
+                IntPtr monitor = NativeMethods.MonitorFromPoint(point, NativeMethods.MONITOR_DEFAULTTONEAREST);
+                if (monitor == IntPtr.Zero) return metrics;
+
+                var info = new NativeMethods.MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(NativeMethods.MONITORINFO));
+                if (NativeMethods.GetMonitorInfo(monitor, ref info))
+                    metrics.Bounds = Rectangle.FromLTRB(info.rcMonitor.Left, info.rcMonitor.Top,
+                        info.rcMonitor.Right, info.rcMonitor.Bottom);
+
+                // Shcore: older systems fall back to 96 and the toolbar height stays logical.
+                uint dx;
+                uint dy;
+                if (NativeMethods.GetDpiForMonitor(monitor, 0, out dx, out dy) == 0 && dx >= 48 && dx <= 960)
+                    metrics.Dpi = (int)dx;
+            }
+            catch (Exception) { }
+            return metrics;
+        }
+
         private static class NativeMethods
         {
+            public const int MONITOR_DEFAULTTONEAREST = 2;
+
+            [StructLayout(LayoutKind.Sequential)]
+            public struct POINT
+            {
+                public int X;
+                public int Y;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT
+            {
+                public int Left;
+                public int Top;
+                public int Right;
+                public int Bottom;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            public struct MONITORINFO
+            {
+                public int cbSize;
+                public RECT rcMonitor;
+                public RECT rcWork;
+                public int dwFlags;
+            }
+
             [DllImport("user32.dll")]
             public static extern IntPtr GetForegroundWindow();
+
+            [DllImport("user32.dll")]
+            public static extern IntPtr MonitorFromPoint(POINT pt, int flags);
+
+            [DllImport("user32.dll", CharSet = CharSet.Auto)]
+            public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO info);
+
+            [DllImport("shcore.dll")]
+            public static extern int GetDpiForMonitor(IntPtr hMonitor, int dpiType, out uint dpiX, out uint dpiY);
         }
     }
 }
