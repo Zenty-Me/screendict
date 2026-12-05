@@ -617,11 +617,14 @@ namespace ScreenDict.Bench
             var truth = SyntheticSamples.Sentences[0];
             IDataObject savedData = null;
             var savedText = "";
+            var backupKnown = false;
+            var backupWasEmpty = false;
             var routeChecked = false;
             try
             {
-                savedData = ReadClipboardData();
-                savedText = ReadClipboardText();
+                // An unreadable clipboard stays untouched: RestoreClipboard only clears a
+                // clipboard whose empty state was actually observed.
+                backupKnown = TryBackupClipboard(out savedData, out savedText, out backupWasEmpty);
                 using (var image = SyntheticSamples.Render(truth))
                 // Non-topmost source: the topmost overlay must stay above it when either is raised.
                 using (var window = new ForegroundSample(image, new Point(180, 180), false))
@@ -646,6 +649,7 @@ namespace ScreenDict.Bench
                     var textOk = got && TextMatch.SentenceOk(truth, Str(record, "text"));
                     var placed = rect.HasValue && OverlayCovers(rect.Value, selection);
                     var noActivate = WindowProbe.HasExStyle(overlay, WindowProbe.WsExNoActivate);
+                    var imageOffset = rect.HasValue ? OverlayImageOffset(rect.Value, selection) : Point.Empty;
 
                     result.Check(ok && kind == "sentence" && textOk && overlay != IntPtr.Zero && !popupVisible &&
                                  placed && noActivate && focusKept, routeId,
@@ -726,46 +730,75 @@ namespace ScreenDict.Bench
                     var sourceBack = WindowProbe.IsForeground(window.Handle);
                     var stillOpen = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) != IntPtr.Zero;
 
+                    // Modified chords belong to the focused app: the overlay hook owns only
+                    // unmodified Tab/C/Esc, so Ctrl+C and Shift+Tab must reach the source window.
+                    window.TrackKeys = true;
+                    window.ReceivedKeys.Clear();
+                    InputSim.Chord(0x11, 0x43); // Ctrl+C
+                    InputSim.Chord(0x10, 0x09); // Shift+Tab
+                    Pump(400);
+                    var passCtrlC = window.ReceivedKeys.Contains(0x43);
+                    var passShiftTab = window.ReceivedKeys.Contains(0x09);
+                    result.Check(passCtrlC && passShiftTab, "workflow/overlay_modifier_keys",
+                        "Ctrl+C and Shift+Tab reached the focused source window instead of being swallowed by the overlay hook",
+                        "ctrlC=" + passCtrlC + " shiftTab=" + passShiftTab +
+                        " received=" + window.ReceivedKeys.Count);
+
                     var toggleA = false;
                     var toggleB = false;
                     var copyOk = false;
                     var copyFocus = false;
                     var copyVisible = false;
+                    var sentinelReady = false;
                     var copied = "";
-                    if (ok)
+                    var copyLength = 0;
+                    if (!ok)
                     {
-                        var live = WindowProbe.RectOf(overlay) ?? current;
-                        Thread.Sleep(200);
-                        var hash0 = ScreenHash(live);
-                        InputSim.Key(0x09); // Tab: original
-                        toggleA = WaitScreenChange(live, hash0, 1500);
-                        var hash1 = ScreenHash(live);
-                        InputSim.Key(0x09); // Tab: translated
-                        toggleB = WaitScreenChange(live, hash1, 1500);
-
-                        var sentinel = "screendict-bench-clipboard-" + Guid.NewGuid().ToString("N");
-                        SetClipboardText(sentinel);
-                        InputSim.Key(0x43); // C: copy all translations
-                        copied = WaitClipboardText(sentinel, 2000);
-                        copyOk = copied != null && copied.Length > 0;
-                        copyFocus = Native.GetForegroundWindow() == foreground;
-                        copyVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) != IntPtr.Zero;
-                    }
-
-                    if (ok)
-                    {
-                        result.Check(sourceBack && stillOpen && toggleA && toggleB && copyOk && copyFocus && copyVisible,
-                            keysId,
-                            "Tab toggled original/translated and C copied translations to the clipboard ('" +
-                            ProvidersCommand.Shorten(copied, 30) + "') without closing the overlay or losing focus",
-                            "sourceBack=" + sourceBack + " stillOpen=" + stillOpen + " toggleA=" + toggleA +
-                            " toggleB=" + toggleB + " copyOk=" + copyOk + " copied='" +
-                            ProvidersCommand.Shorten(copied, 30) + "' copyFocus=" + copyFocus +
-                            " copyVisible=" + copyVisible);
+                        result.Skip(keysId, "lookup failed (ok=false); Tab/C need a translated overlay");
                     }
                     else
                     {
-                        result.Skip(keysId, "lookup failed (ok=false); Tab/C need a translated overlay");
+                        // Hash the cropped image band only: the toolbar repaints its pressed
+                        // button on every Tab and must not be able to pass this check alone.
+                        var live = WindowProbe.RectOf(overlay) ?? current;
+                        var imageBand = ImageBand(live, selection, imageOffset);
+                        Thread.Sleep(200);
+                        var translatedHash = ScreenHash(imageBand);
+                        InputSim.Key(0x09); // Tab: original
+                        toggleA = WaitScreenChange(imageBand, translatedHash, 1500);
+                        InputSim.Key(0x09); // Tab: translated
+                        // The second Tab must restore those exact pixels, not merely repaint.
+                        toggleB = WaitScreenHash(imageBand, translatedHash, 1500);
+
+                        copyFocus = Native.GetForegroundWindow() == foreground;
+                        copyVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) != IntPtr.Zero;
+                        if (!backupKnown)
+                        {
+                            result.Skip(keysId, "clipboard could not be backed up; refusing to overwrite it for the C copy check");
+                        }
+                        else
+                        {
+                            var sentinel = "screendict-bench-clipboard-" + Guid.NewGuid().ToString("N");
+                            // A refused sentinel write would leave the caller's own text in place,
+                            // so the C check fails instead of reading that as a successful copy.
+                            sentinelReady = TrySetClipboardText(sentinel) && ReadClipboardText() == sentinel;
+                            if (sentinelReady)
+                            {
+                                InputSim.Key(0x43); // C: copy all translations
+                                copied = WaitClipboardText(sentinel, 2000);
+                                copyOk = copied != null && copied.Length > 0;
+                                copyLength = copyOk ? copied.Length : 0;
+                            }
+
+                            result.Check(sourceBack && stillOpen && toggleA && toggleB && copyOk && copyFocus &&
+                                         copyVisible, keysId,
+                                "Tab toggled original/translated, the second Tab restored the translated pixels, " +
+                                "and C copied " + copyLength + " characters without closing the overlay or losing focus",
+                                "sourceBack=" + sourceBack + " stillOpen=" + stillOpen + " toggleA=" + toggleA +
+                                " toggleB=" + toggleB + " copyOk=" + copyOk + " copyChars=" + copyLength +
+                                " sentinelReady=" + sentinelReady + " copyFocus=" + copyFocus +
+                                " copyVisible=" + copyVisible);
+                        }
                     }
 
                     // Esc from the source window closes it.
@@ -786,7 +819,7 @@ namespace ScreenDict.Bench
             {
                 // A thrown check must not leave a manual overlay on screen for the next workflow step.
                 CloseCards(driver.ProcessId);
-                RestoreClipboard(savedData, savedText);
+                RestoreClipboard(backupKnown, backupWasEmpty, savedData, savedText);
             }
         }
 
@@ -1273,15 +1306,59 @@ namespace ScreenDict.Bench
             return Rectangle.FromLTRB(rect.Left + inset, rect.Top + inset, rect.Right - inset, rect.Bottom - inset);
         }
 
+        private const int OverlayAlignTolerance = 5;
+        private const int MaxToolbarHeight = 96;
+        private const int MaxToolbarWidth = 640;
+
         /// <summary>
-        /// In-place check: the overlay must cover the selection center and be at least as large
-        /// as the cropped selection (it may add a toolbar above or below).
+        /// In-place check: the overlay is the cropped selection plus at most one toolbar strip,
+        /// its image band flush with the selection's top or bottom edge and left aligned.
         /// </summary>
         private static bool OverlayCovers(Rectangle overlay, Rectangle selection)
         {
-            if (overlay.Width + 1 < selection.Width || overlay.Height + 1 < selection.Height) return false;
-            var center = new Point(selection.Left + selection.Width / 2, selection.Top + selection.Height / 2);
-            return overlay.Contains(center);
+            var extraWidth = overlay.Width - selection.Width;
+            var extraHeight = overlay.Height - selection.Height;
+            if (extraWidth < -1 || extraHeight < -1) return false;
+            // Only the toolbar may inflate the crop: a 34 logical px strip, DPI scaled, plus
+            // the 3 px the drag rectangle is shrunk by.
+            if (extraWidth > MaxToolbarWidth || extraHeight > MaxToolbarHeight) return false;
+            if (Math.Abs(overlay.Left - selection.Left) > OverlayAlignTolerance) return false;
+
+            var topAligned = Math.Abs(overlay.Top - selection.Top) <= OverlayAlignTolerance;
+            var bottomAligned = Math.Abs(overlay.Bottom - selection.Bottom) <= OverlayAlignTolerance;
+            return topAligned || bottomAligned;
+        }
+
+        /// <summary>Top of the cropped image inside the overlay: toolbar above it, below it, or floating inside.</summary>
+        private static Point OverlayImageOffset(Rectangle overlay, Rectangle selection)
+        {
+            var extraHeight = overlay.Height - selection.Height;
+            if (extraHeight <= OverlayAlignTolerance) return Point.Empty;
+            return Math.Abs(overlay.Top - selection.Top) <= OverlayAlignTolerance
+                ? Point.Empty
+                : new Point(0, extraHeight);
+        }
+
+        /// <summary>
+        /// Pixel band of the cropped image inside the moved overlay window, excluding the toolbar
+        /// so its button highlight cannot stand in for a text-mode change.
+        /// </summary>
+        private static Rectangle ImageBand(Rectangle overlay, Rectangle selection, Point imageOffset)
+        {
+            var width = Math.Max(1, Math.Min(selection.Width, overlay.Width));
+            var height = Math.Max(1, Math.Min(selection.Height, Math.Max(0, overlay.Height - imageOffset.Y)));
+            return new Rectangle(overlay.Left, overlay.Top + imageOffset.Y, width, height);
+        }
+
+        private static bool WaitScreenHash(Rectangle rect, long expected, int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < timeoutMs)
+            {
+                if (ScreenHash(rect) == expected) return true;
+                Thread.Sleep(100);
+            }
+            return false;
         }
 
         private static string RectText(Rectangle? rect)
@@ -1325,10 +1402,48 @@ namespace ScreenDict.Bench
             }
         }
 
-        private static IDataObject ReadClipboardData()
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool OpenClipboard(IntPtr newOwner);
+
+        [DllImport("user32.dll")]
+        private static extern uint CountClipboardFormats();
+
+        [DllImport("user32.dll")]
+        private static extern bool CloseClipboard();
+
+        /// <summary>Format count on the clipboard, or -1 when another process holds it open.</summary>
+        private static int ClipboardFormatCount()
         {
-            try { return Clipboard.GetDataObject(); }
-            catch (Exception) { return null; }
+            if (!OpenClipboard(IntPtr.Zero)) return -1;
+            try { return (int)CountClipboardFormats(); }
+            finally { CloseClipboard(); }
+        }
+
+        /// <summary>
+        /// Backs up the clipboard for a later restore. False means its contents are unknown
+        /// (locked or unreadable), so no restore may clear it in that case.
+        /// </summary>
+        private static bool TryBackupClipboard(out IDataObject data, out string text, out bool wasEmpty)
+        {
+            data = null;
+            text = "";
+            wasEmpty = false;
+            var formats = ClipboardFormatCount();
+            if (formats < 0) return false;
+            try
+            {
+                wasEmpty = formats == 0;
+                text = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+                data = Clipboard.GetDataObject();
+                return true;
+            }
+            catch (Exception)
+            {
+                data = null;
+                text = "";
+                wasEmpty = false;
+                return false;
+            }
         }
 
         private static string ReadClipboardText()
@@ -1337,10 +1452,10 @@ namespace ScreenDict.Bench
             catch (Exception) { return ""; }
         }
 
-        private static void SetClipboardText(string text)
+        private static bool TrySetClipboardText(string text)
         {
-            try { Clipboard.SetText(text); }
-            catch (Exception) { }
+            try { Clipboard.SetText(text); return true; }
+            catch (Exception) { return false; }
         }
 
         /// <summary>Waits for the overlay's C key to replace the sentinel; null means it never did.</summary>
@@ -1356,14 +1471,19 @@ namespace ScreenDict.Bench
             return null;
         }
 
-        /// <summary>Puts the caller's clipboard back; a locked clipboard must not fail the run.</summary>
-        private static void RestoreClipboard(IDataObject data, string text)
+        /// <summary>Puts the caller's clipboard back; an unknown or locked clipboard is never cleared.</summary>
+        private static void RestoreClipboard(bool backupKnown, bool wasEmpty, IDataObject data, string text)
         {
+            if (!backupKnown) return;
             try
             {
+                if (wasEmpty)
+                {
+                    Clipboard.Clear();
+                    return;
+                }
                 if (data != null) Clipboard.SetDataObject(data, true);
                 else if (!string.IsNullOrEmpty(text)) Clipboard.SetText(text);
-                else Clipboard.Clear();
             }
             catch (Exception)
             {
@@ -1898,6 +2018,18 @@ namespace ScreenDict.Bench
         public static void Escape()
         {
             Key(VkEscape);
+        }
+
+        /// <summary>One modifier plus one key, for the modifier pass-through checks.</summary>
+        public static void Chord(byte modifier, byte vk)
+        {
+            keybd_event(modifier, 0, KeyDown, UIntPtr.Zero);
+            Thread.Sleep(20);
+            keybd_event(vk, 0, KeyDown, UIntPtr.Zero);
+            Thread.Sleep(50);
+            keybd_event(vk, 0, KeyUp, UIntPtr.Zero);
+            keybd_event(modifier, 0, KeyUp, UIntPtr.Zero);
+            Thread.Sleep(30);
         }
 
         public static void Drag(Rectangle rect, int inset)

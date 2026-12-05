@@ -256,6 +256,23 @@ namespace ScreenDict.Bench
                     return "null layout produced a region";
                 return null;
             });
+
+            Case(result, prefix + "/layout_mixed_geometry_fallback", delegate
+            {
+                // One line has a real box and the next an empty one: the block must not shrink
+                // to the valid line and lose the rest of the text.
+                var layout = new OcrLayout("Hello world\nSecond line", new[]
+                {
+                    Line("Hello world", 0, 0, 200, 20),
+                    new OcrTextRegion("Second line", Rectangle.Empty)
+                });
+                var regions = ParagraphLayout.Group(layout, new Size(400, 120));
+                if (regions.Length != 1) return "regions=" + regions.Length;
+                if (regions[0].Text != "Hello world Second line") return "text='" + regions[0].Text + "'";
+                if (regions[0].Bounds != new Rectangle(0, 0, 400, 120))
+                    return "mixed geometry did not fall back to the full crop: " + regions[0].Bounds;
+                return null;
+            });
         }
 
         // ---- 3. capture routing ----------------------------------------------------------------
@@ -378,6 +395,29 @@ namespace ScreenDict.Bench
                     if (calls.Length != 3 || calls[0] != "A one\nB two" || calls[1] != "A one" || calls[2] != "B two")
                         return labels[c] + ": calls=" + string.Join("|", calls);
                 }
+                return null;
+            });
+
+            Case(result, prefix + "/blocks_case_swap_falls_back", delegate
+            {
+                // Case-only swapped pair: ordinal alignment would attach the wrong translation
+                // to one block, so the batch must fall back to one call per block.
+                var fake = new FakeCapture();
+                fake.Handler = delegate(string text, int index, CancellationToken ct)
+                {
+                    if (index == 0)
+                        return Task.FromResult(Pairs(P("us", "\u4e59\u4e8c"), P("US", "\u7532\u4e00")));
+                    return Task.FromResult(Pairs(P(text, "\u8bd1:" + text)));
+                };
+                var r = FixtureSuite.Sync(
+                    new LookupCoordinator(new NoWordProvider(), fake, 8)
+                        .TranslateBlocksAsync(new[] { "US", "us" }, CancellationToken.None));
+                if (r.Error != ErrorCode.None) return "error=" + r.Error;
+                if (r.Value.Length != 2 || r.Value[0] != "\u8bd1:US" || r.Value[1] != "\u8bd1:us")
+                    return "value=" + string.Join("|", r.Value);
+                var calls = fake.Snapshot();
+                if (calls.Length != 3 || calls[0] != "US\nus" || calls[1] != "US" || calls[2] != "us")
+                    return "calls=" + string.Join("|", calls);
                 return null;
             });
 

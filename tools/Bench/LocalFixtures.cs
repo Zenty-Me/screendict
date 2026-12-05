@@ -280,6 +280,41 @@ namespace ScreenDict.Bench
                     return null;
                 });
 
+                Case(result, prefix + "/webtranslate_empty_slots_ok", delegate
+                {
+                    // code=0 with no segments in every slot is a valid empty translation, not a
+                    // bad key: the paragraph path keeps both slots instead of burning a refresh.
+                    var posts = 0;
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        FixtureServer.ReadBody(ctx);
+                        posts++;
+                        var json = FixturePayloads.TranslationSlotsJson(new TextPair[0], new TextPair[0]);
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, AesKeyText, AesIvText));
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var paragraphs = Sync(provider.TranslateToChineseParagraphsAsync("A\nB", CancellationToken.None));
+                    if (paragraphs.Error != ErrorCode.None) return "paragraph error=" + paragraphs.Error;
+                    if (paragraphs.Source != "webtranslate") return "paragraph source=" + paragraphs.Source;
+                    if (paragraphs.Value == null || paragraphs.Value.Length != 2)
+                        return "paragraphs=" + (paragraphs.Value == null ? "null" : paragraphs.Value.Length.ToString());
+                    if (!string.IsNullOrEmpty(paragraphs.Value[0].Meaning) ||
+                        !string.IsNullOrEmpty(paragraphs.Value[1].Meaning))
+                        return "empty slots gained meaning";
+                    if (posts != 1) return "paragraph posts=" + posts;
+
+                    var r = Sync(provider.TranslateAsync("hello there", CancellationToken.None));
+                    if (r.Error != ErrorCode.KeyPoisoned) return "error=" + r.Error;
+                    if (posts != 3) return "posts=" + posts + " (expected one refresh, then KeyPoisoned)";
+                    return null;
+                });
+
                 Case(result, prefix + "/audio_cache_hit", delegate
                 {
                     server.Handler = delegate(System.Net.HttpListenerContext ctx)
