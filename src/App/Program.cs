@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading;
 using System.Windows.Forms;
+using ScreenDict.Core;
 
 namespace ScreenDict.App
 {
@@ -87,17 +88,24 @@ namespace ScreenDict.App
     internal sealed class AppOptions
     {
         public string DataDir { get; private set; }
+
+        /// <summary>
+        /// Normalized non-default data directory for the startup command, or null when the
+        /// default location applies. Kept separate from <see cref="DataDir"/> because the
+        /// startup entry must not bake in the implicit default.
+        /// </summary>
+        public string StartupDataDir { get; private set; }
+
         public string ReadyEventName { get; private set; }
         public string ExitEventName { get; private set; }
         public string ReviewEventName { get; private set; }
 
         public static AppOptions Parse(string[] args)
         {
-            var options = new AppOptions
-            {
-                DataDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "screendict")
-            };
+            string defaultDataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "screendict");
+            var options = new AppOptions { DataDir = defaultDataDir };
+            string explicitDataDir = null;
 
             for (int i = 0; args != null && i < args.Length; i++)
             {
@@ -106,7 +114,11 @@ namespace ScreenDict.App
                 {
                     case "--data-dir":
                         string dir = NextValue(args, ref i);
-                        if (!string.IsNullOrEmpty(dir)) options.DataDir = dir;
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            options.DataDir = dir;
+                            explicitDataDir = dir;
+                        }
                         break;
                     case "--ready-event":
                         options.ReadyEventName = NextValue(args, ref i);
@@ -122,6 +134,9 @@ namespace ScreenDict.App
 
             try { options.DataDir = Path.GetFullPath(options.DataDir); }
             catch (Exception) { /* keep the raw value */ }
+
+            options.StartupDataDir =
+                StartupPolicy.ResolveStartupDataDir(explicitDataDir, defaultDataDir);
             return options;
         }
 
