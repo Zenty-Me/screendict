@@ -866,8 +866,10 @@ namespace ScreenDict.App
                 // This continuation runs on the UI thread, which is where the form must be touched.
                 try
                 {
-                    EnsureOverlay().ShowCapture(generation, owned, cropScreenRect, sourceWindow, blocks);
-                    owned = null; // The overlay owns the bitmap from here on.
+                    InPlaceTranslationForm overlay = EnsureOverlay();
+                    Bitmap transfer = owned;
+                    owned = null; // The overlay owns the bitmap from here on; never dispose it twice.
+                    overlay.ShowCapture(generation, transfer, cropScreenRect, sourceWindow, blocks);
                 }
                 catch (Exception ex)
                 {
