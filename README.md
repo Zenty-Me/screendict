@@ -1,151 +1,159 @@
-# ScreenDict
+<p align="center">
+  <img src="assets/screendict.svg" alt="ScreenDict 图标" width="72" height="72" />
+</p>
 
-轻量级（~300 KB）、零外部依赖的 Windows 截屏翻译与本地单词本工具。基于 .NET Framework 4.8.1 与 Windows 原生 OCR，单 `ScreenDict.exe` 即可直接运行，不抢前台焦点。
+<h1 align="center">ScreenDict</h1>
 
-## 核心特性
+<p align="center">
+  <strong>轻量级（~300 KB）Windows 原位截屏翻译、屏幕词典与 SM-2 本地间隔复习工具</strong>
+</p>
 
-- **原位截屏翻译**：`Alt+Z` 框选屏幕文字后，在原位置直接用中文覆盖译文，支持 `Tab` 一键对照原文、`C` 复制译文。
-- **单英文词自动查词卡**：只框选单个英文单词时自动弹出词典卡片，展示音标、释义、例句与发音，支持 `S` 收藏进本地词库。
-- **快捷查词框**：`Alt+Q` 呼出轻量单行输入框，直接输入单词或句子查词/翻译。
-- **不打断工作流**：查词卡片与原位翻译浮层均采用 `WS_EX_NOACTIVATE` 无焦点置顶设计，不抢当前窗口焦点；支持无激活拖拽与跨屏 Per-Monitor V2 DPI 自适应。
-- **SM-2 间隔复习与词库管理**：本地 `vocab.json` 原子持久化，支持本轮回炉重练、下次间隔预览、多步撤销、自动发音开关以及词库搜索管理。
-- **零依赖单文件**：无需安装运行库或配置环境，下载即用。
+<p align="center">
+  简体中文 | <a href="README.en.md">English</a>
+</p>
 
-## 下载与使用
+<p align="center">
+  <a href="https://github.com/Zenty-Me/screendict/releases/latest"><img src="https://img.shields.io/github/v/release/Zenty-Me/screendict?label=Release" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/.NET%20Framework-4.8.1-512BD4" alt=".NET Framework 4.8.1" />
+  <img src="https://img.shields.io/badge/Single%20EXE-~300%20KB-16A34A" alt="Single EXE ~300 KB" />
+</p>
 
-### 运行环境
+<p align="center">
+  <a href="https://github.com/Zenty-Me/screendict/releases/latest/download/ScreenDict.exe"><strong>⬇️ 直接下载 ScreenDict.exe（约 300 KB，单文件即开即用）</strong></a>
+  ·
+  <a href="https://github.com/Zenty-Me/screendict/releases/latest">查看发布说明与校验值</a>
+</p>
 
-- Windows 10 / 11（64 位）
-- .NET Framework 4.8.1（Windows 10/11 通常已内置）
-- 已安装对应语言的 Windows OCR 语言包（如英语 `en-US`）
+ScreenDict 是一款面向 Windows 10/11 的轻量级截屏翻译软件与屏幕词典。它基于 .NET Framework 4.8.1 与 Windows 原生 OCR，无第三方运行库依赖：按下快捷键框选屏幕上的任意文字（包括 PDF、图片、报错弹窗或无法复制的软件界面），即可在原位置覆盖中文译文；只框选单个英文单词时自动弹出不抢焦点的词典卡片，并支持一键收藏与 SM-2 间隔复习。
 
-### 快速开始
+## 核心功能与差异化优势
 
-1. 前往 [Releases 页面](https://github.com/Zenty-Me/screendict/releases/latest) 下载最新的 `ScreenDict.exe`。
-2. 将 `ScreenDict.exe` 放到任意目录后双击运行，程序会常驻系统托盘（单实例运行，重复启动不会多开）。
-3. 按 `Alt+Z` 框选屏幕文字即可原位翻译，按 `Alt+Q` 打开快捷查词框。
+- **~300 KB 单文件零依赖**：最新版 `ScreenDict.exe` 实测约 300 KB（`v1.0.0` 为 307,712 字节），无需安装 Electron、Python 或额外 OCR 运行库，双击即常驻系统托盘。
+- **原位截屏翻译（`Alt+Z`）**：默认在选区原位置直接用简体中文覆盖译文，保持页面阅读上下文；工具条支持 `Tab` 一键对照原文、`C` 复制全部译文。
+- **单英文词自动词典卡**：`Alt+Z` 仅框选单个英文单词时自动切换为屏幕词典卡片，显示音标、释义、例句与美/英发音（`P`），按 `S` 即可收藏进本地词库。
+- **快捷查词框（`Alt+Q`）**：随时呼出轻量单行输入框直接输入单词或句子查词/翻译（输入框会主动获取焦点，提交或按 `Esc` 后自动归还原窗口焦点）。
+- **不打断工作流的无焦点结果浮层**：原位翻译浮层与查词卡片均采用 `WS_EX_NOACTIVATE` 非激活设计，不抢当前编辑/阅读窗口的焦点；取消点击外部自动关闭（需按 `Esc` 或点击 `×` 显式收起），支持无激活拖拽与跨屏 Per-Monitor V2 高 DPI 自适应。
+- **内置 SM-2 单词收藏与间隔复习**：本地 `vocab.json` 原子持久化，支持本轮「重来」回炉重练、按钮下次间隔预览、`Ctrl+Z` 多步撤销、切卡自动发音开关以及词库搜索与删除。
+
+## 界面与功能演示
+
+以下为 `ScreenDict.exe` 在 Windows 桌面上的真实运行截图：
+
+### 1. 原位截屏翻译（`Alt+Z`）
+
+<img src="assets/demo-inplace-translation.png" alt="ScreenDict 原位截屏翻译演示：框选英文段落后在原位置直接覆盖简体中文译文，顶部附原文对照与复制工具条" width="800" />
+
+### 2. 单英文词查词卡片
+
+<img src="assets/demo-word-popup.png" alt="ScreenDict 单英文词查词卡片演示：不抢焦点弹窗展示音标、释义、发音与收藏操作" width="760" />
+
+### 3. 快捷查词框（`Alt+Q`）
+
+<img src="assets/demo-quick-launcher.png" alt="ScreenDict Alt+Q 快捷查词框演示：轻量单行输入浮层支持回车查词与 Shift+Enter 整句翻译" width="760" />
+
+### 4. SM-2 间隔复习与词库管理
+
+<img src="assets/demo-srs-review.png" alt="ScreenDict SM-2 间隔复习与词库管理窗口演示：显示释义例句、按钮下次间隔预览与撤销操作" width="800" />
+
+## 下载与快速开始
+
+1. **下载单文件程序**：直接下载 [`ScreenDict.exe`](https://github.com/Zenty-Me/screendict/releases/latest/download/ScreenDict.exe)，或前往 [Releases 页面](https://github.com/Zenty-Me/screendict/releases/latest) 查看版本说明与 SHA-256 摘要。
+2. **双击启动**：将 `ScreenDict.exe` 放到任意目录双击运行，程序会常驻右下角系统托盘（单实例运行，重复启动不会多开）。
+3. **开始翻译与查词**：按 `Alt+Z` 拖拽框选屏幕文字即可原位翻译；按 `Alt+Q` 打开快捷查词框。
+
+> **Windows SmartScreen 提示**：`ScreenDict.exe` 目前未购买商业代码签名证书，首次运行可能触发 Windows SmartScreen 提示。确认文件来自本仓库 Releases 后，点击「更多信息」→「仍要运行」即可。
+
+**可选：验证文件 SHA-256 校验值（PowerShell）**
+
+```powershell
+Get-FileHash -Path .\ScreenDict.exe -Algorithm SHA256
+```
+
+将输出的哈希值与 [Releases 页面](https://github.com/Zenty-Me/screendict/releases/latest) 中 `ScreenDict.exe` 的 SHA-256 摘要比对一致即可。
 
 > **开机自启（可选）**：按 `Win+R` 输入 `shell:startup` 打开启动文件夹，将 `ScreenDict.exe` 的快捷方式放进去即可。
 
-## 全局快捷键
+## 典型使用场景
+
+- **阅读英文技术文档、论文与 PDF**：在浏览器或阅读器中原位覆盖译文，不切屏、不打断当前滚动与阅读位置。
+- **翻译无法选中复制的文字**：直接框选报错弹窗、图片文字、终端界面或桌面软件菜单。
+- **边读边记英语生词**：框选单个生词弹出词典卡，听发音并一键 `S` 收藏，利用碎片时间在托盘打开 SM-2 间隔复习。
+- **临时中英查词**：写代码或写文档时按 `Alt+Q` 随手查一个词，按 `Esc` 立刻回到光标处。
+
+## 快捷键速查
+
+### 全局热键
 
 | 快捷键 | 作用 |
 |---|---|
-| `Alt+Z` | 截屏翻译：默认在选区原位覆盖中文；只框单个英文单词时弹出查词卡片 |
-| `Shift+Alt+Z` | 强制原位翻译（由截屏键自动派生，即使单个单词也走原位翻译） |
-| `Alt+Q` | 快捷查词框：输入单词或句子，结果在查词卡片中展示 |
+| `Alt+Z` | 截屏翻译：默认在选区原位覆盖简体中文；仅框选单个英文单词时弹出查词卡片 |
+| `Shift+Alt+Z` | 强制原位翻译（当截屏键不含 `Shift` 时自动派生，单个单词也走原位翻译） |
+| `Alt+Q` | 快捷查词框：输入单词或句子，`Enter` 常规查词/翻译，`Shift+Enter` 强制整句翻译 |
 
-- 截屏键不含 `Shift` 时自动派生 `Shift+截屏键` 作为强制原位翻译；已含 `Shift` 则不派生。
-- 组合键必须至少包含 `Ctrl`、`Alt`、`Shift` 之一。
+在托盘菜单点击 **快捷键设置…** 可自定义两套全局热键（内置冲突校验与注册失败原子回滚，支持高 DPI 缩放）。
 
-### 修改快捷键
+### 浮层与窗口内快捷键
 
-在托盘菜单点击 **快捷键设置…** 可在同一窗口内同时设置「截屏翻译」与「快捷查词框」快捷键（`Tab` 切换输入框，「恢复默认」回到 `Alt+Z` / `Alt+Q`）。窗口支持 Per-Monitor V2 高 DPI 缩放。
+- **原位翻译浮层**（仅浮层或截屏源窗口在前台时生效）：`Tab` 切换原文/译文、`C` 复制全部译文、拖拽空白处无激活移动、`Esc` 或 `×` 关闭。
+- **查词卡片**（仅卡片或源窗口在前台时生效）：`C` 复制、`S` 收藏（单词）、`P` 发音、`→` / `Enter` 展开、`←` 收起、`↑` / `↓` 或滚轮滚动、拖拽空白处无激活移动、`Esc` 或 `×` 关闭。
+- **快捷查词框**：`Enter` 查询、`Shift+Enter` 强制整句、`Esc` 或点击外部关闭（提交或 `Esc` 会归还原前台窗口焦点）。
+- **复习与词库窗口**（托盘菜单 **今日复习 / 词库**）：`Space` / `Enter` 显示答案、`1` 重来 / `2` 模糊 / `3` 认识、`P` 发音、`Ctrl+Z` 撤销、`Esc` 关闭；词库标签内支持方向键浏览与 `Enter` 发音。
 
-- **冲突校验**：两个主键不能相同，且快捷查词键不能与自动派生的强制原位翻译键冲突。
-- **原子生效**：应用时先试注册两个主键，任一失败则整体回滚并提示错误码，原快捷键保持生效；仅强制原位翻译键被占用时提示警告，其余键正常生效。
+## 系统兼容性与依赖
 
-## 功能说明
+- **操作系统**：Windows 10 / Windows 11（64 位）。
+- **运行库**：.NET Framework 4.8.1（Windows 11 22H2 及以上已内置；Windows 10 22H2 默认仅自带 4.8，首次运行如提示缺少需安装 .NET Framework 4.8.1）。
+- **本地 OCR**：依赖 Windows 自带 OCR 语言包。程序优先选用已安装的 `en-US` 与 `zh-Hans-CN`，并回退到系统其余已安装识别语言。
+- **多屏与高 DPI**：声明 `PerMonitorV2`，支持不同缩放比例的多显示器跨屏拖动与自适应重排。
+- **截图软件可见性**：查词卡片与原位翻译浮层均不做截图排除，PixPin 等第三方截图工具可直接截取翻译结果；仅框选遮罩窗口启用 `WDA_EXCLUDEFROMCAPTURE`，避免截入自身遮罩。
 
-### 原位翻译浮层（`Alt+Z` / `Shift+Alt+Z`）
+## 隐私与数据处理说明
 
-截屏翻译的默认结果形态（`Alt+Z` 仅框选单个英文单词时除外）：
+ScreenDict **不是完全离线翻译软件**，本地与联网边界明确如下：
 
-- 在原选区位置重绘截图，并将识别出的同栏文本段落直接替换为中文译文。
-- 工具条优先贴在截图外侧（上方优先，其次下方，空间不足时叠入图内）：支持 `原文 / 译文` 切换（`Tab`）与复制全部译文（`C`）。
-- 按住空白处可无激活拖拽移动位置；按 `Esc` 或点击 `×` 显式关闭。
-- 快捷键仅在浮层自身或截屏源窗口位于前台时生效，不会拦截其他软件的按键。
+- **本机完成 OCR，不上传截图**：屏幕截图仅在本机内存交由 Windows 原生 OCR 识别为文本，不会上传图片。
+- **联网发送的内容**：仅将识别后的文本、快捷输入的文本以及需要播放发音的单词（含复习时播放的单词）发往有道非官方网页接口（`dict.youdao.com` / `fanyi.youdao.com`）；其中整句翻译请求会携带有道标识 Cookie（`outfoxSearchUserId`）。
+- **译文目标语言差异**：原位截屏翻译固定请求译为简体中文（`to=zh-CHS`）；`Alt+Q` 快捷查词框的整句翻译不指定目标语，由有道接口默认规则决定。
+- **本地数据与缓存**：
+  - 配置、词库、24 小时查词缓存与日志保存在 `%APPDATA%\screendict\`（详见 [数据目录与配置说明](docs/configuration.md)）。
+  - 单词发音 MP3 缓存在 `%TEMP%\screendict\`。
+- **无额外服务端**：无账号、无云同步、无遥测统计、无自建服务端、无自动更新。有道为非官方网页接口，若遇限流或接口变更会给出中文提示，网络异常时默认可回退 24 小时本地缓存。
 
-### 快捷查词框（`Alt+Q`）
+## 常见问题（FAQ）
 
-- 出现在鼠标所在显示器水平居中、约 28% 高度处的轻量输入框，跟随该屏 DPI 缩放。
-- `Enter` 执行常规查词/翻译；`Shift+Enter` 强制整句翻译。
-- 提交或按 `Esc` 取消后均会恢复原前台窗口焦点；点击框外自动关闭。
+**1. ScreenDict 可以离线使用吗？**
+OCR 文字识别完全在本机运行，但查词、整句翻译与在线发音需要联网访问有道接口。已查过的词/句会在本地缓存 24 小时，网络异常时可回退缓存；已下载过的单词发音也会缓存在本机临时目录。
 
-### 查词卡片
+**2. 提示「系统 OCR 不可用」怎么办？**
+说明系统缺少对应的 Windows OCR 语言包。请打开 Windows **设置 → 时间和语言 → 语言和区域**，添加「英语（美国）」或对应语言并勾选安装基本输入/OCR 组件后重试。
 
-- 无焦点非模态浮层（`WS_EX_NOACTIVATE`），点击外部或切换窗口不会自动消失，需点击右上角 `×` 或按 `Esc` 关闭。
-- 按住卡片空白处可无激活拖拽，同一次查询内保持位置，跨屏拖动自动按目标屏幕 DPI 重排。
-- 快捷键（仅源窗口或卡片在前台时生效）：`C` 复制、`S` 收藏（单词）、`P` 发音、`→`/`Enter` 展开、`←` 收起、`↑`/`↓` 或滚轮滚动、`Esc` 关闭。
+**3. 按 `Alt+Q` 或 `Alt+Z` 没反应，或提示快捷键被占用（错误码 1409）？**
+说明该组合键已被其他常驻软件（例如输入法、显卡/厂商控制中心等）全局注册。右键托盘图标打开 **快捷键设置…** 更换为其他组合键即可。
 
-### 截图可见性
+**4. 为什么首次运行会有 Windows SmartScreen 拦截提示？**
+当前个人构建未进行付费代码签名。确认来自本仓库官方 Releases 且 SHA-256 校验一致后，点击「更多信息」→「仍要运行」即可。
 
-- 查词卡片与原位翻译浮层均不做截图排除，PixPin 等第三方截图工具可正常截取翻译结果。
-- 仅框选遮罩窗口启用 `WDA_EXCLUDEFROMCAPTURE`，避免自身截屏时将遮罩截入画面。
-
-### 复习与词库
-
-托盘菜单点击 **今日复习 / 词库** 打开窗口（即使今日待复习为 0 也可直接进入词库标签）：
-
-- **复习流程**：`Space`/`Enter` 显示答案，`1 重来` / `2 模糊` / `3 认识` 评分，`P` 发音，`Esc` 关闭。
-- **本轮回炉**：选择 `1 重来` 会立即记录遗忘并插入本轮队列（隔 2 张后重考，不足 2 张排至队尾），同一词条本轮只计一次每日额度。
-- **间隔预览**：评分按钮直接显示本次选择后的下次复习间隔（如「3天后」「2个月后」）。
-- **多步撤销**：`Ctrl+Z` 或点击「撤销」可连续回滚评分、队列位置与每日计数（删除词条会清空撤销栈）。
-- **自动发音**：顶部「自动发音: 开/关」一键切换，并持久化到 `settings.json`。
-- **词库管理**：支持按单词、释义或上下文搜索，方向键浏览、`Enter` 发音，详情面板支持发音与确认删除。
-
-## 数据目录与配置
-
-所有用户数据默认保存在 `%APPDATA%\screendict\`（可通过托盘菜单 **打开数据目录** 访问，或启动时用 `--data-dir <路径>` 指定）：
-
-| 文件 | 说明 |
-|---|---|
-| `settings.json` | 快捷键、每日额度、发音与缓存开关等设置（`version: 1`） |
-| `vocab.json` | 本地单词本与 SM-2 复习进度（原子写入，损坏时不覆盖原文件并以只读模式运行） |
-| `lookup-cache.json` | 24 小时本地查词/翻译缓存（可在托盘菜单切换「允许使用缓存结果」） |
-| `timing.jsonl` | 性能耗时日志 |
-| `crash.log` | 未捕获异常日志（超过 200 KB 自动停止追加） |
-
-### `settings.json` 字段说明
-
-| 键 | 默认值 | 说明 |
-|---|---|---|
-| `hotkeyModifiers` | `1` | 截屏翻译修饰键掩码：`1` Alt、`2` Ctrl、`4` Shift、`8` Win（可按位或） |
-| `hotkeyVk` | `90` | 截屏翻译虚拟键码（`90` = `Z`） |
-| `quickHotkeyModifiers` | `1` | 快捷查词框修饰键掩码 |
-| `quickHotkeyVk` | `81` | 快捷查词框虚拟键码（`81` = `Q`） |
-| `reviewAutoAudio` | `true` | 复习切卡时自动发音 |
-| `dailyNewLimit` | `100` | 每日新词复习上限 |
-| `dailyReviewLimit` | `100` | 每日旧词复习上限 |
-| `usAudio` | `true` | 发音偏好（`true` 美音 / `false` 英音） |
-| `allowStaleCache` | `true` | 网络异常时允许回退 24 小时本地缓存 |
-| `outfoxSearchUserId` | `""` | 可选的有道请求标识字段 |
-
-缺失或为 `null` 的字段按默认值处理，显式 `false` 会保留。
-
-## 隐私与边界
-
-- 仅框选识别后的文本（或快捷查词输入的文本）会发送至有道接口获取词典释义、翻译与发音；其余配置、词库与缓存全部保存在本机。
-- 不提供账号系统、云同步、自建服务端或自动更新；有道为非官方网页接口，如遇限流或变更会给出中文提示。
+**5. 收藏的单词存在哪里，怎么备份或迁移？**
+保存在 `%APPDATA%\screendict\vocab.json`。在托盘菜单点击 **打开数据目录** 即可找到并备份该文件；也可以通过 `--data-dir <路径>` 参数指定自定义数据目录。
 
 ## 从源码构建与测试
 
-项目不使用 NuGet 或 MSBuild，直接通过 Roslyn `csc.exe` + .NET Framework 4.8.1 + Windows SDK `Windows.winmd` 编译。
-
-### 构建产物
+项目不使用 NuGet 或 MSBuild，直接调用 Roslyn `csc.exe` + .NET Framework 4.8.1 + Windows SDK `Windows.winmd` 编译，产物强制输出到仓库外部目录：
 
 ```powershell
-# 编译主程序（默认输出到 %TEMP%\screendict-build\ScreenDict.exe）
+# 编译主程序 -> %TEMP%\screendict-build\ScreenDict.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Target App
 
-# 编译离线测试工具 Bench.exe
+# 编译并运行离线回归测试 -> %TEMP%\screendict-build\Bench.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Target Bench
-```
-
-> `build.ps1` 强制将构建产物输出到仓库外部目录（可通过 `-OutDir` 指定其他外部路径）。
-
-### 运行离线回归测试
-
-```powershell
 & "$env:TEMP\screendict-build\Bench.exe" offline
 ```
 
-### 目录结构
+更多配置字段、源码目录职责、发版与校验说明请参阅：
+- [数据目录与配置说明 (`docs/configuration.md`)](docs/configuration.md)
+- [源码构建、测试与发布指南 (`docs/development.md`)](docs/development.md)
 
-- `src/Core`：领域模型、文本规则、同栏分段、SM-2 调度、原子存储与查词协调器（零 UI/网络/OCR 依赖）
-- `src/Capture`：多屏物理像素截屏
-- `src/Ocr`：Windows 原生 OCR 封装与坐标回映射
-- `src/Net`：WinHTTP 传输与有道词典/翻译/发音接口
-- `src/UI`：选区遮罩、无焦点查词卡片、原位翻译浮层、快捷查词框与复习窗口
-- `src/App`：托盘入口、全局热键管理、音频播放与模块装配
-- `tools/Bench`：离线单测、本地加密夹具、流水线与桌面端到端验收工具
+## 许可证
+
+本仓库当前**尚未提供开源许可证（无 `LICENSE` 文件）**。在仓库正式添加许可证前，项目源码与相关资源的版权均归作者保留。
