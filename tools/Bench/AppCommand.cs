@@ -619,12 +619,13 @@ namespace ScreenDict.Bench
             var savedText = "";
             var backupKnown = false;
             var backupWasEmpty = false;
+            // The clipboard is only touched by the sentinel write below; ownedClipboardSeq is the
+            // sequence number that write (or the overlay's C copy) left behind.
+            var clipboardMutated = false;
+            var ownedClipboardSeq = 0u;
             var routeChecked = false;
             try
             {
-                // An unreadable clipboard stays untouched: RestoreClipboard only clears a
-                // clipboard whose empty state was actually observed.
-                backupKnown = TryBackupClipboard(out savedData, out savedText, out backupWasEmpty);
                 using (var image = SyntheticSamples.Render(truth))
                 // Non-topmost source: the topmost overlay must stay above it when either is raised.
                 using (var window = new ForegroundSample(image, new Point(180, 180), false))
@@ -772,6 +773,9 @@ namespace ScreenDict.Bench
 
                         copyFocus = Native.GetForegroundWindow() == foreground;
                         copyVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) != IntPtr.Zero;
+                        // Backup immediately before the write, so a long screenshot/OCR phase
+                        // cannot make the restore put back a stale clipboard.
+                        backupKnown = TryBackupClipboard(out savedData, out savedText, out backupWasEmpty);
                         if (!backupKnown)
                         {
                             result.Skip(keysId, "clipboard could not be backed up; refusing to overwrite it for the C copy check");
@@ -781,12 +785,21 @@ namespace ScreenDict.Bench
                             var sentinel = "screendict-bench-clipboard-" + Guid.NewGuid().ToString("N");
                             // A refused sentinel write would leave the caller's own text in place,
                             // so the C check fails instead of reading that as a successful copy.
+                            clipboardMutated = true;
                             sentinelReady = TrySetClipboardText(sentinel) && ReadClipboardText() == sentinel;
                             if (sentinelReady)
                             {
+                                ownedClipboardSeq = GetClipboardSequenceNumber();
+                                var writeSeq = ownedClipboardSeq;
                                 InputSim.Key(0x43); // C: copy all translations
-                                copied = WaitClipboardText(sentinel, 2000);
-                                copyOk = copied != null && copied.Length > 0;
+                                // WaitClipboardText advances ownedClipboardSeq when the overlay's
+                                // own copy lands, so the finally block still recognises it as ours.
+                                copied = WaitClipboardText(sentinel, 2000, ref ownedClipboardSeq);
+                                // Never log the clipboard text itself: the length and the flags below
+                                // are enough to diagnose a missing copy.
+                                copyOk = copied != null && copied.Length > 0 && copied != sentinel &&
+                                         ownedClipboardSeq != writeSeq &&
+                                         !string.Equals(copied.Trim(), truth.Trim(), StringComparison.OrdinalIgnoreCase);
                                 copyLength = copyOk ? copied.Length : 0;
                             }
 
@@ -819,7 +832,10 @@ namespace ScreenDict.Bench
             {
                 // A thrown check must not leave a manual overlay on screen for the next workflow step.
                 CloseCards(driver.ProcessId);
-                RestoreClipboard(backupKnown, backupWasEmpty, savedData, savedText);
+                // Restore only our own sentinel: a skipped C test, a failed write, or a clipboard
+                // another app changed in the meantime must be left exactly as it is.
+                if (clipboardMutated && GetClipboardSequenceNumber() == ownedClipboardSeq)
+                    RestoreClipboard(backupKnown, backupWasEmpty, savedData, savedText);
             }
         }
 
@@ -1311,32 +1327,49 @@ namespace ScreenDict.Bench
         private const int MaxToolbarWidth = 640;
 
         /// <summary>
-        /// In-place check: the overlay is the cropped selection plus at most one toolbar strip,
-        /// its image band flush with the selection's top or bottom edge and left aligned.
+        /// In-place check: the overlay covers the cropped selection plus at most one toolbar strip,
+        /// its image band flush with the selection's top or bottom edge. A narrow capture may push
+        /// the toolbar past one side edge, so horizontal alignment is not required to be the left one.
         /// </summary>
         private static bool OverlayCovers(Rectangle overlay, Rectangle selection)
         {
+            if (overlay.Left > selection.Left + OverlayAlignTolerance) return false;
+            if (overlay.Right < selection.Right - OverlayAlignTolerance) return false;
+            if (overlay.Top > selection.Top + OverlayAlignTolerance) return false;
+            if (overlay.Bottom < selection.Bottom - OverlayAlignTolerance) return false;
+
             var extraWidth = overlay.Width - selection.Width;
             var extraHeight = overlay.Height - selection.Height;
-            if (extraWidth < -1 || extraHeight < -1) return false;
             // Only the toolbar may inflate the crop: a 34 logical px strip, DPI scaled, plus
             // the 3 px the drag rectangle is shrunk by.
             if (extraWidth > MaxToolbarWidth || extraHeight > MaxToolbarHeight) return false;
-            if (Math.Abs(overlay.Left - selection.Left) > OverlayAlignTolerance) return false;
 
             var topAligned = Math.Abs(overlay.Top - selection.Top) <= OverlayAlignTolerance;
             var bottomAligned = Math.Abs(overlay.Bottom - selection.Bottom) <= OverlayAlignTolerance;
-            return topAligned || bottomAligned;
+            if (!topAligned && !bottomAligned) return false;
+
+            var leftAligned = Math.Abs(overlay.Left - selection.Left) <= OverlayAlignTolerance;
+            var rightAligned = Math.Abs(overlay.Right - selection.Right) <= OverlayAlignTolerance;
+            // A toolbar wider than the selection clamps to the overlay edge instead of the
+            // selection edge; the image itself stays pinned at selection.Left.
+            var toolbarClamped = overlay.Left >= selection.Left - MaxToolbarWidth &&
+                                 overlay.Right <= selection.Right + MaxToolbarWidth;
+            return leftAligned || rightAligned || toolbarClamped;
         }
 
-        /// <summary>Top of the cropped image inside the overlay: toolbar above it, below it, or floating inside.</summary>
+        /// <summary>
+        /// Top-left of the cropped image inside the overlay: the toolbar may sit above it, below it,
+        /// or float inside, and a narrow capture can leave the image offset to the right.
+        /// </summary>
         private static Point OverlayImageOffset(Rectangle overlay, Rectangle selection)
         {
             var extraHeight = overlay.Height - selection.Height;
-            if (extraHeight <= OverlayAlignTolerance) return Point.Empty;
-            return Math.Abs(overlay.Top - selection.Top) <= OverlayAlignTolerance
-                ? Point.Empty
-                : new Point(0, extraHeight);
+            var offsetX = Math.Max(0, Math.Min(Math.Max(0, overlay.Width - selection.Width), selection.Left - overlay.Left));
+            // A toolbar strip above the image pushes it down; top alignment or a floating
+            // toolbar leaves it at the overlay's top edge.
+            var toolbarAbove = extraHeight > OverlayAlignTolerance &&
+                               Math.Abs(overlay.Top - selection.Top) > OverlayAlignTolerance;
+            return new Point(offsetX, toolbarAbove ? extraHeight : 0);
         }
 
         /// <summary>
@@ -1345,9 +1378,9 @@ namespace ScreenDict.Bench
         /// </summary>
         private static Rectangle ImageBand(Rectangle overlay, Rectangle selection, Point imageOffset)
         {
-            var width = Math.Max(1, Math.Min(selection.Width, overlay.Width));
+            var width = Math.Max(1, Math.Min(selection.Width, Math.Max(0, overlay.Width - imageOffset.X)));
             var height = Math.Max(1, Math.Min(selection.Height, Math.Max(0, overlay.Height - imageOffset.Y)));
-            return new Rectangle(overlay.Left, overlay.Top + imageOffset.Y, width, height);
+            return new Rectangle(overlay.Left + imageOffset.X, overlay.Top + imageOffset.Y, width, height);
         }
 
         private static bool WaitScreenHash(Rectangle rect, long expected, int timeoutMs)
@@ -1408,6 +1441,10 @@ namespace ScreenDict.Bench
         [DllImport("user32.dll")]
         private static extern uint CountClipboardFormats();
 
+        /// <summary>Changes whenever the clipboard content or owner changes; 0 when unavailable.</summary>
+        [DllImport("user32.dll")]
+        private static extern uint GetClipboardSequenceNumber();
+
         [DllImport("user32.dll")]
         private static extern bool CloseClipboard();
 
@@ -1458,14 +1495,21 @@ namespace ScreenDict.Bench
             catch (Exception) { return false; }
         }
 
-        /// <summary>Waits for the overlay's C key to replace the sentinel; null means it never did.</summary>
-        private static string WaitClipboardText(string previous, int timeoutMs)
+        /// <summary>
+        /// Waits for the overlay's C key to replace the sentinel; null means it never did. ownedSeq
+        /// advances to the sequence number of the observed copy, so the restore knows it is ours.
+        /// </summary>
+        private static string WaitClipboardText(string previous, int timeoutMs, ref uint ownedSeq)
         {
             var watch = Stopwatch.StartNew();
             while (watch.ElapsedMilliseconds < timeoutMs)
             {
                 var text = ReadClipboardText();
-                if (text.Length > 0 && text != previous) return text;
+                if (text.Length > 0 && text != previous)
+                {
+                    ownedSeq = GetClipboardSequenceNumber();
+                    return text;
+                }
                 Thread.Sleep(50);
             }
             return null;

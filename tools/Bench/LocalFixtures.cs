@@ -315,6 +315,70 @@ namespace ScreenDict.Bench
                     return null;
                 });
 
+                Case(result, prefix + "/webtranslate_zero_slots_ok", delegate
+                {
+                    // code=0 with a zero-length translateResult is a valid empty batch, not a
+                    // poisoned key: the paragraph path keeps it without burning a refresh, the
+                    // block coordinator falls back to serial per-block calls, and the plain
+                    // single-string path still treats the same payload as a poisoned key.
+                    var posts = 0;
+                    var plainEmpty = false;
+                    var inputs = new List<string>();
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        posts++;
+                        var input = FormInput(FixtureServer.ReadBody(ctx));
+                        inputs.Add(input);
+                        string json;
+                        if (plainEmpty || input.IndexOf('\n') >= 0)
+                        {
+                            json = "{\"code\":0,\"translateResult\":[]}";
+                        }
+                        else
+                        {
+                            // Serial fallback call: one slot for this single block.
+                            json = FixturePayloads.TranslationSlotsJson(new[] { Pair(input, "\u8bd1:" + input) });
+                        }
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, AesKeyText, AesIvText));
+                    };
+                    var provider = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+
+                    var paragraphs = Sync(provider.TranslateToChineseParagraphsAsync("A\nB", CancellationToken.None));
+                    if (paragraphs.Error != ErrorCode.None) return "paragraph error=" + paragraphs.Error;
+                    if (paragraphs.Source != "webtranslate") return "paragraph source=" + paragraphs.Source;
+                    if (paragraphs.Value == null) return "paragraph value=null (expected an empty array)";
+                    if (paragraphs.Value.Length != 0) return "paragraph slots=" + paragraphs.Value.Length;
+                    if (posts != 1) return "paragraph posts=" + posts + " (expected no key refresh)";
+
+                    // An empty batch cannot align, so the coordinator must serialise per block.
+                    var coordinator = new LookupCoordinator(
+                        new YoudaoWordProvider(transport, server.BaseUrl), provider, 8);
+                    var blocks = Sync(coordinator.TranslateBlocksAsync(
+                        new[] { "A one", "B two" }, CancellationToken.None));
+                    if (blocks.Error != ErrorCode.None) return "blocks error=" + blocks.Error;
+                    if (blocks.Value == null || blocks.Value.Length != 2)
+                        return "blocks=" + (blocks.Value == null ? "null" : blocks.Value.Length.ToString());
+                    if (blocks.Value[0] != "\u8bd1:A one" || blocks.Value[1] != "\u8bd1:B two")
+                        return "blocks value=" + string.Join("|", blocks.Value);
+                    if (inputs.Count != 4 || inputs[0] != "A\nB" || inputs[1] != "A one\nB two" ||
+                        inputs[2] != "A one" || inputs[3] != "B two")
+                        return "posts=" + string.Join("|", inputs.ToArray());
+
+                    // The plain path has no slots to keep: the same payload poisons the key.
+                    plainEmpty = true;
+                    var plain = Sync(provider.TranslateAsync("hello there", CancellationToken.None));
+                    if (plain.Error != ErrorCode.KeyPoisoned)
+                        return "plain error=" + plain.Error + " after " + posts + " posts";
+                    if (posts != 6) return "plain posts=" + posts + " (expected one refresh, then KeyPoisoned)";
+                    return null;
+                });
+
                 Case(result, prefix + "/audio_cache_hit", delegate
                 {
                     server.Handler = delegate(System.Net.HttpListenerContext ctx)
@@ -476,6 +540,17 @@ namespace ScreenDict.Bench
         private static TextPair Pair(string text, string meaning)
         {
             return new TextPair { Text = text, Meaning = meaning };
+        }
+
+        /// <summary>Unescaped i= value of a webtranslate POST body: the text being translated.</summary>
+        private static string FormInput(string body)
+        {
+            var start = body.IndexOf("i=", StringComparison.Ordinal);
+            if (start < 0) return "";
+            start += 2;
+            var end = body.IndexOf('&', start);
+            if (end < 0) end = body.Length;
+            return Uri.UnescapeDataString(body.Substring(start, end - start));
         }
 
         private static void Case(BenchResult result, string id, Func<string> body)
