@@ -536,13 +536,33 @@ namespace ScreenDict.Bench
                     }
                     else
                     {
+                        // Manual non-modal contract: neither an outside click nor a foreground
+                        // switch hides the card; only Esc on the bound source window or the
+                        // close button does.
                         var point = PickOutsidePoint(window.ScreenRect, popup.Value);
                         InputSim.ClickAt(point.X, point.Y);
+                        var clickKept = WaitPopupStillVisible(driver.ProcessId, 600);
+                        var focusKept = Native.GetForegroundWindow() == foreground;
+
+                        bool switchFocus, switchKept;
+                        using (var other = new ForegroundSample(image, new Point(8, 8)))
+                        {
+                            other.ShowAndActivate();
+                            switchFocus = WindowProbe.IsForeground(other.Handle);
+                            switchKept = WaitPopupStillVisible(driver.ProcessId, 600);
+                        }
+
+                        window.ShowAndActivate();
+                        var sourceBack = WindowProbe.IsForeground(window.Handle);
+                        InputSim.Escape();
                         var closed = WaitPopupClosed(driver.ProcessId, 1500);
-                        var kept = Native.GetForegroundWindow() == foreground;
-                        result.Check(closed && kept, "workflow/outside_click",
-                            "click at (" + point.X + "," + point.Y + ") closed the popup and kept focus",
-                            "closed=" + closed + " focusKept=" + kept);
+                        result.Check(clickKept && focusKept && switchFocus && switchKept && sourceBack && closed,
+                            "workflow/outside_click",
+                            "outside click at (" + point.X + "," + point.Y + ") and foreground switch kept the popup; " +
+                            "Esc on the source window closed it",
+                            "outsideVisible=" + clickKept + " focusKept=" + focusKept +
+                            " switchFocus=" + switchFocus + " switchVisible=" + switchKept +
+                            " sourceForeground=" + sourceBack + " escClosed=" + closed);
                     }
                     InputSim.Escape();
                     Thread.Sleep(300);
@@ -875,6 +895,18 @@ namespace ScreenDict.Bench
             foreach (var point in candidates)
                 if (sample.Contains(point) && !popup.Contains(point)) return point;
             return new Point(sample.Left + sample.Width / 2, sample.Bottom - 5);
+        }
+
+        /// <summary>True while the popup stays visible for the whole grace window (no light dismiss).</summary>
+        private static bool WaitPopupStillVisible(uint processId, int windowMs)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < windowMs)
+            {
+                if (!WindowProbe.FindVisible(processId, PopupTitle).HasValue) return false;
+                Thread.Sleep(50);
+            }
+            return true;
         }
 
         private static bool WaitPopupClosed(uint processId, int timeoutMs)
