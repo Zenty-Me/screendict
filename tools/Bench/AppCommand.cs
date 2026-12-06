@@ -946,22 +946,42 @@ namespace ScreenDict.Bench
                         HeightOrZero(singleHeight) + " foreground=" + WindowProbe.IsForeground(launcher));
 
                     // The second character crosses the threshold: the card must land in this window.
+                    var fromLine = driver.CountTimingLines();
                     InputSim.PostText(input, "andle");
                     var grew = WaitCardGrowth(launcher, hintHeight, 8000);
+                    // WaitTimingAfter only returns once FirstResultPainted fired, so a record proves the
+                    // card settled; offline runs settle on the error card, which paints the same way.
+                    Dictionary<string, object> record;
+                    var settled = driver.WaitTimingAfter(fromLine, out record, 8000);
+                    var recordChars = record == null ? -1 : (int)Num(record, "chars");
+                    var recordOk = record == null ? "<missing>" : Str(record, "ok");
+                    var recordText = record == null ? "<missing>" : Str(record, "text");
                     var query = WindowProbe.TextOf(input);
-                    var inline = grew &&
+                    var inline = grew && settled &&
                                  WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher &&
                                  WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
+                    // A repeat Alt+Q on the open card must keep the same window, query and foreground.
+                    InputSim.HotkeyAltQ();
+                    var sameWindow = WindowProbe.WaitVisibleHandle(driver.ProcessId, PopupTitle, 3000) == launcher;
+                    var repeatForeground = WindowProbe.WaitForeground(launcher, 1500);
+                    var repeatSingle = WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
+                    var repeatQuery = WindowProbe.TextOf(input);
                     // Enter re-runs the same lookup in place instead of closing the launcher.
                     InputSim.Enter();
                     WindowProbe.PumpSleep(1500);
                     var keptAfterEnter = WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher &&
                                          WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
                     result.Check(inline && keptAfterEnter &&
-                                 string.Equals(query, "candle", StringComparison.OrdinalIgnoreCase),
+                                 string.Equals(query, "candle", StringComparison.OrdinalIgnoreCase) &&
+                                 recordChars == 6 && string.IsNullOrEmpty(recordText) &&
+                                 sameWindow && repeatSingle && repeatForeground &&
+                                 string.Equals(repeatQuery, "candle", StringComparison.OrdinalIgnoreCase),
                         "workflow/quick_inline",
-                        "the typed card rendered in the launcher window and Enter kept it there",
-                        "grew=" + grew + " query='" + query + "' inline=" + inline + " afterEnter=" +
+                        "the typed card settled in the launcher window, a repeat Alt+Q kept it, and Enter kept it there",
+                        "grew=" + grew + " settled=" + settled + " ok=" + recordOk + " chars=" +
+                        recordChars + " text='" + recordText + "' query='" + query + "' inline=" + inline +
+                        " sameWindow=" + sameWindow + " repeatSingle=" + repeatSingle + " repeatForeground=" +
+                        repeatForeground + " repeatQuery='" + repeatQuery + "' afterEnter=" +
                         keptAfterEnter + " titles=" + WindowProbe.TitlesText(driver.ProcessId));
 
                     // Esc is the explicit close: hide the launcher and hand the foreground back.
@@ -973,6 +993,9 @@ namespace ScreenDict.Bench
                         "hid=" + hid + " restored=" + restored + " foreground=" +
                         WindowProbe.ForegroundInfo());
 
+                    // Let Win32 focus and hotkey state settle before the bench asks for a reopen.
+                    WindowProbe.PumpSleep(150);
+
                     // A single CJK character is a whole query, so it must start the lookup alone.
                     string reopenProblem;
                     launcher = OpenQuickLauncher(driver, source, out reopenProblem);
@@ -982,7 +1005,9 @@ namespace ScreenDict.Bench
                     {
                         var reason = reopenProblem ??
                                      "launcher did not reopen with an input box after Esc";
-                        result.Skip("workflow/quick_cjk", reason);
+                        // Only a bench foreground failure is SKIP; a real reopen failure is the app's.
+                        if (reopenProblem != null) result.Skip("workflow/quick_cjk", reason);
+                        else result.Fail("workflow/quick_cjk", reason);
                         result.Skip("workflow/quick_light_dismiss", reason);
                         return;
                     }
