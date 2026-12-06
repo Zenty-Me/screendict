@@ -90,6 +90,10 @@ namespace ScreenDict.App
         private bool _reviewOpenPending;
         private bool _ocrUnavailableNotified;
         private bool _shuttingDown;
+        private bool _readyReached;
+        // UI work that arrived before the first Idle is announced, replayed once at WarmUp entrance.
+        // Touched from the UI thread only: hotkey WndProc, tray events and the posted review request.
+        private readonly Queue<Action> _preReadyActions = new Queue<Action>();
         private int _lookupGen;
 
         private FileLookupCache _lookupCache;
@@ -186,6 +190,9 @@ namespace ScreenDict.App
                 catch (Exception) { }
             }
 
+            // Announced ready: entrypoints that can also fire from the constructor now run directly.
+            _readyReached = true;
+
             if (_vocabReadOnly) ShowBalloon("词库文件已损坏，原文件已保留；本次以只读模式运行。");
             if (_settingsReadOnly) ShowBalloon("设置文件已损坏，已改用默认设置；原文件已保留。");
 
@@ -201,6 +208,7 @@ namespace ScreenDict.App
         private void WarmUp()
         {
             if (_shuttingDown) return;
+            DrainPreReadyActions();
             try
             {
                 EnsureSelectionForm();
@@ -217,10 +225,26 @@ namespace ScreenDict.App
             });
         }
 
+        /// <summary>
+        /// Replays the requests held while starting, in arrival order. Each one leaves the queue
+        /// before it runs, so it executes at most once, and one failure cannot drop the others.
+        /// </summary>
+        private void DrainPreReadyActions()
+        {
+            while (_preReadyActions.Count > 0)
+            {
+                Action action = _preReadyActions.Dequeue();
+                try { action(); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+            }
+        }
+
         public void Shutdown()
         {
             if (_shuttingDown) return;
             _shuttingDown = true;
+            // Exiting before WarmUp: requests that never ran are discarded, not executed on the way out.
+            _preReadyActions.Clear();
             _lookupGen++;
             try { _shutdownSignal.Set(); }
             catch (Exception) { }
@@ -853,6 +877,12 @@ namespace ScreenDict.App
         private void OnHotkeyPressed(int id)
         {
             if (_shuttingDown) return;
+            if (!_readyReached)
+            {
+                // Hotkeys are registered in the constructor: hold the request for the WarmUp replay.
+                _preReadyActions.Enqueue(delegate { OnHotkeyPressed(id); });
+                return;
+            }
             switch (id)
             {
                 case HotkeyWindow.LogicalQuick:
@@ -2066,6 +2096,12 @@ namespace ScreenDict.App
         private void ShowReview()
         {
             if (_shuttingDown) return;
+            if (!_readyReached)
+            {
+                // Tray double-click and the review watch thread can fire before the first Idle.
+                _preReadyActions.Enqueue(ShowReview);
+                return;
+            }
             if (_reviewOpenPending) return;
 
             ReviewForm form = _review;
