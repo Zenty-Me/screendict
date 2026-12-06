@@ -121,8 +121,19 @@ namespace ScreenDict.UI.Popup
         }
 
         public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
-            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr), bool isStale = false,
-            bool wordFallback = false)
+            string sourceBadge = "", IntPtr sourceWindow = default(IntPtr))
+        {
+            ShowSentence(originalText, translatedText, anchorPhysicalRect, sourceBadge, sourceWindow, false);
+        }
+
+        public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
+            string sourceBadge, IntPtr sourceWindow, bool isStale)
+        {
+            ShowSentence(originalText, translatedText, anchorPhysicalRect, sourceBadge, sourceWindow, isStale, false);
+        }
+
+        public void ShowSentence(string originalText, string translatedText, Rectangle anchorPhysicalRect,
+            string sourceBadge, IntPtr sourceWindow, bool isStale, bool wordFallback)
         {
             _card.Reset(_lookupGeneration);
             _card.SetSentence(originalText, translatedText, sourceBadge, isStale, wordFallback);

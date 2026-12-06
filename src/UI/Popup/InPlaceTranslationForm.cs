@@ -1236,8 +1236,10 @@ namespace ScreenDict.UI.Popup
             // The captured strips no longer describe where the toolbar now sits.
             _hasEnvLuminance = false;
             _envLuminance = default(ToolbarLuminance);
-            UpdateToolbarBorderColor();
-            Invalidate();
+
+            // The drag may have crossed a monitor edge, so pick the placement again for the
+            // new position before repainting; Relayout also refreshes the border colour.
+            Relayout(Visible, true);
         }
 
         // ----- dpi -----

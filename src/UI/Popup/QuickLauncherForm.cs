@@ -95,12 +95,15 @@ namespace ScreenDict.UI.Popup
                 Font font = Font;
                 if (size.Width < 3 || size.Height < 3 || font == null || IsDisposed) return;
 
-                TextRenderer.DrawText(Graphics.FromHwnd(Handle), Placeholder, font,
-                    new Rectangle(1, 0, size.Width - 2, size.Height), PlaceholderColor,
-                    Color.Transparent,
-                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
-                    TextFormatFlags.NoPrefix);
+                using (Graphics g = Graphics.FromHwnd(Handle))
+                {
+                    TextRenderer.DrawText(g, Placeholder, font,
+                        new Rectangle(1, 0, size.Width - 2, size.Height), PlaceholderColor,
+                        Color.Transparent,
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                        TextFormatFlags.NoPrefix);
+                }
             }
         }
 
