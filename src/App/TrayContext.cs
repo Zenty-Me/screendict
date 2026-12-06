@@ -76,6 +76,9 @@ namespace ScreenDict.App
         // Source window sampled when the launcher opened; QuickLauncherForm keeps its own copy.
         private IntPtr _quickSourceWindow;
         private bool _startupTogglePending;
+        // Monotonic per-toggle versions: a superseded click may neither apply nor revert its menu box.
+        private int _staleCacheToggleVersion;
+        private int _usAudioToggleVersion;
 
         private bool _replacingSelection;
         private bool _mainHotkeyRegistered;
@@ -386,26 +389,91 @@ namespace ScreenDict.App
             if (_quickItem != null) _quickItem.Text = "快捷查词 (" + quick.Format() + ")";
         }
 
-        /// <summary>Tray toggle for the stale fallback: persists at once, applies to the next lookup.</summary>
+        /// <summary>
+        /// Tray toggle for the stale fallback: applies to the next lookup. The live flag and the
+        /// checkmark move only once the write committed, so memory never drifts from settings.json.
+        /// </summary>
         private void ApplyStaleCacheSetting()
         {
             if (_staleItem == null) return;
             bool enabled = _staleItem.Checked;
-            _settings.AllowStaleCache = enabled;
-            LookupCoordinator coordinator = _coordinator;
-            if (coordinator != null) coordinator.AllowStaleCache = enabled;
-            if (_settingsReadOnly) return;
-            PostSettingsMutation(delegate(AppSettings candidate) { candidate.AllowStaleCache = enabled; }, null);
+            if (_settingsReadOnly)
+            {
+                _staleItem.Checked = _settings.AllowStaleCache;
+                ShowBalloon("设置文件为只读，缓存偏好未保存。");
+                return;
+            }
+
+            int version = ++_staleCacheToggleVersion;
+            PostSettingsMutation(
+                delegate(AppSettings candidate) { candidate.AllowStaleCache = enabled; },
+                null,
+                delegate(Exception failure)
+                {
+                    // Read on the storage thread: the last snapshot that actually reached disk.
+                    PostStaleCacheToggleReceipt(version, _committedSettings.AllowStaleCache, failure);
+                });
         }
 
-        /// <summary>Tray toggle for the pronunciation accent: applies to the next playback.</summary>
+        /// <summary>
+        /// Tray toggle for the pronunciation accent: applies to the next playback. Same receipt
+        /// rule as the stale-cache toggle.
+        /// </summary>
         private void ApplyUsAudioSetting()
         {
             if (_usAudioItem == null) return;
             bool enabled = _usAudioItem.Checked;
-            _settings.UsAudio = enabled;
-            if (_settingsReadOnly) return;
-            PostSettingsMutation(delegate(AppSettings candidate) { candidate.UsAudio = enabled; }, null);
+            if (_settingsReadOnly)
+            {
+                _usAudioItem.Checked = _settings.UsAudio;
+                ShowBalloon("设置文件为只读，发音偏好未保存。");
+                return;
+            }
+
+            int version = ++_usAudioToggleVersion;
+            PostSettingsMutation(
+                delegate(AppSettings candidate) { candidate.UsAudio = enabled; },
+                null,
+                delegate(Exception failure)
+                {
+                    PostUsAudioToggleReceipt(version, _committedSettings.UsAudio, failure);
+                });
+        }
+
+        // Receipts arrive on the storage thread; the checkmark and the live flag move on the UI
+        // thread, and only for the latest click: a superseded toggle is silently dropped.
+        // <paramref name="committed"/> is the value on disk, so a failed save reverts instead of
+        // leaving the menu and the live setting ahead of settings.json.
+        private void PostStaleCacheToggleReceipt(int version, bool committed, Exception failure)
+        {
+            try
+            {
+                _hotkey.Post(delegate
+                {
+                    if (_shuttingDown || version != _staleCacheToggleVersion) return;
+                    _settings.AllowStaleCache = committed;
+                    LookupCoordinator coordinator = _coordinator;
+                    if (coordinator != null) coordinator.AllowStaleCache = committed;
+                    if (_staleItem != null) _staleItem.Checked = committed;
+                    if (failure != null) ShowBalloon("缓存设置保存失败：" + failure.Message + "；已恢复原设置。");
+                });
+            }
+            catch (Exception) { }
+        }
+
+        private void PostUsAudioToggleReceipt(int version, bool committed, Exception failure)
+        {
+            try
+            {
+                _hotkey.Post(delegate
+                {
+                    if (_shuttingDown || version != _usAudioToggleVersion) return;
+                    _settings.UsAudio = committed;
+                    if (_usAudioItem != null) _usAudioItem.Checked = committed;
+                    if (failure != null) ShowBalloon("发音偏好设置保存失败：" + failure.Message + "；已恢复原设置。");
+                });
+            }
+            catch (Exception) { }
         }
 
         // ---------------------------------------------------------------- settings + startup
@@ -561,8 +629,10 @@ namespace ScreenDict.App
                             message = "开机自启设置保存失败：" + ex.Message + (restored ? "；已恢复原启动项。" : "；且未能恢复原启动项。");
                         }
                     }
-                    // Windows can veto an enable through StartupApproved: the box follows reality.
-                    bool enabled = registration.IsEnabledInRegistry(expected) && approval != StartupApproval.Disabled;
+                    // Windows can veto an enable through StartupApproved: the box follows reality,
+                    // and an unreadable marker leaves it at the last known value.
+                    bool? enabled = registration.IsEnabledInRegistry(expected);
+                    if (approval == StartupApproval.Disabled) enabled = false;
                     FinishStartupToggle(enabled, persisted, message);
                     return;
                 }
@@ -620,7 +690,8 @@ namespace ScreenDict.App
 
         /// <summary>
         /// Paints the outcome on the UI thread. The checkmark mirrors the registry; null means the
-        /// registry could not be read back, so the last known state is kept instead of guessing.
+        /// registry could not be read back, so the last known state is kept instead of guessing and
+        /// the user is told to check Windows, unless a specific failure was already reported.
         /// The live setting is only touched when the file write itself committed.
         /// </summary>
         private void FinishStartupToggle(bool? enabled, bool persisted, string message)
@@ -637,6 +708,8 @@ namespace ScreenDict.App
                         if (_startupItem != null) _startupItem.Checked = enabled.Value;
                     }
                     if (message != null) ShowBalloon(message);
+                    else if (enabled == null)
+                        ShowBalloon("无法确认 Windows 启动项批准状态，请在 Windows 设置 → 应用 → 启动中核对。");
                 });
             }
             catch (Exception) { _startupTogglePending = false; }

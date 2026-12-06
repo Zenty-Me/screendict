@@ -60,12 +60,14 @@ namespace ScreenDict.App
         }
 
         /// <summary>
-        /// True when Windows currently has an enabled startup entry, whatever its command text.
-        /// Used to read back the registry after a write that may have failed.
+        /// True when Windows currently has an enabled startup entry, whatever its command text;
+        /// null when the approval marker cannot be read, so the caller does not guess. Used to
+        /// read back the registry after a write that may have failed.
         /// </summary>
-        internal bool IsEnabledInRegistry(string expectedCommand)
+        internal bool? IsEnabledInRegistry(string expectedCommand)
         {
             var action = Check(true, expectedCommand);
+            if (action == StartupAction.ReportUnknown) return null;
             return action == StartupAction.Keep || action == StartupAction.RepairCommand;
         }
 
@@ -77,15 +79,7 @@ namespace ScreenDict.App
         {
             using (var key = _currentUser.OpenSubKey(RunKeyPath, false))
             {
-                if (key == null) return new StartupRunSnapshot(false, RegistryValueKind.Unknown, null);
-
-                object missing = new object();
-                object raw = key.GetValue(
-                    ValueName, missing, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                if (ReferenceEquals(raw, missing))
-                    return new StartupRunSnapshot(false, RegistryValueKind.Unknown, null);
-
-                return new StartupRunSnapshot(true, key.GetValueKind(ValueName), raw);
+                return ReadRunSnapshot(key);
             }
         }
 
@@ -164,18 +158,25 @@ namespace ScreenDict.App
                 requested, observed.Exists, CommandOf(observed), expectedCommand, ReadApproval());
             if (action != StartupAction.RepairCommand) return action;
 
-            // Re-read right before the write: the entry must not reappear after the user removed
-            // it, nor be rewritten after its approval state moved.
-            StartupRunSnapshot current = TryReadRunSnapshot();
-            StartupAction fresh = StartupPolicy.Reconcile(
-                requested, current.Exists, CommandOf(current), expectedCommand, ReadApproval());
-            if (fresh != StartupAction.RepairCommand ||
-                current.ValueKind != observed.ValueKind ||
-                !object.Equals(current.RawValue, observed.RawValue))
-                return fresh;
+            // Re-read and rewrite through one writable handle: the entry must not reappear after
+            // the user removed it, nor be rewritten after its approval state or value moved.
+            // The key is opened, never created, so a deleted Run key stays deleted.
+            using (var key = _currentUser.OpenSubKey(RunKeyPath, true))
+            {
+                if (key == null)
+                    return StartupPolicy.Reconcile(requested, false, null, expectedCommand, ReadApproval());
 
-            WriteCommand(expectedCommand);
-            return StartupAction.Keep;
+                StartupRunSnapshot current = ReadRunSnapshot(key);
+                StartupAction fresh = StartupPolicy.Reconcile(
+                    requested, current.Exists, CommandOf(current), expectedCommand, ReadApproval());
+                if (fresh != StartupAction.RepairCommand ||
+                    current.ValueKind != observed.ValueKind ||
+                    !RawValuesEqual(current.RawValue, observed.RawValue))
+                    return fresh;
+
+                key.SetValue(ValueName, expectedCommand, RegistryValueKind.String);
+                return StartupAction.Keep;
+            }
         }
 
         internal void WriteCommand(string expectedCommand)
@@ -208,10 +209,65 @@ namespace ScreenDict.App
             using (var key = _currentUser.OpenSubKey(ApprovalKeyPath, false))
             {
                 if (key == null) return StartupApproval.Unspecified;
+
+                object missing = new object();
                 object raw = key.GetValue(
-                    ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    ValueName, missing, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (ReferenceEquals(raw, missing)) return StartupApproval.Unspecified;
+                // Anything but REG_BINARY is not a marker this code can interpret.
+                if (key.GetValueKind(ValueName) != RegistryValueKind.Binary)
+                    return StartupApproval.Unknown;
                 return StartupPolicy.ParseApproval(raw);
             }
+        }
+
+        // Reads the Run value through an already-open key; a caller holding it writable must not
+        // lose the handle between the check and the write.
+        private static StartupRunSnapshot ReadRunSnapshot(RegistryKey key)
+        {
+            if (key == null) return new StartupRunSnapshot(false, RegistryValueKind.Unknown, null);
+
+            object missing = new object();
+            object raw = key.GetValue(
+                ValueName, missing, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (ReferenceEquals(raw, missing))
+                return new StartupRunSnapshot(false, RegistryValueKind.Unknown, null);
+
+            return new StartupRunSnapshot(true, key.GetValueKind(ValueName), raw);
+        }
+
+        // Value comparison for raw registry data: arrays compare by content, scalars by value.
+        // Reference equality would report every REG_BINARY / REG_MULTI_SZ read as a change.
+        private static bool RawValuesEqual(object a, object b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+
+            var bytesA = a as byte[];
+            var bytesB = b as byte[];
+            if (bytesA != null || bytesB != null)
+            {
+                if (bytesA == null || bytesB == null || bytesA.Length != bytesB.Length) return false;
+                for (var i = 0; i < bytesA.Length; i++)
+                {
+                    if (bytesA[i] != bytesB[i]) return false;
+                }
+                return true;
+            }
+
+            var stringsA = a as string[];
+            var stringsB = b as string[];
+            if (stringsA != null || stringsB != null)
+            {
+                if (stringsA == null || stringsB == null || stringsA.Length != stringsB.Length) return false;
+                for (var i = 0; i < stringsA.Length; i++)
+                {
+                    if (!string.Equals(stringsA[i], stringsB[i], StringComparison.Ordinal)) return false;
+                }
+                return true;
+            }
+
+            return object.Equals(a, b);
         }
 
         private void ReadRunValue(out bool exists, out string command)
