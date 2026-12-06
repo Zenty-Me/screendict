@@ -63,6 +63,9 @@ namespace ScreenDict.UI.Selection
 
         private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
+        private const int MONITOR_DEFAULTTONEAREST = 2;
+        private const int MDT_EFFECTIVE_DPI = 0;
+
         private const int WH_KEYBOARD_LL = 13;
         private const int VK_SHIFT = 0x10;
         private const int VK_LSHIFT = 0xA0;
@@ -71,12 +74,24 @@ namespace ScreenDict.UI.Selection
 
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
-        private readonly Pen _borderPen = new Pen(Color.FromArgb(0x3B, 0x82, 0xF6), 2f);
-        private readonly SolidBrush _dimBrush = new SolidBrush(Color.FromArgb(102, 0, 0, 0));
-        private readonly SolidBrush _capsuleBrush = new SolidBrush(Color.FromArgb(220, 17, 24, 39));
-        private readonly SolidBrush _capsuleTextBrush = new SolidBrush(Color.White);
+        // Chinese UI copy kept escaped so the source stays ASCII regardless of the compiler code page.
+        private const string HintText = "\u62D6\u52A8\u6846\u9009\u533A\u57DF \u00B7 Esc \u53D6\u6D88";
 
-        private readonly Font _capsuleFont;
+        // Frame and pill palette: Apple blue accent, near-black translucent pill, white type.
+        private readonly SolidBrush _dimBrush = new SolidBrush(Color.FromArgb(102, 0, 0, 0));
+        private readonly SolidBrush _borderBrush = new SolidBrush(Color.FromArgb(255, 0, 122, 255));
+        private readonly SolidBrush _borderOuterBrush = new SolidBrush(Color.FromArgb(112, 0, 0, 0));
+        private readonly SolidBrush _borderInnerBrush = new SolidBrush(Color.FromArgb(84, 255, 255, 255));
+        private readonly SolidBrush _pillBrush = new SolidBrush(Color.FromArgb(0xD9, 0x1D, 0x1D, 0x1F));
+        private readonly SolidBrush _pillTextBrush = new SolidBrush(Color.White);
+        private readonly Pen _pillHairlinePen = new Pen(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF), 1f);
+        private readonly StringFormat _pillTextFormat;
+
+        private Font _capsuleFont;
+        private Font _hintFont;
+        private int _pillDpi;
+        private IntPtr _hintMonitor;
+
         private readonly Timer _clickTimer;
 
         private Bitmap _frozenFrame;
@@ -109,7 +124,12 @@ namespace ScreenDict.UI.Selection
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
 
-            _capsuleFont = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
+            _pillTextFormat = new StringFormat(StringFormat.GenericTypographic);
+            _pillTextFormat.Alignment = StringAlignment.Center;
+            _pillTextFormat.LineAlignment = StringAlignment.Center;
+            _pillTextFormat.FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.NoClip |
+                                          StringFormatFlags.FitBlackBox;
+
             _clickTimer = new Timer();
             _clickTimer.Tick += OnClickTimerTick;
         }
@@ -153,6 +173,7 @@ namespace ScreenDict.UI.Selection
             _swallowNextButtonUp = false;
             _escapeDown = false;
             _active = true;
+            _hintMonitor = MonitorFromCursor();
 
             Bounds = virtualBounds;
             Show();
@@ -239,7 +260,17 @@ namespace ScreenDict.UI.Selection
 
             g.FillRectangle(_dimBrush, client);
 
-            if (!_dragging) return;
+            if (!_active) return;
+
+            // Both the dimension pill and the hint use the DPI of the monitor under the cursor.
+            MonitorMetrics monitor = CursorMonitor();
+            EnsurePillFonts(monitor.Dpi);
+
+            if (!_dragging)
+            {
+                DrawHintPill(g, monitor);
+                return;
+            }
 
             Rectangle local = LocalSelection();
             if (local.Width <= 0 || local.Height <= 0) return;
@@ -251,8 +282,8 @@ namespace ScreenDict.UI.Selection
                 g.DrawImage(frame, visible, visible.X, visible.Y, visible.Width, visible.Height, GraphicsUnit.Pixel);
             }
 
-            g.DrawRectangle(_borderPen, local.X - 1, local.Y - 1, local.Width + 1, local.Height + 1);
-            DrawSizeCapsule(g, local);
+            DrawSelectionFrame(g, local, monitor.Dpi);
+            DrawDimensionCapsule(g, local, monitor);
         }
 
         protected override void WndProc(ref Message m)
@@ -282,7 +313,11 @@ namespace ScreenDict.UI.Selection
                     return;
 
                 case WM_MOUSEMOVE:
-                    if (_active && _dragging) UpdateDrag();
+                    if (_active)
+                    {
+                        if (_dragging) UpdateDrag();
+                        else UpdateHintMonitor();
+                    }
                     return;
 
                 case WM_LBUTTONUP:
@@ -314,11 +349,16 @@ namespace ScreenDict.UI.Selection
                 _clickTimer.Stop();
                 _clickTimer.Tick -= OnClickTimerTick;
                 _clickTimer.Dispose();
-                _capsuleFont.Dispose();
+                if (_capsuleFont != null) _capsuleFont.Dispose();
+                if (_hintFont != null) _hintFont.Dispose();
+                _pillTextFormat.Dispose();
+                _pillHairlinePen.Dispose();
+                _pillTextBrush.Dispose();
+                _pillBrush.Dispose();
+                _borderInnerBrush.Dispose();
+                _borderOuterBrush.Dispose();
+                _borderBrush.Dispose();
                 _dimBrush.Dispose();
-                _capsuleBrush.Dispose();
-                _capsuleTextBrush.Dispose();
-                _borderPen.Dispose();
             }
 
             _frozenFrame = null;
@@ -504,35 +544,225 @@ namespace ScreenDict.UI.Selection
             return (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
         }
 
-        private void DrawSizeCapsule(Graphics g, Rectangle local)
+        private void DrawSelectionFrame(Graphics g, Rectangle local, int dpi)
         {
-            string text = local.Width.ToString() + " \u00D7 " + local.Height.ToString();
-            if (_initialForceSentence || IsShiftDown()) text += "  [\u53E5\u8BD1]";
+            double scale = dpi / 96.0;
+            // The hairlines stay one physical pixel at every DPI; only the accent band thickens.
+            int hair = 1;
+            int band = Math.Max(2, (int)Math.Round(2.0 * scale, MidpointRounding.AwayFromZero));
 
-            SizeF measured = g.MeasureString(text, _capsuleFont);
-            const int padX = 8;
-            const int padY = 3;
-            int capsuleWidth = (int)Math.Ceiling(measured.Width) + padX * 2;
-            int capsuleHeight = (int)Math.Ceiling(measured.Height) + padY * 2;
+            SmoothingMode smoothing = g.SmoothingMode;
+            PixelOffsetMode offset = g.PixelOffsetMode;
+            g.SmoothingMode = SmoothingMode.None;
+            g.PixelOffsetMode = PixelOffsetMode.None;
 
-            int x = local.X;
-            int y = local.Y - capsuleHeight - 6;
-            if (y < 0) y = local.Y + 6;
-            if (x + capsuleWidth > ClientSize.Width) x = ClientSize.Width - capsuleWidth;
-            if (x < 0) x = 0;
-            if (y + capsuleHeight > ClientSize.Height) y = ClientSize.Height - capsuleHeight;
-            if (y < 0) y = 0;
+            // Dark outer hairline and light inner hairline bracket the accent band so the frame
+            // separates from both bright and dark surroundings without losing any selected pixel.
+            FillRing(g, _borderOuterBrush, Rectangle.Inflate(local, band + hair, band + hair), hair);
+            FillRing(g, _borderBrush, Rectangle.Inflate(local, band, band), band);
 
-            Rectangle capsule = new Rectangle(x, y, capsuleWidth, capsuleHeight);
-            SmoothingMode previous = g.SmoothingMode;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (GraphicsPath path = CreateRoundedRect(capsule, 4))
+            if (local.Width > hair * 2 && local.Height > hair * 2)
+                FillRing(g, _borderInnerBrush, local, hair);
+
+            g.SmoothingMode = smoothing;
+            g.PixelOffsetMode = offset;
+        }
+
+        private static void FillRing(Graphics g, Brush brush, Rectangle outer, int thickness)
+        {
+            if (outer.Width <= 0 || outer.Height <= 0 || thickness <= 0) return;
+
+            int band = Math.Min(thickness, Math.Min(outer.Width, outer.Height) / 2);
+            if (band <= 0)
             {
-                g.FillPath(_capsuleBrush, path);
+                g.FillRectangle(brush, outer);
+                return;
             }
-            g.SmoothingMode = previous;
 
-            g.DrawString(text, _capsuleFont, _capsuleTextBrush, capsule.X + padX, capsule.Y + padY);
+            g.FillRectangle(brush, outer.X, outer.Y, outer.Width, band);
+            g.FillRectangle(brush, outer.X, outer.Bottom - band, outer.Width, band);
+            g.FillRectangle(brush, outer.X, outer.Y + band, band, outer.Height - band * 2);
+            g.FillRectangle(brush, outer.Right - band, outer.Y + band, band, outer.Height - band * 2);
+        }
+
+        private void DrawDimensionCapsule(Graphics g, Rectangle local, MonitorMetrics monitor)
+        {
+            int dpi = monitor.Dpi;
+            string text = local.Width.ToString() + " \u00D7 " + local.Height.ToString();
+            if (_initialForceSentence || IsShiftDown()) text += "  \u00B7  \u53E5\u8BD1";
+
+            Size size = MeasurePill(g, text, _capsuleFont, dpi);
+            Rectangle limits = ToLocal(monitor.Bounds);
+            limits = Rectangle.Intersect(limits, ClientRectangle);
+            if (limits.Width <= 0 || limits.Height <= 0) limits = ClientRectangle;
+
+            int gap = Px(8, dpi);
+            int margin = Px(6, dpi);
+            int x = local.X;
+            int y = local.Y - size.Height - gap;
+            if (y < limits.Top + margin) y = local.Bottom + gap;
+
+            DrawPill(g, ClampPill(new Rectangle(x, y, size.Width, size.Height), limits, margin), text,
+                _capsuleFont);
+        }
+
+        private void DrawHintPill(Graphics g, MonitorMetrics monitor)
+        {
+            int dpi = monitor.Dpi;
+            string text = HintText;
+
+            Size size = MeasurePill(g, text, _hintFont, dpi);
+            Rectangle limits = ToLocal(monitor.WorkArea);
+            limits = Rectangle.Intersect(limits, ClientRectangle);
+            if (limits.Width <= 0 || limits.Height <= 0) limits = ClientRectangle;
+
+            int margin = Px(6, dpi);
+            int x = limits.Left + (limits.Width - size.Width) / 2;
+            int y = limits.Top + Px(24, dpi);
+
+            DrawPill(g, ClampPill(new Rectangle(x, y, size.Width, size.Height), limits, margin), text,
+                _hintFont);
+        }
+
+        private Size MeasurePill(Graphics g, string text, Font font, int dpi)
+        {
+            SizeF measured = g.MeasureString(text, font, PointF.Empty, _pillTextFormat);
+            int padX = Px(10, dpi);
+            int padY = Px(4, dpi);
+            return new Size((int)Math.Ceiling(measured.Width) + padX * 2,
+                (int)Math.Ceiling(measured.Height) + padY * 2);
+        }
+
+        private void DrawPill(Graphics g, Rectangle bounds, string text, Font font)
+        {
+            int radius = Math.Max(1, bounds.Height / 2);
+            _pillHairlinePen.Width = 1f;
+
+            SmoothingMode smoothing = g.SmoothingMode;
+            PixelOffsetMode offset = g.PixelOffsetMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            using (GraphicsPath path = CreateRoundedRect(bounds, radius))
+            {
+                g.FillPath(_pillBrush, path);
+                g.DrawPath(_pillHairlinePen, path);
+            }
+            g.SmoothingMode = smoothing;
+            g.PixelOffsetMode = offset;
+
+            g.DrawString(text, font, _pillTextBrush, bounds, _pillTextFormat);
+        }
+
+        private static Rectangle ClampPill(Rectangle pill, Rectangle limits, int margin)
+        {
+            int minX = limits.Left + margin;
+            int maxX = limits.Right - margin - pill.Width;
+            int minY = limits.Top + margin;
+            int maxY = limits.Bottom - margin - pill.Height;
+
+            pill.X = maxX < minX ? minX : Math.Max(minX, Math.Min(pill.X, maxX));
+            pill.Y = maxY < minY ? minY : Math.Max(minY, Math.Min(pill.Y, maxY));
+            return pill;
+        }
+
+        private void EnsurePillFonts(int dpi)
+        {
+            if (_capsuleFont != null && _pillDpi == dpi) return;
+
+            // Pixel units keep the raster exactly at physical size on mixed-DPI desktops.
+            int capsulePx = Math.Max(9, (int)Math.Ceiling(12.5 * dpi / 96.0));
+            int hintPx = Math.Max(9, (int)Math.Ceiling(13.5 * dpi / 96.0));
+
+            Font capsule = new Font("Segoe UI", capsulePx, FontStyle.Regular, GraphicsUnit.Pixel);
+            Font hint = new Font("Microsoft YaHei UI", hintPx, FontStyle.Regular, GraphicsUnit.Pixel);
+
+            if (_capsuleFont != null) _capsuleFont.Dispose();
+            if (_hintFont != null) _hintFont.Dispose();
+            _capsuleFont = capsule;
+            _hintFont = hint;
+            _pillDpi = dpi;
+        }
+
+        private Rectangle ToLocal(Rectangle physical)
+        {
+            return new Rectangle(physical.X - _virtualBounds.X, physical.Y - _virtualBounds.Y,
+                physical.Width, physical.Height);
+        }
+
+        private static int Px(int dip, int dpi)
+        {
+            return (int)Math.Round(dip * dpi / 96.0, MidpointRounding.AwayFromZero);
+        }
+
+        private MonitorMetrics CursorMonitor()
+        {
+            Point point;
+            if (!GetCursorPosition(out point)) return FallbackMonitor();
+            return QueryMonitor(point);
+        }
+
+        private MonitorMetrics FallbackMonitor()
+        {
+            return new MonitorMetrics { Bounds = _virtualBounds, WorkArea = _virtualBounds, Dpi = 96 };
+        }
+
+        private MonitorMetrics QueryMonitor(Point physical)
+        {
+            MonitorMetrics metrics = FallbackMonitor();
+
+            try
+            {
+                POINT point;
+                point.X = physical.X;
+                point.Y = physical.Y;
+                IntPtr monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+                if (monitor == IntPtr.Zero) return metrics;
+
+                metrics.Handle = monitor;
+                MONITORINFO info = new MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (GetMonitorInfo(monitor, ref info))
+                {
+                    metrics.Bounds = Rectangle.FromLTRB(info.rcMonitor.Left, info.rcMonitor.Top,
+                        info.rcMonitor.Right, info.rcMonitor.Bottom);
+                    metrics.WorkArea = Rectangle.FromLTRB(info.rcWork.Left, info.rcWork.Top,
+                        info.rcWork.Right, info.rcWork.Bottom);
+                }
+
+                // Shcore keeps the 96 DPI fallback on systems older than Windows 8.1.
+                uint dpiX;
+                uint dpiY;
+                if (GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out dpiX, out dpiY) == 0 &&
+                    dpiX >= 48 && dpiX <= 960)
+                {
+                    metrics.Dpi = (int)dpiX;
+                }
+            }
+            catch (Exception)
+            {
+                // Any missing monitor API must never break the overlay; keep the fallback metrics.
+            }
+
+            return metrics;
+        }
+
+        private void UpdateHintMonitor()
+        {
+            IntPtr monitor = MonitorFromCursor();
+            if (monitor == _hintMonitor) return;
+            _hintMonitor = monitor;
+            Invalidate();
+        }
+
+        private static IntPtr MonitorFromCursor()
+        {
+            Point point;
+            if (!GetCursorPosition(out point)) return IntPtr.Zero;
+
+            POINT native;
+            native.X = point.X;
+            native.Y = point.Y;
+            return MonitorFromPoint(native, MONITOR_DEFAULTTONEAREST);
         }
 
         private static GraphicsPath CreateRoundedRect(Rectangle bounds, int radius)
@@ -653,6 +883,32 @@ namespace ScreenDict.UI.Selection
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public int dwFlags;
+        }
+
+        private struct MonitorMetrics
+        {
+            public IntPtr Handle;
+            public Rectangle Bounds;
+            public Rectangle WorkArea;
+            public int Dpi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct KBDLLHOOKSTRUCT
         {
             public int vkCode;
@@ -689,5 +945,14 @@ namespace ScreenDict.UI.Selection
 
         [DllImport("user32.dll")]
         private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(POINT pt, int flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
     }
 }
