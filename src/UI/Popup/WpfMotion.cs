@@ -39,6 +39,16 @@ namespace ScreenDict.UI.Popup
             DependencyProperty.RegisterAttached("ScrollRetry", typeof(bool), typeof(WpfMotion),
                 new FrameworkPropertyMetadata(false));
 
+        private static readonly DependencyProperty ScrollAnimatingProperty =
+            DependencyProperty.RegisterAttached("ScrollAnimating", typeof(bool), typeof(WpfMotion),
+                new FrameworkPropertyMetadata(false));
+
+        // The clock driving ScrollOffsetProperty. Detaching it (cancel or a newer scroll) leaves
+        // it running, so its Completed handler must know it no longer owns the offset.
+        private static readonly DependencyProperty ScrollClockProperty =
+            DependencyProperty.RegisterAttached("ScrollClock", typeof(AnimationClock), typeof(WpfMotion),
+                new FrameworkPropertyMetadata(null));
+
         internal static bool AnimationsEnabled
         {
             get { return SystemParameters.ClientAreaAnimation; }
@@ -159,12 +169,41 @@ namespace ScreenDict.UI.Popup
             AnimationClock clock = scroll.CreateClock();
             clock.Completed += delegate
             {
+                // A cancel or a newer scroll already detached this clock; committing its stale
+                // target here would jump the viewer away from where the user put it.
+                if (!object.ReferenceEquals(viewer.GetValue(ScrollClockProperty), clock)) return;
                 // Move the base value first so dropping the held animation changes nothing.
                 viewer.SetValue(ScrollOffsetProperty, target);
                 viewer.BeginAnimation(ScrollOffsetProperty, null);
                 viewer.ScrollToVerticalOffset(target);
+                viewer.SetValue(ScrollClockProperty, null);
+                viewer.SetValue(ScrollAnimatingProperty, false);
             };
             viewer.ApplyAnimationClock(ScrollOffsetProperty, clock);
+            viewer.SetValue(ScrollClockProperty, clock);
+            viewer.SetValue(ScrollAnimatingProperty, true);
+        }
+
+        /// <summary>True while the eased scroll clock is driving the viewer.</summary>
+        internal static bool IsScrollAnimating(ScrollViewer viewer)
+        {
+            return viewer != null && (bool)viewer.GetValue(ScrollAnimatingProperty);
+        }
+
+        /// <summary>
+        /// Stops a running scroll where it currently is. The pending target is dropped rather
+        /// than committed, so the user's own page or thumb move is not undone afterwards.
+        /// </summary>
+        internal static void CancelScroll(ScrollViewer viewer)
+        {
+            if (viewer == null || !(bool)viewer.GetValue(ScrollAnimatingProperty)) return;
+
+            double current = viewer.VerticalOffset;
+            viewer.SetValue(ScrollOffsetProperty, current);
+            viewer.BeginAnimation(ScrollOffsetProperty, null);
+            viewer.SetValue(ScrollTargetProperty, double.NaN);
+            viewer.SetValue(ScrollClockProperty, null);
+            viewer.SetValue(ScrollAnimatingProperty, false);
         }
 
         private static void OnScrollOffsetChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -185,6 +224,8 @@ namespace ScreenDict.UI.Popup
                 viewer.ScrollToVerticalOffset(pending);
             }
             viewer.BeginAnimation(ScrollOffsetProperty, null);
+            viewer.SetValue(ScrollClockProperty, null);
+            viewer.SetValue(ScrollAnimatingProperty, false);
         }
 
         private static void HookScroll(ScrollViewer viewer)
@@ -195,6 +236,15 @@ namespace ScreenDict.UI.Popup
             viewer.Unloaded += delegate
             {
                 viewer.BeginAnimation(ScrollOffsetProperty, null);
+                viewer.SetValue(ScrollClockProperty, null);
+                viewer.SetValue(ScrollAnimatingProperty, false);
+            };
+
+            // A scrollbar press (track page or thumb drag) takes over from the wheel animation
+            // right where it is; paging to the wheel's pending target would visibly jump.
+            viewer.PreviewMouseLeftButtonDown += delegate
+            {
+                CancelScroll(viewer);
             };
 
             // User input wins: commit the pending target, then let the viewer scroll normally.

@@ -181,6 +181,9 @@ namespace ScreenDict.UI.Popup
 
             double scale = _scale <= 0d ? 1d : _scale;
             double max = Math.Max(0d, _scroller.ScrollableHeight);
+            // Scrollbar paging and thumb drags move the viewer without touching the target; re-seed
+            // from the real offset so the next step is relative to what the user sees.
+            if (!WpfMotion.IsScrollAnimating(_scroller)) _scrollTarget = _scroller.VerticalOffset;
             double target = _scrollTarget + deltaPx / scale;
             if (target < 0d) target = 0d;
             if (target > max) target = max;
@@ -486,6 +489,20 @@ namespace ScreenDict.UI.Popup
                 Content = _body
             };
             scroller.Resources.Add(typeof(ScrollBar), ScrollBarStyle());
+            // The passive scrollbar owns the offset once the user pages or drags; the wheel target
+            // has to follow it or the next notch would jump back to a stale offset.
+            scroller.PreviewMouseLeftButtonDown += delegate
+            {
+                WpfMotion.CancelScroll(scroller);
+                _scrollTarget = scroller.VerticalOffset;
+            };
+            scroller.ScrollChanged += delegate(object sender, ScrollChangedEventArgs e)
+            {
+                // An extent-only change is the rebuild whose restore ApplyScroll is about to run,
+                // and a running animation already owns the target until it lands.
+                if (e.VerticalChange == 0d || WpfMotion.IsScrollAnimating(scroller)) return;
+                _scrollTarget = scroller.VerticalOffset;
+            };
             return scroller;
         }
 
