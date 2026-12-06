@@ -43,6 +43,12 @@ namespace ScreenDict.UI.Popup
 
         void CancelPendingPaint();
 
+        /// <summary>
+        /// Drops the card visuals and stops its animations. The next measure rebuilds them, so a
+        /// hidden card leaves no spinner clock running and cannot reuse a stopped loading tree.
+        /// </summary>
+        void ClearVisual();
+
         void ApplyCorners(IntPtr hwnd);
 
         event Action<CardHit> ActionRequested;
@@ -286,6 +292,11 @@ namespace ScreenDict.UI.Popup
         public void CancelPendingPaint()
         {
             _card.CancelPendingPaint();
+        }
+
+        public void ClearVisual()
+        {
+            _card.ClearVisual();
         }
 
         public void ApplyCorners(IntPtr hwnd)

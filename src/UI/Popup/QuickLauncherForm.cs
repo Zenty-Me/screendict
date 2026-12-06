@@ -216,6 +216,7 @@ namespace ScreenDict.UI.Popup
             StopStatusTimer();
             _closing = true;
             Hide();
+            if (_view != null) _view.ClearVisual();
         }
 
         /// <summary>
@@ -533,7 +534,12 @@ namespace ScreenDict.UI.Popup
         {
             bool wasVisible = _cardVisible;
             _cardVisible = false;
-            if (_view != null) _view.CardVisible = false;
+            if (_view != null)
+            {
+                _view.CardVisible = false;
+                // Stop the spinner and drop its tree: the card is hidden, nothing may keep animating.
+                _view.ClearVisual();
+            }
             _card.Reset(0);
             StopStatusTimer();
 
@@ -736,6 +742,8 @@ namespace ScreenDict.UI.Popup
             _debounce.Stop();
             StopStatusTimer();
             Hide();
+            // A hidden launcher must not leave the card's spinner clock running.
+            if (_view != null) _view.ClearVisual();
             if (restoreForeground) RestoreSourceForeground(_sourceWindow);
 
             Action handler = Cancelled;
@@ -771,7 +779,7 @@ namespace ScreenDict.UI.Popup
             if (_view != null)
             {
                 _view.CardVisible = false;
-                _view.CancelPendingPaint();
+                _view.ClearVisual();
             }
             _card.Reset(0);
             Cursor = Cursors.Default;

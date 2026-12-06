@@ -917,7 +917,19 @@ namespace ScreenDict.UI.Popup
             UninstallHooks(_swallowingEsc);
             EndDrag();
             bool wasVisible = Visible;
-            if (_view != null) _view.CancelPendingPaint();
+            if (_view != null)
+            {
+                if (_card.IsLoading)
+                {
+                    // A hidden loading card: drop its stopped spinner tree so the next identical
+                    // ShowLoading rebuilds a running spinner instead of reusing the frozen one.
+                    _view.ClearVisual();
+                }
+                else
+                {
+                    _view.CancelPendingPaint();
+                }
+            }
             if (IsHandleCreated) Hide();
             if (wasVisible && userInitiated) RaiseDismissed();
         }

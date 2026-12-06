@@ -13,6 +13,12 @@ namespace ScreenDict.App
         [STAThread]
         private static int Main(string[] args)
         {
+            // .NET Framework 4.8 quirk: without the opt-in, a WPF island (ElementHost /
+            // HwndSource) keeps the DPI it was first created at instead of rescaling when the
+            // window moves to a monitor with a different DPI. Set it before any UI exists.
+            // mscorlib only; this must not load a presentation assembly.
+            AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
+
             AppOptions options = AppOptions.Parse(args);
 
             Application.EnableVisualStyles();

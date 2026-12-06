@@ -229,7 +229,11 @@ namespace ScreenDict.UI.Popup
             if (mode == LookupCardMode.None) return;
 
             string key = BuildContentKey();
-            if (_surface != null && string.Equals(key, _contentKey, StringComparison.Ordinal))
+            // A loading tree whose spinner was stopped (hide / cancel) must not be reused: the
+            // identical key would hand back a frozen spinner instead of a running one.
+            bool staleLoading = mode == LookupCardMode.Loading && _spinner == null;
+            if (!staleLoading && _surface != null &&
+                string.Equals(key, _contentKey, StringComparison.Ordinal))
             {
                 UpdateChrome();
                 return;
