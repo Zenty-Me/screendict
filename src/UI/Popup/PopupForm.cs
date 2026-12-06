@@ -1,8 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ScreenDict.Core;
@@ -27,7 +26,12 @@ namespace ScreenDict.UI.Popup
         private int _clientWidth = 400;
         private int _totalHeight;
         private bool _probe;
-        private bool _pendingFirstPaint;
+
+        // The WPF card is created on first show and is referenced only through a plain adapter:
+        // constructing the form must not load any WPF assembly.
+        private Control _wpfHost;
+        private IPopupCardView _view;
+        private int _reportedGeneration = -1;
 
         private int _lookupGeneration;
         private bool _userDragged;
@@ -209,7 +213,7 @@ namespace ScreenDict.UI.Popup
                 return;
             }
             _card.SetSavedState(saved);
-            Invalidate();
+            SyncChrome();
         }
 
         public void SetStatusMessage(string message)
@@ -221,7 +225,7 @@ namespace ScreenDict.UI.Popup
             }
             if (_statusTimer != null) _statusTimer.Stop();
             _card.SetStatusMessage(message);
-            Invalidate();
+            SyncChrome();
         }
 
         /// <summary>Short-lived feedback (copy result) that fades back to the shortcut hints.</summary>
@@ -236,14 +240,26 @@ namespace ScreenDict.UI.Popup
             }
             _statusTimer.Stop();
             _statusTimer.Start();
-            Invalidate();
+            SyncChrome();
         }
 
         private void OnStatusTimeout(object sender, EventArgs e)
         {
             _statusTimer.Stop();
             _card.SetStatusMessage("");
-            Invalidate();
+            SyncChrome();
+        }
+
+        /// <summary>
+        /// Pushes saved state / footer text into the WPF tree without re-arming the paint report:
+        /// a status change must not steal the first-paint timing of the result being shown.
+        /// </summary>
+        private void SyncChrome()
+        {
+            if (_view == null || !Visible) return;
+            EnsureWorkArea();
+            Reflow();
+            PlaceWindow(true);
         }
 
         /// <summary>Hides the popup without raising Dismissed (used by the app itself).</summary>
@@ -258,7 +274,7 @@ namespace ScreenDict.UI.Popup
         /// </summary>
         public void BeginLookup(int generation, Rectangle anchorPhysical, IntPtr sourceWindow)
         {
-            EndDrag(true);
+            EndDrag();
             _lookupGeneration = generation;
             _anchor = anchorPhysical;
             _sourceForeground = sourceWindow == Handle ? IntPtr.Zero : sourceWindow;
@@ -288,7 +304,7 @@ namespace ScreenDict.UI.Popup
         private void ShowInternal(Rectangle anchor, IntPtr sourceWindow)
         {
             StopEscSwallow(false);
-            EndDrag(true);
+            EndDrag();
 
             _anchor = anchor;
             if (_anchor.Width <= 0 && _anchor.Height <= 0)
@@ -296,10 +312,6 @@ namespace ScreenDict.UI.Popup
                 PopupNative.POINT cursor;
                 if (PopupNative.GetCursorPos(out cursor)) _anchor = new Rectangle(cursor.X, cursor.Y, 0, 0);
             }
-
-            _card.SetHover(CardHit.None);
-            _card.SetRetryDown(false);
-            Cursor = Cursors.Default;
 
             // Bind the card to the window the round was started in, never to whatever happens to be
             // in front when the result arrives: a late result must not start swallowing the keys of
@@ -320,18 +332,52 @@ namespace ScreenDict.UI.Popup
                 }
             }
 
+            EnsureCardView();
+            // Build the new content before measuring: the WPF card is its own source of truth for
+            // the window size, and a final card arms its first-paint report for this generation.
+            _view.Refresh(_lookupGeneration, !_card.IsLoading);
+
             if (!_hasManualLocation) ProbeMonitor();
             _dpi = PopupNative.GetDpiForWindowSafe(Handle);
             _scale = Math.Max(0.5f, _dpi / 96f);
             Reflow();
             PlaceWindow(false);
 
-            _pendingFirstPaint = !_card.IsLoading;
-            if (!Visible) Show();
+            bool wasVisible = Visible;
+            if (!wasVisible) Show();
             PlaceWindow(true);
-            UpdateRegion();
             InstallHooks(boundSource);
-            Invalidate();
+            // One entrance per appearance; an update to an already visible card must not re-fade.
+            if (!wasVisible) _view.Enter();
+        }
+
+        private void EnsureCardView()
+        {
+            if (_view != null) return;
+            _view = CreateCardView();
+            _view.ActionRequested += OnCardActionRequested;
+            _view.ResultRendered += OnCardResultRendered;
+            _wpfHost = _view.Host;
+            Controls.Add(_wpfHost);
+        }
+
+        /// <summary>
+        /// Separate frame so the JIT keeps WPF types out of every other method until the card is
+        /// actually needed; constructing or merely starting the app never loads WPF.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private IPopupCardView CreateCardView()
+        {
+            return new PopupCardView(_card);
+        }
+
+        private void OnCardResultRendered(int generation, long timestamp)
+        {
+            // A late render from a superseded round must not complete the newer one.
+            if (generation != _lookupGeneration || generation == _reportedGeneration) return;
+            _reportedGeneration = generation;
+            EventHandler<long> handler = FirstResultPainted;
+            if (handler != null) handler(this, timestamp);
         }
 
         private void ProbeMonitor()
@@ -368,9 +414,26 @@ namespace ScreenDict.UI.Popup
             _workArea = work;
 
             int available = Math.Max(S(200), work.Width - S(16));
-            Size size = _card.Measure(_dpi, available, work.Height - S(24));
+            Size size = _view == null
+                ? _card.Measure(_dpi, available, work.Height - S(24))
+                : _view.MeasurePixels(MeasureDpi(), available, work.Height - S(24));
             _clientWidth = size.Width;
             _totalHeight = size.Height;
+        }
+
+        /// <summary>
+        /// The WPF island renders at its own composition scale. Measuring against the larger of that
+        /// and the window DPI keeps a mid-transition mixed-DPI island from clipping the card.
+        /// </summary>
+        private int MeasureDpi()
+        {
+            int dpi = _dpi;
+            if (_view != null)
+            {
+                int render = _view.RenderDpi;
+                if (render > dpi) dpi = render;
+            }
+            return dpi;
         }
 
         /// <summary>Monitor probe point: the dragged position wins over the capture anchor.</summary>
@@ -500,17 +563,32 @@ namespace ScreenDict.UI.Popup
 
         private void ScrollBy(int delta)
         {
+            if (_view != null)
+            {
+                _view.ScrollBy(delta);
+                return;
+            }
             if (_card.Scroll(delta)) Invalidate();
+        }
+
+        /// <summary>Scrollability comes from the card that is actually laid out right now.</summary>
+        private bool CanScroll
+        {
+            get { return _view != null ? _view.CanScroll : _card.CanScroll; }
         }
 
         private void SetExpanded(bool expanded)
         {
             if (!_card.SetExpanded(expanded)) return;
+            if (_view != null)
+            {
+                // Rebuild the body for the new state; the paint report stays armed, but the card
+                // already reported this generation so the refresh cannot duplicate it.
+                _view.Refresh(_lookupGeneration, !_card.IsLoading);
+            }
             EnsureWorkArea();
             Reflow();
             PlaceWindow(Visible);
-            UpdateRegion();
-            Invalidate();
         }
 
         private void EnsureWorkArea()
@@ -528,47 +606,12 @@ namespace ScreenDict.UI.Popup
             return value < 1 ? 1 : value;
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnHandleCreated(EventArgs e)
         {
-            if (_clientWidth <= 0 || _totalHeight <= 0)
-            {
-                base.OnPaint(e);
-                return;
-            }
-
-            _card.Paint(e.Graphics);
-
-            if (_pendingFirstPaint && Visible && ClientSize.Width > 0 && ClientSize.Height > 0)
-            {
-                _pendingFirstPaint = false;
-                long timestamp = Stopwatch.GetTimestamp();
-                EventHandler<long> handler = FirstResultPainted;
-                if (handler != null) handler(this, timestamp);
-            }
-        }
-
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-            // Background is painted in OnPaint to avoid flicker.
-        }
-
-        protected override void OnSizeChanged(EventArgs e)
-        {
-            base.OnSizeChanged(e);
-            UpdateRegion();
-        }
-
-        private void UpdateRegion()
-        {
-            if (!IsHandleCreated || IsDisposed) return;
-            if (Width <= 0 || Height <= 0) return;
-            if (WindowState == FormWindowState.Minimized) return;
-            using (GraphicsPath path = PopupTheme.RoundedPath(new Rectangle(0, 0, Width, Height), S(10)))
-            {
-                Region old = Region;
-                Region = new Region(path);
-                if (old != null) old.Dispose();
-            }
+            base.OnHandleCreated(e);
+            // Win11: DWM draws the rounded corners and shadow itself. On Win10 this is a no-op
+            // and the WPF card's own border stays crisp (no 1-bit region clipping).
+            WpfChrome.TryApplyCorners(Handle);
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
@@ -588,13 +631,17 @@ namespace ScreenDict.UI.Popup
             base.OnFormClosing(e);
         }
 
-        protected override void OnMouseDown(MouseEventArgs e)
+        /// <summary>
+        /// Routes presses raised by the WPF card. The card keeps keyboard focus away from this form,
+        /// so input arrives through WPF events instead of WinForms mouse messages.
+        /// </summary>
+        private void OnCardActionRequested(CardHit hit)
         {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
-
-            switch (_card.HitTest(e.Location))
+            switch (hit)
             {
+                case CardHit.Header:
+                    BeginDrag();
+                    return;
                 case CardHit.Close:
                     // Works from any foreground window: the card never takes focus.
                     HideInternal(true);
@@ -603,8 +650,10 @@ namespace ScreenDict.UI.Popup
                     if (CanCopy) CopyCurrentContent();
                     return;
                 case CardHit.Retry:
-                    _card.SetRetryDown(true);
-                    Invalidate();
+                    if (_card.RetrySubmitted) return;
+                    // One shot: a double click must not queue a second retry generation.
+                    _card.MarkRetrySubmitted();
+                    RaiseRetryRequested();
                     return;
                 case CardHit.Save:
                     RaiseSaveRequested();
@@ -616,15 +665,6 @@ namespace ScreenDict.UI.Popup
                     SetExpanded(!_card.Expanded);
                     return;
             }
-
-            if (_card.IsScrollbarHit(e.Location))
-            {
-                Rectangle content = _card.ContentRect;
-                ScrollBy(e.Y < content.Top + content.Height / 2 ? -content.Height : content.Height);
-                return;
-            }
-
-            BeginDrag();
         }
 
         private void BeginDrag()
@@ -634,7 +674,6 @@ namespace ScreenDict.UI.Popup
             _dragCursorOrigin = cursor;
             _dragWindowOrigin = new Point(Left, Top);
             _dragging = true;
-            Capture = true;
         }
 
         /// <summary>Moves the window from physical cursor deltas; the form never activates.</summary>
@@ -653,14 +692,11 @@ namespace ScreenDict.UI.Popup
                 PopupNative.SWP_NOSIZE | PopupNative.SWP_NOACTIVATE);
         }
 
-        private void EndDrag(bool releaseCapture)
+        private void EndDrag()
         {
-            bool wasDragging = _dragging;
+            if (!_dragging) return;
             _dragging = false;
-            if (releaseCapture && Capture) Capture = false;
-            if (!wasDragging) return;
 
-            Cursor = Cursors.Default;
             // Persist the final top-left only when the window actually moved (not a stray click,
             // and not a capture loss during a Show that re-anchors the card).
             var now = new Point(Left, Top);
@@ -670,67 +706,6 @@ namespace ScreenDict.UI.Popup
                 _hasManualLocation = true;
                 _manualLocation = now;
             }
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            EndDrag(true);
-            if (!_card.RetryDown) return;
-            _card.SetRetryDown(false);
-            bool inside = _card.HitTest(e.Location) == CardHit.Retry;
-            if (inside)
-            {
-                // One shot: a double click must not queue a second retry generation.
-                _card.MarkRetrySubmitted();
-                _card.SetHover(CardHit.None);
-                Cursor = Cursors.Default;
-            }
-            Invalidate();
-            if (inside) RaiseRetryRequested();
-        }
-
-        protected override void OnMouseCaptureChanged(EventArgs e)
-        {
-            base.OnMouseCaptureChanged(e);
-            // Only a lost capture ends the drag; acquiring capture also raises this event.
-            if (_dragging && !Capture) EndDrag(false);
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            if (_dragging)
-            {
-                MoveDrag();
-                return;
-            }
-
-            CardHit hover = _card.HitTest(e.Location);
-            if (hover == CardHit.Copy && !CanCopy) hover = CardHit.Header;
-            if (hover == CardHit.Header) hover = CardHit.None;
-            if (_card.SetHover(hover))
-            {
-                Cursor = hover != CardHit.None ? Cursors.Hand : Cursors.Default;
-                Invalidate();
-            }
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            bool dirty = _card.SetHover(CardHit.None);
-            if (_card.SetRetryDown(false)) dirty = true;
-            if (!dirty) return;
-            Cursor = Cursors.Default;
-            Invalidate();
-        }
-
-        protected override void OnMouseWheel(MouseEventArgs e)
-        {
-            base.OnMouseWheel(e);
-            if (!_card.CanScroll || e.Delta == 0) return;
-            ScrollBy(e.Delta > 0 ? -S(40) : S(40));
         }
 
         protected override void WndProc(ref Message m)
@@ -756,15 +731,8 @@ namespace ScreenDict.UI.Popup
                 if (HandleShortcut(m.WParam.ToInt32())) return;
             }
 
-            if (m.Msg == PopupNative.WM_MOUSEWHEEL && _card.CanScroll)
-            {
-                int delta = (int)((long)m.WParam >> 16);
-                if (delta != 0)
-                {
-                    ScrollBy(delta > 0 ? -S(40) : S(40));
-                    return;
-                }
-            }
+            // Wheel input is forwarded once by the low-level mouse hook (the WPF child owns every
+            // pixel of the client area, so a second form-level handler would double-scroll).
 
             if (m.Msg == PopupNative.WM_ERASEBKGND)
             {
@@ -824,9 +792,6 @@ namespace ScreenDict.UI.Popup
                 if (PopupNative.GetCursorPos(out cursor)) _dragCursorOrigin = cursor;
                 _dragWindowOrigin = new Point(x, y);
             }
-
-            UpdateRegion();
-            Invalidate();
         }
 
         private bool HandleShortcut(int key)
@@ -860,11 +825,11 @@ namespace ScreenDict.UI.Popup
                     SetExpanded(false);
                     return true;
                 case PopupNative.VK_UP:
-                    if (!_card.CanScroll) return false;
+                    if (!CanScroll) return false;
                     ScrollBy(-S(40));
                     return true;
                 case PopupNative.VK_DOWN:
-                    if (!_card.CanScroll) return false;
+                    if (!CanScroll) return false;
                     ScrollBy(S(40));
                     return true;
                 default:
@@ -901,11 +866,9 @@ namespace ScreenDict.UI.Popup
             // While the rest of an Esc press is still being swallowed, only the leftover
             // VK_ESCAPE messages need the keyboard hook; everything else is torn down.
             UninstallHooks(_swallowingEsc);
-            EndDrag(true);
+            EndDrag();
             bool wasVisible = Visible;
-            _pendingFirstPaint = false;
-            _card.SetHover(CardHit.None);
-            _card.SetRetryDown(false);
+            if (_view != null) _view.CancelPendingPaint();
             if (IsHandleCreated) Hide();
             if (wasVisible && userInitiated) RaiseDismissed();
         }
@@ -1084,7 +1047,7 @@ namespace ScreenDict.UI.Popup
                     return _card.IsWord && _card.Expanded;
                 case PopupNative.VK_UP:
                 case PopupNative.VK_DOWN:
-                    return _card.CanScroll;
+                    return CanScroll;
                 default:
                     return false;
             }
@@ -1092,12 +1055,29 @@ namespace ScreenDict.UI.Popup
 
         private IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
+            if (nCode >= 0 && Visible && _dragging)
+            {
+                // The WPF child owns every mouse message inside the client area, so the drag is
+                // driven from the low-level hook instead of WinForms capture.
+                int dragMessage = wParam.ToInt32();
+                if (dragMessage == PopupNative.WM_MOUSEMOVE)
+                {
+                    PostDragMove();
+                    return PopupNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                }
+                if (dragMessage == WM_LBUTTONUP)
+                {
+                    PostDragEnd();
+                    return PopupNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                }
+            }
+
             if (nCode >= 0 && Visible && wParam.ToInt32() == PopupNative.WM_MOUSEWHEEL)
             {
-                var info = (PopupNative.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam,
+                PopupNative.MSLLHOOKSTRUCT info = (PopupNative.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam,
                     typeof(PopupNative.MSLLHOOKSTRUCT));
                 var point = new Point(info.pt.X, info.pt.Y);
-                if (Bounds.Contains(point) && _card.CanScroll)
+                if (Bounds.Contains(point) && CanScroll)
                 {
                     int delta = (short)((info.mouseData >> 16) & 0xFFFF);
                     if (delta != 0)
@@ -1108,6 +1088,32 @@ namespace ScreenDict.UI.Popup
                 }
             }
             return PopupNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private const int WM_LBUTTONUP = 0x0202;
+
+        private void PostDragMove()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                BeginInvoke(new Action(MoveDrag));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private void PostDragEnd()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                BeginInvoke(new Action(EndDrag));
+            }
+            catch (InvalidOperationException)
+            {
+            }
         }
 
         private static bool HasModifier()
@@ -1153,6 +1159,102 @@ namespace ScreenDict.UI.Popup
             }
         }
 
+        /// <summary>
+        /// Everything the form needs from the WPF card, expressed without WPF types so the form's
+        /// own signatures stay plain WinForms.
+        /// </summary>
+        private interface IPopupCardView : IDisposable
+        {
+            Control Host { get; }
+            int RenderDpi { get; }
+            bool CanScroll { get; }
+            event Action<CardHit> ActionRequested;
+            event Action<int, long> ResultRendered;
+            void Refresh(int generation, bool finalResult);
+            System.Drawing.Size MeasurePixels(int dpi, int widthPx, int maxHeightPx);
+            bool ScrollBy(int deltaPx);
+            void CancelPendingPaint();
+            void Enter();
+        }
+
+        private sealed class PopupCardView : IPopupCardView
+        {
+            private readonly WpfLookupCard _card;
+            private readonly Control _host;
+
+            internal PopupCardView(LookupCardRenderer renderer)
+            {
+                _card = new WpfLookupCard(renderer);
+                _card.ActionRequested += delegate(CardHit hit)
+                {
+                    Action<CardHit> handler = ActionRequested;
+                    if (handler != null) handler(hit);
+                };
+                _card.ResultRendered += delegate(int generation, long timestamp)
+                {
+                    Action<int, long> handler = ResultRendered;
+                    if (handler != null) handler(generation, timestamp);
+                };
+                _host = WpfChrome.CreateHost(_card, true);
+            }
+
+            public Control Host
+            {
+                get { return _host; }
+            }
+
+            public int RenderDpi
+            {
+                get
+                {
+                    System.Windows.PresentationSource source =
+                        System.Windows.PresentationSource.FromVisual(_card);
+                    if (source == null || source.CompositionTarget == null) return 96;
+                    double scale = source.CompositionTarget.TransformToDevice.M11;
+                    return scale > 0 ? (int)Math.Round(scale * 96d) : 96;
+                }
+            }
+
+            public bool CanScroll
+            {
+                get { return _card.CanScroll; }
+            }
+
+            public event Action<CardHit> ActionRequested;
+            public event Action<int, long> ResultRendered;
+
+            public void Refresh(int generation, bool finalResult)
+            {
+                _card.Refresh(generation, finalResult);
+            }
+
+            public System.Drawing.Size MeasurePixels(int dpi, int widthPx, int maxHeightPx)
+            {
+                return _card.MeasurePixels(dpi, widthPx, maxHeightPx);
+            }
+
+            public bool ScrollBy(int deltaPx)
+            {
+                return _card.ScrollBy(deltaPx);
+            }
+
+            public void CancelPendingPaint()
+            {
+                _card.CancelPendingPaint();
+            }
+
+            public void Enter()
+            {
+                WpfMotion.Enter(_card);
+            }
+
+            public void Dispose()
+            {
+                // The card is disposed with the view; its events cannot be cleared from outside.
+                _card.Dispose();
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -1172,6 +1274,19 @@ namespace ScreenDict.UI.Popup
                     _statusTimer.Tick -= OnStatusTimeout;
                     _statusTimer.Dispose();
                     _statusTimer = null;
+                }
+                if (_view != null)
+                {
+                    // Tear the island down before its content: the host removes its HwndSource hook
+                    // and drops the child, so no WPF callback can reach the disposed card.
+                    if (_wpfHost != null)
+                    {
+                        Controls.Remove(_wpfHost);
+                        _wpfHost.Dispose();
+                    }
+                    _view.Dispose();
+                    _view = null;
+                    _wpfHost = null;
                 }
                 _card.Dispose();
             }
