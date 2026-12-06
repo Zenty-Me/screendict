@@ -59,12 +59,13 @@ namespace ScreenDict.Core
         }
 
         /// <summary>
-        /// Single routing decision for capture, paste and retry. Runs on the cleaned text
-        /// before word-key normalization, so punctuation never turns a word into a word.
+        /// Single routing decision for capture, paste and retry. Runs on the raw trimmed text:
+        /// cleaning would join hyphenated line breaks and normalize the text before the word
+        /// test, so punctuation or a look-alike letter could still pass as a dictionary word.
         /// </summary>
         public static LookupIntent Classify(string raw, bool forceSentence)
         {
-            var text = CleanOcrText(raw).Trim();
+            var text = (raw ?? "").Trim();
             if (text.Length == 0) return LookupIntent.Empty;
             if (forceSentence) return LookupIntent.Sentence;
             return CaptureWord.IsMatch(text) ? LookupIntent.Word : LookupIntent.Sentence;
@@ -118,20 +119,33 @@ namespace ScreenDict.Core
             return false;
         }
 
-        /// <summary>Han, Kana and Hangul, including supplementary-plane Han.</summary>
+        /// <summary>
+        /// Han, Kana and Hangul. Only assigned blocks count: a bare plane range would also
+        /// accept noncharacters such as U+3FFFF.
+        /// </summary>
         private static bool IsCjkScalar(int cp)
         {
-            if (cp >= 0x4E00 && cp <= 0x9FFF) return true;   // CJK Unified Ideographs
-            if (cp >= 0x3400 && cp <= 0x4DBF) return true;   // Extension A
-            if (cp >= 0xF900 && cp <= 0xFAFF) return true;   // Compatibility Ideographs
-            if (cp >= 0x20000 && cp <= 0x3FFFF) return true; // Extensions B-H and supplement planes
-            if (cp >= 0x3040 && cp <= 0x30FF) return true;   // Hiragana and Katakana
-            if (cp >= 0x31F0 && cp <= 0x31FF) return true;   // Katakana Phonetic Extensions
+            if (cp >= 0x4E00 && cp <= 0x9FFF) return true;   // Han: CJK Unified Ideographs
+            if (cp >= 0x3400 && cp <= 0x4DBF) return true;   // Han: Extension A
+            if (cp >= 0xF900 && cp <= 0xFAFF) return true;   // Han: Compatibility Ideographs
+            if (cp >= 0x20000 && cp <= 0x2A6DF) return true; // Han: Extension B
+            if (cp >= 0x2A700 && cp <= 0x2B73F) return true; // Han: Extension C
+            if (cp >= 0x2B740 && cp <= 0x2B81F) return true; // Han: Extension D
+            if (cp >= 0x2B820 && cp <= 0x2CEAF) return true; // Han: Extension E
+            if (cp >= 0x2CEB0 && cp <= 0x2EBEF) return true; // Han: Extension F
+            if (cp >= 0x2EBF0 && cp <= 0x2EE5F) return true; // Han: Extension I
+            if (cp >= 0x2F800 && cp <= 0x2FA1F) return true; // Han: Compatibility Supplement
+            if (cp >= 0x30000 && cp <= 0x3134F) return true; // Han: Extension G
+            if (cp >= 0x31350 && cp <= 0x323AF) return true; // Han: Extension H
+            if (cp >= 0x3040 && cp <= 0x30FF) return true;   // Kana: Hiragana and Katakana
+            if (cp >= 0x31F0 && cp <= 0x31FF) return true;   // Kana: Katakana Phonetic Extensions
+            if (cp >= 0xFF66 && cp <= 0xFF9F) return true;   // Kana: Halfwidth Katakana
             if (cp >= 0xAC00 && cp <= 0xD7AF) return true;   // Hangul Syllables
             if (cp >= 0x1100 && cp <= 0x11FF) return true;   // Hangul Jamo
             if (cp >= 0x3130 && cp <= 0x318F) return true;   // Hangul Compatibility Jamo
             if (cp >= 0xA960 && cp <= 0xA97F) return true;   // Hangul Jamo Extended-A
             if (cp >= 0xD7B0 && cp <= 0xD7FF) return true;   // Hangul Jamo Extended-B
+            if (cp >= 0xFFA0 && cp <= 0xFFDC) return true;   // Hangul: Halfwidth Jamo
             return false;
         }
 

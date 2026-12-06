@@ -344,11 +344,32 @@ namespace ScreenDict.Bench
                     return "forced phrase not a sentence";
 
                 // Both public predicates are exactly the Classify delegations.
-                return RoutingMismatch("apple", false) ?? RoutingMismatch("hello world", false) ??
+                return RoutingMismatch("\u212A", false) ?? RoutingMismatch("pre-\nfix", false) ??
+                       RoutingMismatch("apple", false) ?? RoutingMismatch("hello world", false) ??
                        RoutingMismatch("hello!", false) ?? RoutingMismatch("\u201Chello\u201D", false) ??
                        RoutingMismatch("\u4f60\u597d", false) ?? RoutingMismatch("", false) ??
                        RoutingMismatch("   ", false) ?? RoutingMismatch("apple", true) ??
                        RoutingMismatch(null, true);
+            });
+
+            Case(result, prefix + "/capture_classify_raw", delegate
+            {
+                // Routing sees the raw trimmed text, not the cleaned text: cleaning would
+                // normalize U+212A and join the hyphenated line break into a dictionary word.
+                if (TextRules.Classify("\u212A", false) != LookupIntent.Sentence) return "kelvin sign treated as a word";
+                if (TextRules.Classify("pre-\nfix", false) != LookupIntent.Sentence)
+                    return "hyphenated line break joined into a word";
+                if (TextRules.Classify("pre-\r\nfix", false) != LookupIntent.Sentence)
+                    return "CRLF hyphenated line break joined into a word";
+                if (TextRules.IsCaptureDictionaryWord("\u212A", false)) return "kelvin sign accepted as word";
+                if (TextRules.IsCaptureDictionaryWord("pre-\nfix", false)) return "hyphenated break accepted as word";
+
+                // Plain ASCII words, padded or not, still route to word lookup.
+                if (TextRules.Classify("apple", false) != LookupIntent.Word) return "apple not a word";
+                if (TextRules.Classify("don't", false) != LookupIntent.Word) return "contraction not a word";
+                if (TextRules.Classify("well-known", false) != LookupIntent.Word) return "hyphenated word not a word";
+                if (TextRules.Classify("  apple  ", false) != LookupIntent.Word) return "padded word not a word";
+                return null;
             });
 
             Case(result, prefix + "/capture_sentence_route", delegate
@@ -383,6 +404,15 @@ namespace ScreenDict.Bench
                 if (!TextRules.CanAutoLookup("\u30a2")) return "katakana rejected";
                 if (!TextRules.CanAutoLookup("\ud55c")) return "hangul syllable rejected";
                 if (!TextRules.CanAutoLookup("\u1100")) return "hangul jamo rejected";
+
+                // Halfwidth Kana/Hangul are CJK; only assigned Han blocks count past the BMP.
+                if (!TextRules.CanAutoLookup("\uFF76")) return "halfwidth katakana rejected";
+                if (!TextRules.CanAutoLookup("\uFFA1")) return "halfwidth hangul rejected";
+                if (!TextRules.CanAutoLookup(char.ConvertFromUtf32(0x2A6DF))) return "extension B upper bound rejected";
+                if (!TextRules.CanAutoLookup(char.ConvertFromUtf32(0x31350))) return "extension H rejected";
+                if (!TextRules.CanAutoLookup(char.ConvertFromUtf32(0x2F800))) return "compatibility supplement rejected";
+                if (TextRules.CanAutoLookup(char.ConvertFromUtf32(0x3FFFF))) return "noncharacter U+3FFFF accepted";
+                if (TextRules.CanAutoLookup(char.ConvertFromUtf32(0x2A6E0))) return "unassigned plane 2 gap accepted";
 
                 // Whitespace, lone surrogates and non-CJK symbols never trigger a lookup.
                 if (TextRules.CanAutoLookup(null)) return "null accepted";
