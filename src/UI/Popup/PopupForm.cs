@@ -274,7 +274,7 @@ namespace ScreenDict.UI.Popup
         /// </summary>
         public void BeginLookup(int generation, Rectangle anchorPhysical, IntPtr sourceWindow)
         {
-            EndDrag();
+            EndDrag(true);
             _lookupGeneration = generation;
             _anchor = anchorPhysical;
             _sourceForeground = sourceWindow == Handle ? IntPtr.Zero : sourceWindow;
@@ -304,7 +304,7 @@ namespace ScreenDict.UI.Popup
         private void ShowInternal(Rectangle anchor, IntPtr sourceWindow)
         {
             StopEscSwallow(false);
-            EndDrag();
+            EndDrag(true);
 
             _anchor = anchor;
             if (_anchor.Width <= 0 && _anchor.Height <= 0)
@@ -749,6 +749,8 @@ namespace ScreenDict.UI.Popup
             _dragCursorOrigin = cursor;
             _dragWindowOrigin = new Point(Left, Top);
             _dragging = true;
+            // Passive capture: WM_MOUSEMOVE/WM_LBUTTONUP come back here without activating the form.
+            Capture = true;
         }
 
         /// <summary>Moves the window from physical cursor deltas; the form never activates.</summary>
@@ -767,10 +769,16 @@ namespace ScreenDict.UI.Popup
                 PopupNative.SWP_NOSIZE | PopupNative.SWP_NOACTIVATE);
         }
 
-        private void EndDrag()
+        /// <summary>
+        /// Single exit from a drag. <paramref name="releaseCapture"/> stays false when the capture was
+        /// already lost (or is being released by the caller) so re-clearing cannot recurse.
+        /// </summary>
+        private void EndDrag(bool releaseCapture = true)
         {
-            if (!_dragging) return;
+            bool wasDragging = _dragging;
             _dragging = false;
+            if (releaseCapture && Capture) Capture = false;
+            if (!wasDragging) return;
 
             // Persist the final top-left only when the window actually moved (not a stray click,
             // and not a capture loss during a Show that re-anchors the card).
@@ -781,6 +789,29 @@ namespace ScreenDict.UI.Popup
                 _hasManualLocation = true;
                 _manualLocation = now;
             }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging)
+            {
+                MoveDrag();
+                return;
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging) EndDrag(true);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            // Only a lost capture ends the drag; acquiring capture also raises this event.
+            if (_dragging && !Capture) EndDrag(false);
         }
 
         protected override void WndProc(ref Message m)
@@ -808,6 +839,12 @@ namespace ScreenDict.UI.Popup
 
             // Wheel input is forwarded once by the low-level mouse hook (the WPF child owns every
             // pixel of the client area, so a second form-level handler would double-scroll).
+
+            if (m.Msg == WM_CANCELMODE && _dragging)
+            {
+                // Something else took the mouse (dialog, menu, another window's capture).
+                EndDrag(true);
+            }
 
             if (m.Msg == PopupNative.WM_ERASEBKGND)
             {
@@ -946,7 +983,7 @@ namespace ScreenDict.UI.Popup
             // While the rest of an Esc press is still being swallowed, only the leftover
             // VK_ESCAPE messages need the keyboard hook; everything else is torn down.
             UninstallHooks(_swallowingEsc);
-            EndDrag();
+            EndDrag(true);
             bool wasVisible = Visible;
             if (_view != null)
             {
@@ -1183,6 +1220,7 @@ namespace ScreenDict.UI.Popup
         }
 
         private const int WM_LBUTTONUP = 0x0202;
+        private const int WM_CANCELMODE = 0x001F;
 
         private void PostDragMove()
         {
@@ -1201,7 +1239,7 @@ namespace ScreenDict.UI.Popup
             if (!IsHandleCreated || IsDisposed) return;
             try
             {
-                BeginInvoke(new Action(EndDrag));
+                BeginInvoke(new Action(() => EndDrag(true)));
             }
             catch (InvalidOperationException)
             {
