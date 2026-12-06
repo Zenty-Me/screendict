@@ -218,6 +218,17 @@ namespace ScreenDict.App
             }
             catch (Exception) { }
 
+            // The popup's WPF island is built on its own UI-thread turn, so a Shutdown posted
+            // earlier still wins and the first lookup does not pay for assembly loading or layout.
+            _hotkey.Post(delegate
+            {
+                if (_shuttingDown) return;
+                PopupForm popup = _popup;
+                if (popup == null) return;
+                try { popup.WarmUp(); }
+                catch (Exception) { }
+            });
+
             Task.Run(delegate
             {
                 try { EnsureOcr(); }

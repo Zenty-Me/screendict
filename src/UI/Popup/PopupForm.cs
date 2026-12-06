@@ -357,6 +357,38 @@ namespace ScreenDict.UI.Popup
             if (!wasVisible) _view.Enter();
         }
 
+        /// <summary>
+        /// Builds the WPF island ahead of the first lookup: window handle, card view, theme and one
+        /// hidden layout pass. Must run on the UI thread. The window stays hidden, no hooks are
+        /// installed and no first-paint report is armed; the card is left in its empty state.
+        /// </summary>
+        internal void WarmUp()
+        {
+            if (IsDisposed || _view != null) return;
+
+            if (!IsHandleCreated)
+            {
+                _probe = true;
+                try
+                {
+                    CreateHandle();
+                }
+                finally
+                {
+                    _probe = false;
+                }
+            }
+
+            EnsureCardView();
+
+            // A throwaway loading card jits the layout path; the renderer is reset right after so
+            // the first real show starts from the same empty state as before.
+            _card.SetLoading("正在查询…");
+            _view.Refresh(_lookupGeneration, false);
+            _view.MeasurePixels(96, 400, 1200);
+            _card.Reset(_lookupGeneration);
+        }
+
         private void EnsureCardView()
         {
             if (_view != null) return;
