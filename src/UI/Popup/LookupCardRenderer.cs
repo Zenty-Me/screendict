@@ -26,6 +26,16 @@ namespace ScreenDict.UI.Popup
         Audio
     }
 
+    /// <summary>Content mode of the card; shared by the GDI renderer and the WPF view.</summary>
+    internal enum LookupCardMode
+    {
+        None,
+        Word,
+        Sentence,
+        Error,
+        Loading
+    }
+
     /// <summary>
     /// Handle-less lookup card: layout, measurement, painting, hit-testing, scrolling and
     /// expand/collapse. The card origin is (0, 0); the host positions the window, clips the
@@ -33,15 +43,6 @@ namespace ScreenDict.UI.Popup
     /// </summary>
     internal sealed class LookupCardRenderer : IDisposable
     {
-        private enum Mode
-        {
-            None,
-            Word,
-            Sentence,
-            Error,
-            Loading
-        }
-
         private sealed class DrawItem
         {
             public readonly string Text;
@@ -61,7 +62,7 @@ namespace ScreenDict.UI.Popup
         private readonly CardHost _host;
         private readonly List<DrawItem> _contentItems = new List<DrawItem>();
 
-        private Mode _mode;
+        private LookupCardMode _mode;
         private WordEntry _word;
         private string _rawContext = "";
         private string _sentenceOriginal = "";
@@ -122,7 +123,7 @@ namespace ScreenDict.UI.Popup
         internal void Reset(int generation)
         {
             // The host owns staleness checks; the renderer holds no pending work.
-            _mode = Mode.None;
+            _mode = LookupCardMode.None;
             _word = null;
             _rawContext = "";
             _sentenceOriginal = "";
@@ -153,13 +154,13 @@ namespace ScreenDict.UI.Popup
 
         internal void SetLoading(string message)
         {
-            _mode = Mode.Loading;
+            _mode = LookupCardMode.Loading;
             _loadingMessage = string.IsNullOrEmpty(message) ? "正在查询…" : message;
         }
 
         internal void SetWord(WordEntry word, string context, bool saved, string source, bool isStale)
         {
-            _mode = Mode.Word;
+            _mode = LookupCardMode.Word;
             _word = word;
             _rawContext = context ?? "";
             _badge = source ?? "";
@@ -170,7 +171,7 @@ namespace ScreenDict.UI.Popup
 
         internal void SetSentence(string original, string translation, string source, bool isStale, bool wordFallback)
         {
-            _mode = Mode.Sentence;
+            _mode = LookupCardMode.Sentence;
             _word = null;
             _sentenceOriginal = original ?? "";
             _sentenceTranslation = translation ?? "";
@@ -182,7 +183,7 @@ namespace ScreenDict.UI.Popup
 
         internal void SetError(ErrorCode error, string message, string original, bool canRetry)
         {
-            _mode = Mode.Error;
+            _mode = LookupCardMode.Error;
             _word = null;
             _errorCode = error;
             _errorMessage = message ?? "";
@@ -218,7 +219,7 @@ namespace ScreenDict.UI.Popup
 
         internal void Paint(Graphics graphics)
         {
-            if (_mode == Mode.None || _fonts == null || _clientWidth <= 0 || _totalHeight <= 0) return;
+            if (_mode == LookupCardMode.None || _fonts == null || _clientWidth <= 0 || _totalHeight <= 0) return;
 
             Graphics g = graphics;
             PopupTheme.Prepare(g);
@@ -251,11 +252,11 @@ namespace ScreenDict.UI.Popup
             if (_closeRect.Contains(cardPoint)) return CardHit.Close;
             // Hit even when the payload is empty: the host must not start a drag there.
             if (_copyRect.Contains(cardPoint)) return CardHit.Copy;
-            if (_mode == Mode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(cardPoint))
+            if (_mode == LookupCardMode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(cardPoint))
             {
                 return CardHit.Retry;
             }
-            if (_mode == Mode.Word)
+            if (_mode == LookupCardMode.Word)
             {
                 if (_starRect.Contains(cardPoint)) return CardHit.Save;
                 if (_audioRect.Contains(cardPoint)) return CardHit.Audio;
@@ -304,12 +305,90 @@ namespace ScreenDict.UI.Popup
 
         internal bool IsLoading
         {
-            get { return _mode == Mode.Loading; }
+            get { return _mode == LookupCardMode.Loading; }
         }
 
         internal bool IsWord
         {
-            get { return _mode == Mode.Word; }
+            get { return _mode == LookupCardMode.Word; }
+        }
+
+        internal LookupCardMode Mode
+        {
+            get { return _mode; }
+        }
+
+        /// <summary>Which host owns the card; the WPF view uses it for chrome details.</summary>
+        internal CardHost Host
+        {
+            get { return _host; }
+        }
+
+        /// <summary>Raw context (selection or supplied text) behind the card.</summary>
+        internal string Context
+        {
+            get { return _rawContext; }
+        }
+
+        internal string SentenceOriginal
+        {
+            get { return _sentenceOriginal; }
+        }
+
+        internal string SentenceTranslation
+        {
+            get { return _sentenceTranslation; }
+        }
+
+        internal ErrorCode Error
+        {
+            get { return _errorCode; }
+        }
+
+        internal string ErrorMessage
+        {
+            get { return _errorMessage; }
+        }
+
+        internal string ErrorOriginal
+        {
+            get { return _errorOriginal; }
+        }
+
+        /// <summary>Raw source badge; "stale" is rendered as the 可能过期 pill.</summary>
+        internal string SourceBadge
+        {
+            get { return _badge; }
+        }
+
+        internal string StatusMessage
+        {
+            get { return _status; }
+        }
+
+        internal string LoadingMessage
+        {
+            get { return _loadingMessage; }
+        }
+
+        internal bool IsStale
+        {
+            get { return _stale; }
+        }
+
+        internal bool WordFallback
+        {
+            get { return _wordFallback; }
+        }
+
+        internal bool CanRetry
+        {
+            get { return _canRetry; }
+        }
+
+        internal bool RetrySubmitted
+        {
+            get { return _retrySubmitted; }
         }
 
         internal bool CanScroll
@@ -343,7 +422,7 @@ namespace ScreenDict.UI.Popup
 
         internal bool SetExpanded(bool expanded)
         {
-            if (_mode != Mode.Word || _expanded == expanded) return false;
+            if (_mode != LookupCardMode.Word || _expanded == expanded) return false;
             _expanded = expanded;
             if (!expanded) _scroll = 0;
             return true;
@@ -353,7 +432,7 @@ namespace ScreenDict.UI.Popup
         {
             switch (_mode)
             {
-                case Mode.Word:
+                case LookupCardMode.Word:
                     if (_word == null) return "";
                     var lines = new List<string>();
                     // The launcher copies the meanings only; the capture card keeps the headword.
@@ -374,9 +453,9 @@ namespace ScreenDict.UI.Popup
                         }
                     }
                     return string.Join("\r\n", lines.ToArray());
-                case Mode.Sentence:
+                case LookupCardMode.Sentence:
                     return _sentenceTranslation ?? "";
-                case Mode.Error:
+                case LookupCardMode.Error:
                     // The capture card copies the failed selection; the launcher keeps the clipboard.
                     return _host == CardHost.CapturePopup ? (_errorOriginal ?? "") : "";
                 default:
@@ -422,11 +501,11 @@ namespace ScreenDict.UI.Popup
         {
             switch (_mode)
             {
-                case Mode.Sentence:
+                case LookupCardMode.Sentence:
                     return 460;
-                case Mode.Error:
+                case LookupCardMode.Error:
                     return 430;
-                case Mode.Loading:
+                case LookupCardMode.Loading:
                     return 240;
                 default:
                     // Wide enough for a word title next to five chrome buttons.
@@ -470,7 +549,7 @@ namespace ScreenDict.UI.Popup
                 _copyRect = new Rectangle(_closeRect.X - gap - btnWidth, buttonTop, btnWidth, btnHeight);
             }
 
-            if (_mode == Mode.Word)
+            if (_mode == LookupCardMode.Word)
             {
                 buttonTop = S(12);
                 _closeRect.Y = buttonTop;
@@ -490,7 +569,7 @@ namespace ScreenDict.UI.Popup
 
                 y = BuildWordContent(g, pad, inner);
             }
-            else if (_mode == Mode.Loading)
+            else if (_mode == LookupCardMode.Loading)
             {
                 // One-row card: indicator + message, no body to measure.
                 buttonTop = S(8);
@@ -509,12 +588,12 @@ namespace ScreenDict.UI.Popup
                 _subHeight = 0;
                 _headerHeight = Math.Max(_titleTop + _titleHeight + S(10), buttonTop + btnHeight + S(10));
 
-                if (_mode == Mode.Error && _canRetry)
+                if (_mode == LookupCardMode.Error && _canRetry)
                 {
                     _retryRect = new Rectangle(_copyRect.X - S(8) - S(58), S(10), S(58), S(26));
                 }
 
-                if (_mode == Mode.Sentence)
+                if (_mode == LookupCardMode.Sentence)
                 {
                     y = AddSection(g, "原文", y);
                     y = AddWrapped(g, _sentenceOriginal, _fonts.Sentence, PopupTheme.TextPrimary, pad, inner, 0, y, 2);
@@ -724,7 +803,7 @@ namespace ScreenDict.UI.Popup
             return Math.Max(height, font.Height);
         }
 
-        private static string BuildPhoneText(WordEntry word)
+        internal static string BuildPhoneText(WordEntry word)
         {
             if (word == null) return "";
             string us = word.UsPhone == null ? "" : word.UsPhone.Trim();
@@ -738,12 +817,12 @@ namespace ScreenDict.UI.Popup
         }
 
         /// <summary>The app reports a stale cache hit as sourceBadge "stale"; it maps to the 可能过期 pill.</summary>
-        private static bool IsStaleBadge(string badge)
+        internal static bool IsStaleBadge(string badge)
         {
             return string.Equals(badge, "stale", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string BuildCompactForms(WordEntry word)
+        internal static string BuildCompactForms(WordEntry word)
         {
             if (word == null || word.Forms == null || word.Forms.Length == 0) return "";
             var parts = new List<string>();
@@ -756,15 +835,15 @@ namespace ScreenDict.UI.Popup
             return string.Join("  ·  ", parts.ToArray());
         }
 
-        private string HintText()
+        internal string HintText()
         {
-            if (_mode == Mode.Loading) return "Esc 取消";
+            if (_mode == LookupCardMode.Loading) return "Esc 取消";
 
             bool quick = _host == CardHost.QuickLauncher;
             var parts = new List<string>();
             // Copy is advertised only when something would actually reach the clipboard.
             if (CanCopy) parts.Add(quick ? "Ctrl+C 复制" : "C 复制");
-            if (_mode == Mode.Word)
+            if (_mode == LookupCardMode.Word)
             {
                 parts.Add(quick ? "Ctrl+S 收藏" : "S 收藏");
                 parts.Add(quick ? "Ctrl+P 发音" : "P 发音");
@@ -778,7 +857,7 @@ namespace ScreenDict.UI.Popup
         private void PaintHeader(Graphics g)
         {
             int pad = S(14);
-            if (_mode == Mode.Loading)
+            if (_mode == LookupCardMode.Loading)
             {
                 int ring = S(14);
                 int ringTop = _titleTop + Math.Max(0, (_titleHeight - ring) / 2);
@@ -796,7 +875,7 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
-            if (_mode == Mode.Word)
+            if (_mode == LookupCardMode.Word)
             {
                 float rightEdge = _starRect.Width > 0 ? _starRect.Left - S(8) : _clientWidth - pad;
                 rightEdge -= PaintHeaderBadges(g, rightEdge);
@@ -822,7 +901,7 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
-            bool isError = _mode == Mode.Error;
+            bool isError = _mode == LookupCardMode.Error;
             float headerRight = _copyRect.Width > 0 ? _copyRect.Left - S(8) : _clientWidth - pad;
             headerRight -= PaintHeaderBadges(g, headerRight);
             string header = isError ? "查询失败" : "句子翻译";
@@ -872,7 +951,7 @@ namespace ScreenDict.UI.Popup
 
         private void PaintChromeButtons(Graphics g)
         {
-            if (_mode == Mode.Word)
+            if (_mode == LookupCardMode.Word)
             {
                 PaintIconButton(g, _starRect, CardHit.Save, _saved ? PopupTheme.Star : PopupTheme.TextSecondary);
                 PaintIconButton(g, _audioRect, CardHit.Audio, PopupTheme.TextSecondary);
