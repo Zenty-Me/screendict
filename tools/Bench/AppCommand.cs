@@ -880,7 +880,7 @@ namespace ScreenDict.Bench
             {
                 var rect = WindowProbe.RectOf(launcher);
                 if (rect.HasValue && rect.Value.Height > hintRect.Value.Height + QuickCardGrowth) return true;
-                Thread.Sleep(50);
+                WindowProbe.PumpSleep(50);
             }
             return false;
         }
@@ -931,9 +931,10 @@ namespace ScreenDict.Bench
                     }
 
                     // One ASCII character stays under the auto-lookup threshold; only Enter may act.
+                    // Characters go straight into the edit box: the desktop's IME is irrelevant here.
                     var hintHeight = WindowProbe.RectOf(launcher);
-                    InputSim.TypeAscii("c");
-                    Thread.Sleep(1200);
+                    InputSim.PostText(input, "c");
+                    WindowProbe.PumpSleep(1200);
                     var typed = WindowProbe.TextOf(input);
                     var singleHeight = WindowProbe.RectOf(launcher);
                     var singleOk = hintHeight.HasValue && singleHeight.HasValue &&
@@ -945,7 +946,7 @@ namespace ScreenDict.Bench
                         HeightOrZero(singleHeight) + " foreground=" + WindowProbe.IsForeground(launcher));
 
                     // The second character crosses the threshold: the card must land in this window.
-                    InputSim.TypeAscii("andle");
+                    InputSim.PostText(input, "andle");
                     var grew = WaitCardGrowth(launcher, hintHeight, 8000);
                     var query = WindowProbe.TextOf(input);
                     var inline = grew &&
@@ -953,7 +954,7 @@ namespace ScreenDict.Bench
                                  WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
                     // Enter re-runs the same lookup in place instead of closing the launcher.
                     InputSim.Enter();
-                    Thread.Sleep(1500);
+                    WindowProbe.PumpSleep(1500);
                     var keptAfterEnter = WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher &&
                                          WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
                     result.Check(inline && keptAfterEnter &&
@@ -1831,13 +1832,42 @@ namespace ScreenDict.Bench
             return found;
         }
 
+        private const int WmGetText = 0x000D;
+        private const int SmtoAbortIfHung = 0x0002;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam,
+            StringBuilder lParam, uint flags, uint timeout, out IntPtr result);
+
         /// <summary>Current window text, used to prove typed characters reached a control.</summary>
+        /// <remarks>
+        /// GetWindowText cannot be used here: for a window owned by another process it returns the
+        /// caption only, and an edit box has none, so a filled input box always read as empty.
+        /// </remarks>
         public static string TextOf(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return "";
             var text = new StringBuilder(256);
-            GetWindowText(hwnd, text, text.Capacity);
-            return text.ToString();
+            IntPtr result;
+            var ok = SendMessageTimeout(hwnd, WmGetText, new IntPtr(text.Capacity), text,
+                SmtoAbortIfHung, 1000, out result);
+            return ok == IntPtr.Zero ? "" : text.ToString();
+        }
+
+        /// <summary>
+        /// Sleeps in short slices while pumping queued messages. A caller that blocks this thread for
+        /// seconds without pumping makes the windows it owns unresponsive, and Windows then swaps them
+        /// for a ghost window whose HWND differs from the one the check captured.
+        /// </summary>
+        public static void PumpSleep(int ms)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < ms)
+            {
+                Application.DoEvents();
+                Thread.Sleep(20);
+            }
+            Application.DoEvents();
         }
 
         public static IntPtr WaitVisibleHandle(uint processId, string title, int timeoutMs)
@@ -1848,7 +1878,7 @@ namespace ScreenDict.Bench
                 var hwnd = FindVisibleHandle(processId, title);
                 if (hwnd != IntPtr.Zero) return hwnd;
                 if (watch.ElapsedMilliseconds >= timeoutMs) return IntPtr.Zero;
-                Thread.Sleep(40);
+                PumpSleep(40);
             }
         }
 
@@ -1858,7 +1888,7 @@ namespace ScreenDict.Bench
             while (watch.ElapsedMilliseconds < timeoutMs)
             {
                 if (FindVisibleHandle(processId, title) == IntPtr.Zero) return true;
-                Thread.Sleep(40);
+                PumpSleep(40);
             }
             return false;
         }
@@ -1894,7 +1924,7 @@ namespace ScreenDict.Bench
             while (watch.ElapsedMilliseconds < timeoutMs)
             {
                 if (IsForeground(hwnd)) return true;
-                Thread.Sleep(50);
+                PumpSleep(50);
             }
             return false;
         }
@@ -2341,6 +2371,16 @@ namespace ScreenDict.Bench
             if (hwnd == IntPtr.Zero) return;
             PostMessage(hwnd, WmChar, new IntPtr(ch), IntPtr.Zero);
             Thread.Sleep(80);
+        }
+
+        /// <summary>
+        /// Posts ASCII text one character at a time. Unlike <see cref="TypeAscii"/> this never enters
+        /// the desktop keyboard queue, so an active IME cannot divert the characters into its
+        /// pre-edit buffer and leave the target control empty.
+        /// </summary>
+        public static void PostText(IntPtr hwnd, string text)
+        {
+            foreach (var ch in text) PostChar(hwnd, ch);
         }
 
         public static void Escape()
