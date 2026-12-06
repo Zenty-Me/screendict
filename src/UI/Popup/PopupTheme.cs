@@ -9,22 +9,23 @@ namespace ScreenDict.UI.Popup
     /// <summary>Shared palette, fonts and paint helpers for the popup windows.</summary>
     internal static class PopupTheme
     {
-        public static readonly Color Background = Color.FromArgb(253, 253, 254);
-        public static readonly Color FooterBackground = Color.FromArgb(247, 248, 250);
-        public static readonly Color Border = Color.FromArgb(226, 229, 234);
-        public static readonly Color Divider = Color.FromArgb(236, 238, 242);
-        public static readonly Color TextPrimary = Color.FromArgb(27, 31, 36);
-        public static readonly Color TextSecondary = Color.FromArgb(104, 112, 122);
-        public static readonly Color Hint = Color.FromArgb(152, 159, 168);
-        public static readonly Color Accent = Color.FromArgb(79, 70, 229); // #4F46E5
-        public static readonly Color AccentHover = Color.FromArgb(67, 56, 202);
-        public static readonly Color AccentPressed = Color.FromArgb(55, 48, 163);
-        public static readonly Color AccentSoft = Color.FromArgb(238, 239, 253);
-        public static readonly Color Star = Color.FromArgb(240, 168, 40);
-        public static readonly Color Error = Color.FromArgb(214, 69, 69);
-        public static readonly Color ButtonBackground = Color.FromArgb(239, 242, 246);
-        public static readonly Color ButtonHover = Color.FromArgb(229, 234, 240);
-        public static readonly Color DisabledBackground = Color.FromArgb(235, 237, 240);
+        // Porcelain light palette. These are the single source for GDI+ paint and WpfTheme.
+        public static readonly Color Background = Color.FromArgb(255, 255, 255); // Surface #FFFFFF
+        public static readonly Color FooterBackground = Color.FromArgb(247, 248, 250); // SecondarySurface #F7F8FA
+        public static readonly Color Border = Color.FromArgb(229, 231, 235); // #E5E7EB
+        public static readonly Color Divider = Color.FromArgb(20, 0, 0, 0); // Hairline #14000000
+        public static readonly Color TextPrimary = Color.FromArgb(29, 29, 31); // Text #1D1D1F
+        public static readonly Color TextSecondary = Color.FromArgb(110, 110, 115); // #6E6E73
+        public static readonly Color Hint = Color.FromArgb(142, 142, 147); // #8E8E93
+        public static readonly Color Accent = Color.FromArgb(0, 122, 255); // #007AFF
+        public static readonly Color AccentHover = Color.FromArgb(0, 102, 214); // Hover #0066D6
+        public static readonly Color AccentPressed = Color.FromArgb(0, 85, 179); // Pressed #0055B3
+        public static readonly Color AccentSoft = Color.FromArgb(234, 243, 255); // #EAF3FF
+        public static readonly Color Star = Color.FromArgb(255, 159, 10); // #FF9F0A
+        public static readonly Color Error = Color.FromArgb(255, 59, 48); // #FF3B30
+        public static readonly Color ButtonBackground = Color.FromArgb(242, 244, 247); // Control #F2F4F7
+        public static readonly Color ButtonHover = Color.FromArgb(233, 236, 241);
+        public static readonly Color DisabledBackground = Color.FromArgb(245, 246, 249);
 
         private static readonly StringFormat Tight = CreateTightFormat();
 

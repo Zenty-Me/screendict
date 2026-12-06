@@ -75,6 +75,21 @@ foreach ($ref in $references) {
     if (-not (Test-Path -LiteralPath $ref)) { Fail "Missing reference assembly: $ref" }
 }
 
+# --- WPF: only the two targets that host WPF content -------------------------
+if ($Target -eq 'App' -or $Target -eq 'Popup') {
+    $wpfReferences = @(
+        (Join-Path $fxDir 'WPF\PresentationCore.dll'),
+        (Join-Path $fxDir 'WPF\PresentationFramework.dll'),
+        (Join-Path $fxDir 'WPF\WindowsBase.dll'),
+        (Join-Path $fxDir 'WPF\WindowsFormsIntegration.dll'),
+        (Join-Path $fxDir 'System.Xaml.dll')
+    )
+    foreach ($ref in $wpfReferences) {
+        if (-not (Test-Path -LiteralPath $ref)) { Fail "Missing WPF reference assembly: $ref" }
+    }
+    $references += $wpfReferences
+}
+
 # --- target definition: roots (recursive *.cs), explicit files, kind ---------
 $roots = @()
 $explicit = @()
