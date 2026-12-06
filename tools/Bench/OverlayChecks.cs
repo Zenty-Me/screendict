@@ -414,6 +414,11 @@ namespace ScreenDict.Bench
                 if (TextRules.CanAutoLookup(char.ConvertFromUtf32(0x3FFFF))) return "noncharacter U+3FFFF accepted";
                 if (TextRules.CanAutoLookup(char.ConvertFromUtf32(0x2A6E0))) return "unassigned plane 2 gap accepted";
 
+                // Kana ranges are assigned letters only: U+3040 is unassigned and U+30FB is a middle dot.
+                if (TextRules.CanAutoLookup("\u3040")) return "unassigned U+3040 accepted";
+                if (TextRules.CanAutoLookup("\u30FB")) return "katakana middle dot accepted";
+                if (!TextRules.CanAutoLookup(char.ConvertFromUtf32(0x1B001))) return "hentaigana U+1B001 rejected";
+
                 // Whitespace, lone surrogates and non-CJK symbols never trigger a lookup.
                 if (TextRules.CanAutoLookup(null)) return "null accepted";
                 if (TextRules.CanAutoLookup("")) return "empty accepted";

@@ -137,9 +137,15 @@ namespace ScreenDict.Core
             if (cp >= 0x2F800 && cp <= 0x2FA1F) return true; // Han: Compatibility Supplement
             if (cp >= 0x30000 && cp <= 0x3134F) return true; // Han: Extension G
             if (cp >= 0x31350 && cp <= 0x323AF) return true; // Han: Extension H
-            if (cp >= 0x3040 && cp <= 0x30FF) return true;   // Kana: Hiragana and Katakana
+            if (cp >= 0x3041 && cp <= 0x3096) return true;   // Kana: Hiragana letters
+            if (cp >= 0x309D && cp <= 0x309F) return true;   // Kana: Hiragana iteration and digraph marks
+            if (cp >= 0x30A1 && cp <= 0x30FA) return true;   // Kana: Katakana letters
+            if (cp >= 0x30FC && cp <= 0x30FF) return true;   // Kana: Katakana marks
             if (cp >= 0x31F0 && cp <= 0x31FF) return true;   // Kana: Katakana Phonetic Extensions
             if (cp >= 0xFF66 && cp <= 0xFF9F) return true;   // Kana: Halfwidth Katakana
+            if (cp >= 0x1B000 && cp <= 0x1B0FF) return true; // Kana: Kana Supplement
+            if (cp >= 0x1B100 && cp <= 0x1B12F) return true; // Kana: Kana Extended-A
+            if (cp >= 0x1B130 && cp <= 0x1B16F) return true; // Kana: Small Kana Extension
             if (cp >= 0xAC00 && cp <= 0xD7AF) return true;   // Hangul Syllables
             if (cp >= 0x1100 && cp <= 0x11FF) return true;   // Hangul Jamo
             if (cp >= 0x3130 && cp <= 0x318F) return true;   // Hangul Compatibility Jamo

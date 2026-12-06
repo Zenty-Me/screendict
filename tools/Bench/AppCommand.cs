@@ -967,22 +967,28 @@ namespace ScreenDict.Bench
                     var repeatSingle = WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
                     var repeatQuery = WindowProbe.TextOf(input);
                     // Enter re-runs the same lookup in place instead of closing the launcher.
+                    var beforeEnterLine = driver.CountTimingLines();
                     InputSim.Enter();
-                    WindowProbe.PumpSleep(1500);
+                    Dictionary<string, object> enterRecord;
+                    var enterSettled = driver.WaitTimingAfter(beforeEnterLine, out enterRecord, 8000);
+                    var enterChars = enterRecord == null ? -1 : (int)Num(enterRecord, "chars");
+                    var enterText = enterRecord == null ? "<missing>" : Str(enterRecord, "text");
                     var keptAfterEnter = WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher &&
                                          WindowProbe.CountVisible(driver.ProcessId, PopupTitle) == 1;
-                    result.Check(inline && keptAfterEnter &&
+                    result.Check(inline && keptAfterEnter && enterSettled &&
+                                 enterChars == 6 && string.IsNullOrEmpty(enterText) &&
                                  string.Equals(query, "candle", StringComparison.OrdinalIgnoreCase) &&
                                  recordChars == 6 && string.IsNullOrEmpty(recordText) &&
                                  sameWindow && repeatSingle && repeatForeground &&
                                  string.Equals(repeatQuery, "candle", StringComparison.OrdinalIgnoreCase),
                         "workflow/quick_inline",
-                        "the typed card settled in the launcher window, a repeat Alt+Q kept it, and Enter kept it there",
+                        "the typed card settled in the launcher window, a repeat Alt+Q kept it, and Enter reran the lookup there",
                         "grew=" + grew + " settled=" + settled + " ok=" + recordOk + " chars=" +
                         recordChars + " text='" + recordText + "' query='" + query + "' inline=" + inline +
                         " sameWindow=" + sameWindow + " repeatSingle=" + repeatSingle + " repeatForeground=" +
                         repeatForeground + " repeatQuery='" + repeatQuery + "' afterEnter=" +
-                        keptAfterEnter + " titles=" + WindowProbe.TitlesText(driver.ProcessId));
+                        keptAfterEnter + " enterSettled=" + enterSettled + " enterChars=" + enterChars +
+                        " enterText='" + enterText + "' titles=" + WindowProbe.TitlesText(driver.ProcessId));
 
                     // Esc is the explicit close: hide the launcher and hand the foreground back.
                     InputSim.Escape();
