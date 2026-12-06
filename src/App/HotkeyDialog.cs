@@ -1,43 +1,69 @@
 using System;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace ScreenDict.App
 {
+    /// <summary>Tone of the reserved feedback banner below the hotkey card.</summary>
+    internal enum HotkeyDialogTone
+    {
+        Info,
+        Error,
+        Warning
+    }
+
     /// <summary>
-    /// Dual-hotkey editor (capture + quick lookup). Per-monitor V2 DPI aware: every metric is a
-    /// logical pixel value scaled by the current DPI and all fonts use GraphicsUnit.Pixel, so the
-    /// layout is identical at 100/125/150/200%.
+    /// Plain surface of the hotkey editor. It deliberately carries no WPF type, so the dialog
+    /// can be constructed and compiled without loading PresentationCore/PresentationFramework.
+    /// </summary>
+    internal interface IHotkeyDialogView : IDisposable
+    {
+        Control Host { get; }
+        bool HasKeyboardFocus { get; }
+
+        /// <summary>Window client size in physical pixels for the given monitor DPI.</summary>
+        Size MeasurePixels(int dpi);
+
+        void SetChords(string captureChord, string captureHint, string quickChord, string quickHint, bool legacy);
+        void SetRecording(int slot);
+        void FocusSlot(int slot);
+        void SetStatus(string text, HotkeyDialogTone tone);
+        void SetBusy(bool busy);
+        void ApplyCorners(IntPtr hwnd);
+
+        event Action<int> SlotActivated;
+        event Action<int> SlotFocusLost;
+        event Action RestoreRequested;
+        event Action SaveRequested;
+        event Action CancelRequested;
+        event Action EscapeRequested;
+        event Action<HotkeyChord> ChordEntered;
+    }
+
+    /// <summary>
+    /// Dual-hotkey editor (capture + quick lookup). The WinForms form keeps the modal lifecycle,
+    /// recording, validation and the async apply transaction; the visual tree lives in
+    /// HotkeyDialogView and is created lazily so startup never touches WPF.
     /// </summary>
     internal sealed class HotkeyDialog : Form
     {
         private const int WmDpiChanged = 0x02E0;
+        private const int SlotNone = -1;
         private const int SlotCapture = 0;
         private const int SlotQuick = 1;
+        private const string IdleHint = "快捷键修改后点击“保存”生效。";
 
         private readonly Func<HotkeyChord, HotkeyChord, Task<HotkeyApplyResult>> _applyAsync;
         private readonly HotkeyWindow _hotkeyWindow;
         private readonly bool _legacy;
         private readonly HotkeyChord[] _chords = new HotkeyChord[2];
-        private readonly HotkeySlot _captureSlot;
-        private readonly HotkeySlot _quickSlot;
-        private readonly Label _instruction;
-        private readonly Label _status;
-        private readonly Button _restore;
-        private readonly Button _save;
-        private readonly Button _cancel;
 
-        private Font _fontBody;
-        private Font _fontCaption;
-        private Font _fontSmall;
-        private Font _fontChord;
-        private Font _fontButton;
-
+        private IHotkeyDialogView _view;
         private int _dpi = 96;
-        private float _scale = 1f;
-        private int _activeSlot;
+        private int _recordingSlot = SlotNone;
         private bool _applying;
         private bool _recordingAttached;
 
@@ -74,189 +100,94 @@ namespace ScreenDict.App
             ShowIcon = false;
             HelpButton = false;
             KeyPreview = true;
-
-            _instruction = new Label();
-            _instruction.AutoSize = false;
-            _instruction.UseMnemonic = false;
-            _instruction.Text = "点击一个输入框，然后按下新的组合键（需包含 Ctrl、Alt 或 Shift）。Tab 切换输入框。";
-
-            _captureSlot = new HotkeySlot();
-            _captureSlot.Caption = "截屏翻译快捷键";
-            _captureSlot.Activated += delegate { SetActiveSlot(SlotCapture); };
-
-            _quickSlot = new HotkeySlot();
-            _quickSlot.Caption = "快捷查词框快捷键";
-            _quickSlot.SubText = "按下后直接弹出查词输入框";
-            _quickSlot.Activated += delegate { SetActiveSlot(SlotQuick); };
-            _quickSlot.Visible = !_legacy;
-
-            _status = new Label();
-            _status.AutoSize = false;
-            _status.UseMnemonic = false;
-            _status.TextAlign = ContentAlignment.MiddleLeft;
-            _status.ForeColor = StatusColor.Info;
-
-            _restore = new Button();
-            _restore.Text = "恢复默认";
-            _restore.Click += OnRestoreDefaults;
-
-            _save = new Button();
-            _save.Text = "保存";
-            _save.Click += OnSaveClick;
-
-            _cancel = new Button();
-            _cancel.Text = "取消";
-            _cancel.DialogResult = DialogResult.Cancel;
-
-            AcceptButton = _save;
-            CancelButton = _cancel;
-
-            Controls.Add(_instruction);
-            Controls.Add(_captureSlot);
-            Controls.Add(_quickSlot);
-            Controls.Add(_status);
-            Controls.Add(_restore);
-            Controls.Add(_save);
-            Controls.Add(_cancel);
-
-            UpdateSlotText();
-            SetStatus(_legacy
-                ? "按下新的快捷键组合，然后点击“保存”。"
-                : "两个快捷键不能相同，快速查词框不能占用自动派生的强制整句组合。", StatusColor.Info);
+            // Same porcelain surface as the WPF tree, so the first paint never flashes gray.
+            BackColor = ScreenDict.UI.Popup.PopupTheme.FooterBackground;
         }
 
         public int Modifiers { get { return _chords[SlotCapture].Modifiers; } }
         public int VirtualKey { get { return _chords[SlotCapture].VirtualKey; } }
 
-        // ------------------------------------------------------------------ DPI + layout
+        // ------------------------------------------------------------------ presentation
+
+        /// <summary>
+        /// Built once per handle. The nested factory is never inlined, which keeps the WPF
+        /// implementation types out of this class's JIT for the normal startup path.
+        /// </summary>
+        private static class ViewFactory
+        {
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static IHotkeyDialogView Create()
+            {
+                return new HotkeyDialogView();
+            }
+        }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             _dpi = HotkeyDialogNative.GetDpiForWindowSafe(Handle);
-            _scale = Math.Max(0.5f, _dpi / 96f);
-            RebuildFonts();
-            Relayout();
+            CreateView();
+        }
+
+        private void CreateView()
+        {
+            _view = ViewFactory.Create();
+            _view.SlotActivated += OnSlotActivated;
+            _view.SlotFocusLost += OnSlotFocusLost;
+            _view.RestoreRequested += OnRestoreDefaults;
+            _view.SaveRequested += OnSaveRequested;
+            _view.CancelRequested += OnCancelClicked;
+            _view.EscapeRequested += OnEscapeRequested;
+            _view.ChordEntered += OnChordEntered;
+            _view.ApplyCorners(Handle);
+
+            Control host = _view.Host;
+            host.Dock = DockStyle.Fill;
+            Controls.Add(host);
+
+            UpdateSlotText();
+            _view.SetStatus(IdleHint, HotkeyDialogTone.Info);
+            _view.SetBusy(false);
+            ApplySize();
+        }
+
+        private void ApplySize()
+        {
+            if (_view == null) return;
+            Control host = _view.Host;
+            // Touching Handle makes the island's rendering source exist, so MeasurePixels sees the
+            // scale it will really render with.
+            if (host != null && !host.IsHandleCreated && host.Handle == IntPtr.Zero) return;
+            Size pixels = _view.MeasurePixels(_dpi);
+            if (pixels.Width <= 0 || pixels.Height <= 0 || ClientSize == pixels) return;
+            ClientSize = pixels;
+            PerformLayout();
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WmDpiChanged)
-            {
-                int dpi = (int)(m.WParam.ToInt64() & 0xFFFF);
-                if (dpi <= 0) dpi = HotkeyDialogNative.GetDpiForWindowSafe(Handle);
-                if (dpi > 0)
-                {
-                    _dpi = dpi;
-                    _scale = Math.Max(0.5f, _dpi / 96f);
-                    RebuildFonts();
-                    Relayout();
-
-                    var suggested = (NativeRect)Marshal.PtrToStructure(m.LParam, typeof(NativeRect));
-                    if (suggested.Right > suggested.Left && suggested.Bottom > suggested.Top)
-                    {
-                        Location = new Point(suggested.Left, suggested.Top);
-                    }
-                    Invalidate(true);
-                }
-                return;
-            }
+            // Let WinForms update DeviceDpi first: ElementHost only relearns the scale through
+            // WinForms' DPI notifications, so swallowing this message leaves the WPF island stale.
             base.WndProc(ref m);
-        }
+            if (m.Msg != WmDpiChanged) return;
 
-        private void RebuildFonts()
-        {
-            DisposeFonts();
-            _fontBody = CreateFont("Microsoft YaHei UI", 12f, FontStyle.Regular);
-            _fontCaption = CreateFont("Microsoft YaHei UI", 12.5f, FontStyle.Bold);
-            _fontSmall = CreateFont("Microsoft YaHei UI", 11f, FontStyle.Regular);
-            _fontChord = CreateFont("Segoe UI", 17f, FontStyle.Bold);
-            _fontButton = CreateFont("Microsoft YaHei UI", 12f, FontStyle.Regular);
+            int dpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+            if (dpi <= 0) dpi = HotkeyDialogNative.GetDpiForWindowSafe(Handle);
+            if (dpi <= 0) return;
 
-            Font = _fontBody;
-            _instruction.Font = _fontBody;
-            _status.Font = _fontBody;
-            _restore.Font = _fontButton;
-            _save.Font = _fontButton;
-            _cancel.Font = _fontButton;
+            _dpi = dpi;
+            ApplySize();
 
-            _captureSlot.CaptionFont = _fontCaption;
-            _captureSlot.ChordFont = _fontChord;
-            _captureSlot.SubFont = _fontSmall;
-            _quickSlot.CaptionFont = _fontCaption;
-            _quickSlot.ChordFont = _fontChord;
-            _quickSlot.SubFont = _fontSmall;
-        }
-
-        private Font CreateFont(string family, float pixels, FontStyle style)
-        {
-            return new Font(family, Math.Max(1f, pixels * _scale), style, GraphicsUnit.Pixel);
-        }
-
-        private void Relayout()
-        {
-            if (_fontBody == null) return;
-
-            SuspendLayout();
-
-            int pad = S(18);
-            int width = S(520);
-            int inner = width - pad * 2;
-            int inset = S(10);
-            int gap = inset / 2;
-            int slotHeight = inset * 2 + _fontCaption.Height + _fontChord.Height + _fontSmall.Height + gap;
-
-            _instruction.SetBounds(pad, pad, inner, _fontBody.Height + S(2));
-
-            int y = _instruction.Bottom + S(10);
-            _captureSlot.Inset = inset;
-            _captureSlot.SetBounds(pad, y, inner, slotHeight);
-            y = _captureSlot.Bottom + S(8);
-
-            if (!_legacy)
+            var suggested = (NativeRect)Marshal.PtrToStructure(m.LParam, typeof(NativeRect));
+            if (suggested.Right > suggested.Left && suggested.Bottom > suggested.Top)
             {
-                _quickSlot.Inset = inset;
-                _quickSlot.SetBounds(pad, y, inner, slotHeight);
-                y = _quickSlot.Bottom + S(8);
+                Location = new Point(suggested.Left, suggested.Top);
             }
-            else
-            {
-                _quickSlot.SetBounds(0, 0, 0, 0);
-            }
+            Invalidate(true);
 
-            int statusHeight = MeasureStatusHeight(inner);
-            _status.SetBounds(pad, y, inner, statusHeight);
-            y = _status.Bottom + S(12);
-
-            int buttonWidth = S(96);
-            int buttonHeight = S(32);
-            _restore.SetBounds(pad, y, buttonWidth, buttonHeight);
-            _cancel.SetBounds(width - pad - buttonWidth, y, buttonWidth, buttonHeight);
-            _save.SetBounds(_cancel.Left - S(8) - buttonWidth, y, buttonWidth, buttonHeight);
-            y += buttonHeight + pad;
-
-            ClientSize = new Size(width, y);
-            ResumeLayout(true);
-            PerformLayout();
-        }
-
-        private int MeasureStatusHeight(int width)
-        {
-            int minimum = _fontBody.Height * 2 + S(4);
-            string text = _status.Text;
-            if (string.IsNullOrEmpty(text)) return minimum;
-
-            Size measured = TextRenderer.MeasureText(text, _status.Font,
-                new Size(Math.Max(1, width), int.MaxValue),
-                TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix);
-            return Math.Max(minimum, measured.Height + S(4));
-        }
-
-        /// <summary>Scaled logical pixel value.</summary>
-        private int S(int logical)
-        {
-            int value = (int)Math.Round(logical * _scale);
-            return value < 1 ? 1 : value;
+            // WinForms recalculates the non-client metrics of the new monitor after this message, which
+            // would leave a blank strip at the bottom. Re-apply once that has happened.
+            if (IsHandleCreated) BeginInvoke((Action)ApplySize);
         }
 
         // ------------------------------------------------------------------ lifecycle
@@ -265,7 +196,7 @@ namespace ScreenDict.App
         {
             base.OnShown(e);
             AttachRecording();
-            SetActiveSlot(SlotCapture);
+            if (_view != null) _view.FocusSlot(SlotCapture);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -289,7 +220,11 @@ namespace ScreenDict.App
             if (disposing)
             {
                 DetachRecording();
-                DisposeFonts();
+                if (_view != null)
+                {
+                    _view.Dispose();
+                    _view = null;
+                }
             }
             base.Dispose(disposing);
         }
@@ -298,6 +233,8 @@ namespace ScreenDict.App
         {
             if (_hotkeyWindow == null || _recordingAttached) return;
             _hotkeyWindow.ChordRecorded += OnChordRecorded;
+            // Hotkeys stay paused for the whole modal dialog; otherwise Alt+Z would fire a
+            // capture behind it. Recorded presses still reach ChordRecorded while paused.
             _hotkeyWindow.SetRecordingMode(true);
             _recordingAttached = true;
         }
@@ -305,6 +242,7 @@ namespace ScreenDict.App
         private void DetachRecording()
         {
             if (_hotkeyWindow == null) return;
+            _recordingSlot = SlotNone;
             if (_recordingAttached)
             {
                 _hotkeyWindow.ChordRecorded -= OnChordRecorded;
@@ -313,52 +251,35 @@ namespace ScreenDict.App
             _hotkeyWindow.SetRecordingMode(false);
         }
 
-        private void DisposeFonts()
-        {
-            DisposeFont(_fontBody);
-            DisposeFont(_fontCaption);
-            DisposeFont(_fontSmall);
-            DisposeFont(_fontChord);
-            DisposeFont(_fontButton);
-            _fontBody = null;
-            _fontCaption = null;
-            _fontSmall = null;
-            _fontChord = null;
-            _fontButton = null;
-        }
-
-        private static void DisposeFont(Font font)
-        {
-            if (font == null) return;
-            try { font.Dispose(); }
-            catch (Exception) { }
-        }
-
         // ------------------------------------------------------------------ keyboard
 
+        /// <summary>
+        /// Fallback path for the rare case the WPF tree lost keyboard focus; the view normally
+        /// forwards the same semantic requests.
+        /// </summary>
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
-            if (e.Handled) return;
-
-            if (_applying)
-            {
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-                return;
-            }
+            if (e.Handled || _view == null || _view.HasKeyboardFocus) return;
 
             if (e.KeyCode == Keys.Escape)
             {
                 e.Handled = true;
                 e.SuppressKeyPress = true;
-                DialogResult = DialogResult.Cancel;
-                Close();
+                OnEscapeRequested();
                 return;
             }
 
-            // Lone modifiers are not a chord; swallow them so they never reach another control.
+            if (e.KeyCode == Keys.Enter && (e.Modifiers & (Keys.Control | Keys.Alt | Keys.Shift)) == 0)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                OnSaveRequested();
+                return;
+            }
+
             if (e.KeyCode == Keys.None || HotkeyChord.IsModifierKey((int)e.KeyCode)) return;
+            if (_recordingSlot == SlotNone) return;
 
             int modifiers = 0;
             if (e.Control) modifiers |= HotkeyWindow.ModControl;
@@ -367,77 +288,148 @@ namespace ScreenDict.App
 
             e.Handled = true;
             e.SuppressKeyPress = true;
-
-            if (modifiers == 0)
-            {
-                SetStatus("组合键必须包含 Ctrl、Alt 或 Shift，请按住修饰键再按其他键。", StatusColor.Error);
-                return;
-            }
-
-            RecordChord(new HotkeyChord(modifiers, (int)e.KeyCode));
+            OnChordEntered(new HotkeyChord(modifiers, (int)e.KeyCode));
         }
 
         protected override bool ProcessDialogKey(Keys keyData)
         {
             Keys key = keyData & Keys.KeyCode;
-
-            if (key == Keys.Tab)
+            if (_view != null)
             {
-                if (!_legacy && (keyData & (Keys.Control | Keys.Alt)) == 0)
-                    SetActiveSlot(_activeSlot == SlotCapture ? SlotQuick : SlotCapture);
-                return true;
+                if (key == Keys.Tab)
+                {
+                    if (!_view.HasKeyboardFocus)
+                    {
+                        _view.FocusSlot(_recordingSlot == SlotNone ? SlotCapture : _recordingSlot);
+                        return true;
+                    }
+                    return false;
+                }
+                if (key == Keys.Enter && (keyData & (Keys.Control | Keys.Alt)) == 0)
+                {
+                    OnSaveRequested();
+                    return true;
+                }
+                if (key == Keys.Escape)
+                {
+                    OnEscapeRequested();
+                    return true;
+                }
             }
-
-            // Modifier+Enter is a recordable chord, not the default button.
-            if ((key == Keys.Enter || key == Keys.Return) && (keyData & (Keys.Control | Keys.Alt)) != 0)
-                return false;
-
             return base.ProcessDialogKey(keyData);
         }
 
-        private void SetActiveSlot(int slot)
+        // ------------------------------------------------------------------ view events
+
+        private void OnSlotActivated(int slot)
         {
+            if (_applying || _view == null) return;
             if (_legacy) slot = SlotCapture;
-            if (slot != SlotCapture && slot != SlotQuick) slot = SlotCapture;
-            if (slot == SlotQuick && _legacy) slot = SlotCapture;
+            if (slot != SlotCapture && slot != SlotQuick) return;
 
-            _activeSlot = slot;
-            _captureSlot.Active = slot == SlotCapture;
-            _quickSlot.Active = slot == SlotQuick;
-            _captureSlot.Invalidate();
-            _quickSlot.Invalidate();
+            if (_recordingSlot == slot)
+            {
+                SetRecording(SlotNone);
+                _view.SetStatus(IdleHint, HotkeyDialogTone.Info);
+                return;
+            }
 
-            HotkeySlot target = slot == SlotCapture ? _captureSlot : _quickSlot;
-            if (target.CanFocus && !target.Focused) target.Focus();
+            SetRecording(slot);
+            _view.FocusSlot(slot);
+            _view.SetStatus("请按下新的组合键，需包含 Ctrl、Alt 或 Shift。", HotkeyDialogTone.Info);
+        }
+
+        private void OnSlotFocusLost(int slot)
+        {
+            if (_applying || _recordingSlot != slot || _view == null) return;
+            SetRecording(SlotNone);
+            _view.SetStatus(IdleHint, HotkeyDialogTone.Info);
+        }
+
+        private void OnEscapeRequested()
+        {
+            if (_applying || _view == null) return;
+
+            if (_recordingSlot != SlotNone)
+            {
+                SetRecording(SlotNone);
+                _view.SetStatus("已取消录制。", HotkeyDialogTone.Info);
+                return;
+            }
+
+            DialogResult = DialogResult.Cancel;
+            Close();
+        }
+
+        private void OnCancelClicked()
+        {
+            if (_applying) return;
+            DialogResult = DialogResult.Cancel;
+            Close();
+        }
+
+        private void OnChordEntered(HotkeyChord chord)
+        {
+            if (_applying || _recordingSlot == SlotNone) return;
+
+            if (!chord.IsValid)
+            {
+                if (_view != null)
+                {
+                    _view.SetStatus("组合键必须包含 Ctrl、Alt 或 Shift，请按住修饰键再按其他键。", HotkeyDialogTone.Error);
+                }
+                return;
+            }
+
+            RecordChord(chord);
         }
 
         private void OnChordRecorded(HotkeyChord chord)
         {
-            if (_applying || !chord.IsValid) return;
+            if (_applying || _recordingSlot == SlotNone || !chord.IsValid) return;
             RecordChord(chord);
         }
 
         private void RecordChord(HotkeyChord chord)
         {
-            _chords[_activeSlot] = chord;
+            int slot = _recordingSlot;
+            if (slot == SlotNone) return;
+
+            _chords[slot] = chord;
             UpdateSlotText();
-            SetStatus("已记录 " + chord.Format() + "，点击“保存”应用。", StatusColor.Info);
+            SetRecording(SlotNone);
+            if (_view != null)
+            {
+                _view.SetStatus("已记录 " + chord.Format() + "，点击“保存”应用。", HotkeyDialogTone.Info);
+                _view.FocusSlot(slot);
+            }
+        }
+
+        private void SetRecording(int slot)
+        {
+            _recordingSlot = slot;
+            if (_view != null) _view.SetRecording(slot);
         }
 
         // ------------------------------------------------------------------ commands
 
-        private void OnRestoreDefaults(object sender, EventArgs e)
+        private void OnRestoreDefaults()
         {
+            if (_applying || _view == null) return;
+
             _chords[SlotCapture] = new HotkeyChord(HotkeyWindow.ModAlt, (int)Keys.Z);
             _chords[SlotQuick] = new HotkeyChord(HotkeyWindow.ModAlt, (int)Keys.Q);
             UpdateSlotText();
-            SetActiveSlot(SlotCapture);
-            SetStatus("已恢复默认快捷键（Alt+Z / Alt+Q），点击“保存”应用。", StatusColor.Info);
+            SetRecording(SlotNone);
+            _view.FocusSlot(SlotCapture);
+            _view.SetStatus(_legacy
+                ? "已恢复默认快捷键（Alt+Z），点击“保存”应用。"
+                : "已恢复默认快捷键（Alt+Z / Alt+Q），点击“保存”应用。", HotkeyDialogTone.Info);
         }
 
-        private async void OnSaveClick(object sender, EventArgs e)
+        private async void OnSaveRequested()
         {
-            if (_applying) return;
+            if (_applying || _view == null) return;
 
             HotkeyChord capture = _chords[SlotCapture];
             HotkeyChord quick = _chords[SlotQuick];
@@ -445,7 +437,8 @@ namespace ScreenDict.App
             string error;
             if (!ValidateChords(capture, quick, out error))
             {
-                SetStatus(error, StatusColor.Error);
+                SetRecording(SlotNone);
+                _view.SetStatus(error, HotkeyDialogTone.Error);
                 return;
             }
 
@@ -456,10 +449,10 @@ namespace ScreenDict.App
                 return;
             }
 
-            int slotBeforeApply = _activeSlot;
             _applying = true;
-            SetBusy(true);
-            SetStatus("正在应用快捷键…", StatusColor.Info);
+            SetRecording(SlotNone);
+            _view.SetBusy(true);
+            _view.SetStatus("正在应用快捷键…", HotkeyDialogTone.Info);
 
             HotkeyApplyResult result;
             try
@@ -472,21 +465,20 @@ namespace ScreenDict.App
             }
 
             _applying = false;
-            SetBusy(false);
-            // Disabling the buttons moves the focus, which must not silently switch the recorder slot.
-            SetActiveSlot(slotBeforeApply);
+            if (_view == null || IsDisposed) return;
+            _view.SetBusy(false);
 
             if (result == null) result = HotkeyApplyResult.Fail("应用快捷键失败，请重试。");
 
             if (!result.Applied)
             {
-                SetStatus(string.IsNullOrEmpty(result.Error) ? "应用快捷键失败，请重试。" : result.Error, StatusColor.Error);
+                _view.SetStatus(string.IsNullOrEmpty(result.Error) ? "应用快捷键失败，请重试。" : result.Error, HotkeyDialogTone.Error);
                 return;
             }
 
             if (!string.IsNullOrEmpty(result.Warning))
             {
-                SetStatus(result.Warning, StatusColor.Warning);
+                _view.SetStatus(result.Warning, HotkeyDialogTone.Warning);
                 MessageBox.Show(this, result.Warning, "快捷键已更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 
@@ -527,29 +519,15 @@ namespace ScreenDict.App
             return true;
         }
 
-        private void SetBusy(bool busy)
-        {
-            _restore.Enabled = !busy;
-            _save.Enabled = !busy;
-            _cancel.Enabled = !busy;
-            _captureSlot.Enabled = !busy;
-            _quickSlot.Enabled = !busy;
-        }
-
-        private void SetStatus(string text, Color color)
-        {
-            _status.Text = text ?? string.Empty;
-            _status.ForeColor = color;
-            Relayout();
-        }
-
         private void UpdateSlotText()
         {
-            _captureSlot.ChordText = _chords[SlotCapture].Format();
-            _captureSlot.SubText = DerivedHint();
-            _quickSlot.ChordText = _chords[SlotQuick].Format();
-            _captureSlot.Invalidate();
-            _quickSlot.Invalidate();
+            if (_view == null) return;
+            _view.SetChords(
+                _chords[SlotCapture].Format(),
+                DerivedHint(),
+                _chords[SlotQuick].Format(),
+                "按下后直接弹出查词输入框",
+                _legacy);
         }
 
         private string DerivedHint()
@@ -558,117 +536,6 @@ namespace ScreenDict.App
             if (!capture.IsValid) return "自动派生强制整句快捷键";
             if ((capture.Modifiers & HotkeyWindow.ModShift) != 0) return "已包含 Shift，不派生强制整句";
             return "自动派生强制整句：" + capture.WithShift().Format();
-        }
-
-        private static class StatusColor
-        {
-            public static readonly Color Info = Color.FromArgb(88, 88, 88);
-            public static readonly Color Error = Color.FromArgb(190, 24, 24);
-            public static readonly Color Warning = Color.FromArgb(168, 104, 0);
-        }
-
-        // ------------------------------------------------------------------ slot control
-
-        /// <summary>Focusable hotkey slot: caption, chord and hint, highlighted while active.</summary>
-        private sealed class HotkeySlot : Control
-        {
-            private static readonly Color BorderIdle = Color.FromArgb(202, 202, 202);
-            private static readonly Color BorderActive = Color.FromArgb(0, 120, 215);
-            private static readonly Color BackIdle = Color.FromArgb(250, 250, 250);
-            private static readonly Color BackActive = Color.FromArgb(236, 246, 255);
-            private static readonly Color TextStrong = Color.FromArgb(28, 28, 28);
-            private static readonly Color TextWeak = Color.FromArgb(118, 118, 118);
-            private static readonly Color Placeholder = Color.FromArgb(150, 150, 150);
-
-            public string Caption = string.Empty;
-            public string SubText = string.Empty;
-            public string ChordText = string.Empty;
-            public bool Active;
-            public int Inset = 10;
-
-            public Font CaptionFont;
-            public Font ChordFont;
-            public Font SubFont;
-
-            public event EventHandler Activated;
-
-            public HotkeySlot()
-            {
-                SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
-                    | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                TabStop = true;
-                Cursor = Cursors.Hand;
-            }
-
-            protected override void OnMouseDown(MouseEventArgs e)
-            {
-                base.OnMouseDown(e);
-                if (!Focused) Focus();
-                RaiseActivated();
-            }
-
-            protected override void OnEnter(EventArgs e)
-            {
-                base.OnEnter(e);
-                RaiseActivated();
-                Invalidate();
-            }
-
-            protected override void OnLeave(EventArgs e)
-            {
-                base.OnLeave(e);
-                Invalidate();
-            }
-
-            private void RaiseActivated()
-            {
-                EventHandler handler = Activated;
-                if (handler != null) handler(this, EventArgs.Empty);
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                Graphics g = e.Graphics;
-                bool active = Active || Focused;
-
-                using (var back = new SolidBrush(active ? BackActive : BackIdle))
-                {
-                    g.FillRectangle(back, ClientRectangle);
-                }
-
-                using (var pen = new Pen(active ? BorderActive : BorderIdle, active ? 2f : 1f))
-                {
-                    Rectangle border = ClientRectangle;
-                    border.Width -= 1;
-                    border.Height -= 1;
-                    g.DrawRectangle(pen, border);
-                }
-
-                if (CaptionFont == null || ChordFont == null || SubFont == null) return;
-
-                int inset = Math.Max(1, Inset);
-                int gap = inset / 2;
-                int width = Math.Max(1, Width - inset * 2);
-                int y = inset;
-
-                DrawText(g, Caption, CaptionFont, new Rectangle(inset, y, width, CaptionFont.Height), TextWeak);
-                y += CaptionFont.Height + gap;
-
-                bool hasChord = !string.IsNullOrEmpty(ChordText);
-                DrawText(g, hasChord ? ChordText : "按下组合键…", ChordFont,
-                    new Rectangle(inset, y, width, ChordFont.Height), hasChord ? TextStrong : Placeholder);
-
-                int subY = Height - inset - SubFont.Height;
-                DrawText(g, SubText, SubFont, new Rectangle(inset, subY, width, SubFont.Height), TextWeak);
-            }
-
-            private static void DrawText(Graphics g, string text, Font font, Rectangle bounds, Color color)
-            {
-                if (string.IsNullOrEmpty(text) || bounds.Width <= 0 || bounds.Height <= 0) return;
-                TextRenderer.DrawText(g, text, font, bounds, color,
-                    TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine
-                    | TextFormatFlags.VerticalCenter);
-            }
         }
 
         // ------------------------------------------------------------------ native
