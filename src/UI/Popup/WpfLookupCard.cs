@@ -1,8 +1,11 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
@@ -25,6 +28,7 @@ namespace ScreenDict.UI.Popup
         private const double ButtonGapDip = 4d;
         private const double SectionGapDip = 8d;
         private const double BodyBottomDip = 10d;
+        private const double ScrollBarWidthDip = 8d;
 
         /// <summary>One wheel notch moves the content 40 physical pixels, like the GDI card.</summary>
         private const double WheelStepPx = 40d;
@@ -41,6 +45,8 @@ namespace ScreenDict.UI.Popup
         private TextBlock _badgeText;
         private Path _starIcon;
         private FrameworkElement _spinner;
+
+        private static Style _scrollBarStyle;
 
         private string _contentKey = "";
         private int _armedGeneration = -1;
@@ -63,7 +69,10 @@ namespace ScreenDict.UI.Popup
             PreviewMouseWheel += OnMouseWheel;
         }
 
-        /// <summary>Raised on a header press (the host starts a drag) or an action button press.</summary>
+        /// <summary>
+        /// Raised on a non-action press anywhere on the card (the host starts a drag) or on an
+        /// action button press.
+        /// </summary>
         internal event Action<CardHit> ActionRequested;
 
         /// <summary>
@@ -314,6 +323,9 @@ namespace ScreenDict.UI.Popup
             layout.Children.Add(_footer);
 
             _surface.Child = layout;
+            // Every press that no action control or scrollbar part claimed starts the drag, so the
+            // body and footer behave like the header instead of swallowing the press.
+            _surface.MouseLeftButtonDown += OnSurfaceMouseDown;
             Children.Add(_surface);
 
             _scrollTarget = restoreScroll;
@@ -364,8 +376,6 @@ namespace ScreenDict.UI.Popup
             }
 
             dock.Children.Add(BuildTitle());
-
-            header.MouseLeftButtonDown += OnHeaderMouseDown;
             return header;
         }
 
@@ -467,12 +477,15 @@ namespace ScreenDict.UI.Popup
             var scroller = new ScrollViewer
             {
                 Margin = new Thickness(PadDip, 0d, PadDip, 0d),
-                VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                // Auto brings the baseline page-scroll track back, and only when the body
+                // overflows; the slim template below keeps it passive instead of WPF chrome.
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 CanContentScroll = false,
                 Focusable = false,
                 Content = _body
             };
+            scroller.Resources.Add(typeof(ScrollBar), ScrollBarStyle());
             return scroller;
         }
 
@@ -921,12 +934,86 @@ namespace ScreenDict.UI.Popup
 
         // ------------------------------------------------------------ input/scroll
 
-        private void OnHeaderMouseDown(object sender, MouseButtonEventArgs e)
+        /// <summary>
+        /// A left press that no child claimed — header, body text or footer — starts the drag.
+        /// Action buttons and the scrollbar mark the press handled, so they never reach here.
+        /// </summary>
+        private void OnSurfaceMouseDown(object sender, MouseButtonEventArgs e)
         {
             if (e.Handled) return;
             e.Handled = true;
             RaiseAction(CardHit.Header);
         }
+
+        /// <summary>
+        /// Slim passive scrollbar built once: transparent track that still pages on click, a
+        /// rounded thumb, and no focus so the card never pulls focus from the host.
+        /// </summary>
+        private static Style ScrollBarStyle()
+        {
+            if (_scrollBarStyle != null) return _scrollBarStyle;
+
+            System.Drawing.Color thumb = WpfTheme.ColorOf(UiTone.Hint);
+            string fill = string.Format(CultureInfo.InvariantCulture,
+                "#{0:X2}{1:X2}{2:X2}{3:X2}", 110, thumb.R, thumb.G, thumb.B);
+            string xaml = ScrollBarStyleXaml
+                .Replace("__WIDTH__", ScrollBarWidthDip.ToString("0.##", CultureInfo.InvariantCulture))
+                .Replace("__THUMB__", fill);
+            _scrollBarStyle = (Style)XamlReader.Parse(xaml);
+            return _scrollBarStyle;
+        }
+
+        private const string ScrollBarStyleXaml =
+@"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+        xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+        TargetType='{x:Type ScrollBar}'>
+    <Setter Property='Width' Value='__WIDTH__'/>
+    <Setter Property='MinWidth' Value='0'/>
+    <Setter Property='Margin' Value='2,2,0,2'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='Focusable' Value='False'/>
+    <Setter Property='Template'>
+        <Setter.Value>
+            <ControlTemplate TargetType='{x:Type ScrollBar}'>
+                <Grid Background='Transparent'>
+                    <Track x:Name='PART_Track' Orientation='Vertical' IsDirectionReversed='True'>
+                        <Track.DecreaseRepeatButton>
+                            <RepeatButton Command='{x:Static ScrollBar.PageUpCommand}'
+                                          CommandTarget='{Binding RelativeSource={RelativeSource TemplatedParent}}'
+                                          Focusable='False'>
+                                <RepeatButton.Template>
+                                    <ControlTemplate TargetType='{x:Type RepeatButton}'>
+                                        <Border Background='Transparent'/>
+                                    </ControlTemplate>
+                                </RepeatButton.Template>
+                            </RepeatButton>
+                        </Track.DecreaseRepeatButton>
+                        <Track.Thumb>
+                            <Thumb Focusable='False' MinHeight='20'>
+                                <Thumb.Template>
+                                    <ControlTemplate TargetType='{x:Type Thumb}'>
+                                        <Border Background='__THUMB__' CornerRadius='3' Margin='1'/>
+                                    </ControlTemplate>
+                                </Thumb.Template>
+                            </Thumb>
+                        </Track.Thumb>
+                        <Track.IncreaseRepeatButton>
+                            <RepeatButton Command='{x:Static ScrollBar.PageDownCommand}'
+                                          CommandTarget='{Binding RelativeSource={RelativeSource TemplatedParent}}'
+                                          Focusable='False'>
+                                <RepeatButton.Template>
+                                    <ControlTemplate TargetType='{x:Type RepeatButton}'>
+                                        <Border Background='Transparent'/>
+                                    </ControlTemplate>
+                                </RepeatButton.Template>
+                            </RepeatButton>
+                        </Track.IncreaseRepeatButton>
+                    </Track>
+                </Grid>
+            </ControlTemplate>
+        </Setter.Value>
+    </Setter>
+</Style>";
 
         private void OnMouseWheel(object sender, MouseWheelEventArgs e)
         {
