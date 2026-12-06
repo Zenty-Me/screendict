@@ -5,12 +5,60 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ScreenDict.Core;
 
 namespace ScreenDict.UI.Popup
 {
+    internal enum InPlaceToolbarMode
+    {
+        Loading,
+        Translated,
+        Error
+    }
+
+    /// <summary>Action codes the toolbar raises and the overlay maps to its commands.</summary>
+    internal static class InPlaceToolbarAction
+    {
+        internal const int Original = 0;
+        internal const int Translated = 1;
+        internal const int Copy = 2;
+        internal const int Close = 3;
+        internal const int Retry = 4;
+    }
+
+    /// <summary>Complete toolbar state pushed by the form on every relayout.</summary>
+    internal struct InPlaceToolbarState
+    {
+        internal InPlaceToolbarMode Mode;
+        internal bool ShowTranslated;
+        internal bool CanRetry;
+        internal bool RetrySubmitted;
+        internal bool HasCopyText;
+        internal string Label;
+        internal string Status;
+        internal Color Border;
+    }
+
+    /// <summary>
+    /// Toolbar surface the overlay drives. Only primitive state crosses this boundary so the
+    /// form's fields, constructor and signatures never reference WPF types.
+    /// </summary>
+    internal interface IInPlaceToolbar : IDisposable
+    {
+        double MeasureWidthDip();
+
+        void Render(InPlaceToolbarState state);
+
+        void StopAnimations();
+
+        event Action<int> ActionRequested;
+
+        event Action DragRequested;
+    }
+
     /// <summary>
     /// Non-modal overlay that redraws the captured crop at the same physical screen position and
     /// replaces every translated text block in place, with a compact toolbar attached to the image.
@@ -20,12 +68,6 @@ namespace ScreenDict.UI.Popup
         private const string TextFamily = "Microsoft YaHei UI";
 
         private const int ToolbarHeightLogical = 34;
-        private const int ButtonHeightLogical = 24;
-        private const int ButtonPadLogical = 10;
-        private const int ToolbarPadLogical = 10;
-        private const int ItemGapLogical = 6;
-        private const int StatusSlotLogical = 96;
-        private const int MaxLabelLogical = 300;
         private const int StatusIntervalMs = 1800;
         private const int EscSwallowTimeoutMs = 2500;
         private const int MaxPaintedGenerations = 64;
@@ -85,16 +127,10 @@ namespace ScreenDict.UI.Popup
         private int _imageW;
         private int _imageH;
 
-        private Rectangle _originalRect;
-        private Rectangle _translatedRect;
-        private Rectangle _copyRect;
-        private Rectangle _closeRect;
-        private Rectangle _retryRect;
-        private Rectangle _labelRect;
-        private string _labelText;
-        private Color _labelColor = PopupTheme.TextSecondary;
+        // Toolbar strip in client physical pixels; the WPF host covers exactly this rect.
+        private System.Windows.Forms.Control _toolbarHost;
+        private IInPlaceToolbar _toolbar;
 
-        private int _hover = -1;
         private bool _dragging;
         private PopupNative.POINT _dragOrigin;
         private Point _dragWindowOrigin;
@@ -111,13 +147,6 @@ namespace ScreenDict.UI.Popup
 
         private Timer _statusTimer;
 
-        private Font _labelFont;
-        private Font _buttonFont;
-        private Bitmap _measureBitmap;
-        private Graphics _measureGraphics;
-        private readonly StringFormat _centerFormat;
-        private readonly StringFormat _leftMiddleFormat;
-
         private bool _probe;
 
         public InPlaceTranslationForm()
@@ -132,16 +161,6 @@ namespace ScreenDict.UI.Popup
             BackColor = PopupTheme.Background;
             ForeColor = PopupTheme.TextPrimary;
             Text = "ScreenDict 原位翻译";
-
-            _centerFormat = new StringFormat(StringFormat.GenericTypographic);
-            _centerFormat.Alignment = StringAlignment.Center;
-            _centerFormat.LineAlignment = StringAlignment.Center;
-            _centerFormat.FormatFlags |= StringFormatFlags.NoWrap;
-
-            _leftMiddleFormat = new StringFormat(StringFormat.GenericTypographic);
-            _leftMiddleFormat.Alignment = StringAlignment.Near;
-            _leftMiddleFormat.LineAlignment = StringAlignment.Center;
-            _leftMiddleFormat.FormatFlags |= StringFormatFlags.NoWrap;
         }
 
         /// <summary>Raised when the user closes the overlay (Esc or the close button).</summary>
@@ -209,14 +228,12 @@ namespace ScreenDict.UI.Popup
                 _imageW = Math.Max(1, screenRect.Width);
                 _imageH = Math.Max(1, screenRect.Height);
 
-                EnsureMeasure();
                 EnsureHandle();
                 // Never compare against our own handle: the overlay borrows the hook from the
                 // window that was in front when the capture started.
                 _sourceWindow = sourceWindow == Handle ? IntPtr.Zero : sourceWindow;
 
                 _scale = Math.Max(0.5f, PopupNative.GetDpiForWindowSafe(Handle) / 96f);
-                RebuildFonts();
 
                 Relayout(true, true);
                 // A new capture must not inherit a stale Esc swallow from the previous overlay.
@@ -316,35 +333,14 @@ namespace ScreenDict.UI.Popup
                 }
             }
 
-            if (_toolbarH > 0 && _toolbarW > 0)
+            if (_toolbarH > 0 && _toolbarW > 0 && _placement != Placement.Inside)
             {
-                if (_placement == Placement.Inside)
+                // The WPF pill owns the chrome; the strip behind it keeps the bar continuous.
+                // Inside placement draws no backdrop so the crop stays untouched.
+                using (SolidBrush brush = new SolidBrush(PopupTheme.FooterBackground))
                 {
-                    // Overlaid on the image: keep the strip as narrow as the toolbar itself.
-                    Rectangle pill = new Rectangle(_toolbarOffset.X, _toolbarOffset.Y, _toolbarW, _toolbarH);
-                    int radius = S(6);
-                    PopupTheme.FillRoundRect(g, pill, radius, PopupTheme.FooterBackground);
-                    using (Pen pen = new Pen(_toolbarBorderColor, 1f))
-                    using (GraphicsPath path = PopupTheme.RoundedPath(new Rectangle(pill.X, pill.Y, pill.Width - 1, pill.Height - 1), radius))
-                    {
-                        g.DrawPath(pen, path);
-                    }
+                    g.FillRectangle(brush, 0, _toolbarOffset.Y, ClientSize.Width, _toolbarH);
                 }
-                else
-                {
-                    Rectangle strip = new Rectangle(0, _toolbarOffset.Y, ClientSize.Width, _toolbarH);
-                    using (SolidBrush brush = new SolidBrush(PopupTheme.FooterBackground))
-                    {
-                        g.FillRectangle(brush, strip);
-                    }
-                    // One physical pixel on every side, at every DPI.
-                    using (Pen pen = new Pen(_toolbarBorderColor, 1f))
-                    {
-                        g.DrawRectangle(pen, strip.X, strip.Y, strip.Width - 1, strip.Height - 1);
-                    }
-                }
-
-                PaintToolbar(g);
             }
 
             FireFirstResultPainted();
@@ -402,69 +398,20 @@ namespace ScreenDict.UI.Popup
             if (e.Button != MouseButtons.Left) return;
             if (!Visible) return;
 
-            int hit = HitTest(e.Location);
-            switch (hit)
-            {
-                case 0:
-                    _showTranslated = false;
-                    Invalidate();
-                    return;
-                case 1:
-                    _showTranslated = true;
-                    Invalidate();
-                    return;
-                case 2:
-                    CopyTranslations();
-                    return;
-                case 3:
-                    CloseUserInitiated();
-                    return;
-                case 4:
-                    _retrySubmitted = true;
-                    Invalidate(_retryRect);
-                    RaiseRetryRequested();
-                    return;
-            }
-
-            // A click on a disabled retry button must not turn into a drag.
-            if (_mode == Mode.Error && _canRetry && _retryRect.Contains(e.Location)) return;
-            BeginDrag(e.Location);
+            // Toolbar controls live in the WPF host; the form only owns image-area drags.
+            BeginDrag();
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-
-            if (_dragging)
-            {
-                MoveDrag();
-                return;
-            }
-
-            if (!Visible) return;
-
-            int hit = HitTest(e.Location);
-            if (hit != _hover)
-            {
-                _hover = hit;
-                Cursor = hit >= 0 ? Cursors.Hand : Cursors.Default;
-                Invalidate();
-            }
+            if (_dragging) MoveDrag();
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
             if (e.Button == MouseButtons.Left) EndDrag(false);
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            if (_hover == -1) return;
-            _hover = -1;
-            Cursor = Cursors.Default;
-            Invalidate();
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
@@ -495,19 +442,17 @@ namespace ScreenDict.UI.Popup
                 }
                 DisposeCrop();
                 DisposeLayer();
-                DisposeFonts();
-                if (_measureGraphics != null)
+                if (_toolbar != null)
                 {
-                    _measureGraphics.Dispose();
-                    _measureGraphics = null;
+                    _toolbar.Dispose();
+                    _toolbar = null;
                 }
-                if (_measureBitmap != null)
+                if (_toolbarHost != null)
                 {
-                    _measureBitmap.Dispose();
-                    _measureBitmap = null;
+                    Controls.Remove(_toolbarHost);
+                    _toolbarHost.Dispose();
+                    _toolbarHost = null;
                 }
-                if (_centerFormat != null) _centerFormat.Dispose();
-                if (_leftMiddleFormat != null) _leftMiddleFormat.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -521,10 +466,9 @@ namespace ScreenDict.UI.Popup
             {
                 if (choosePlacement) _placement = ChoosePlacement(WorkAreaForImage());
                 PlaceWindow(show);
-                // Offsets changed: the hit rects have to follow the toolbar to its final row.
-                LayoutToolbar();
             }
             UpdateToolbarBorderColor();
+            PositionToolbar();
             Invalidate();
         }
 
@@ -643,151 +587,141 @@ namespace ScreenDict.UI.Popup
 
         private void LayoutToolbar()
         {
-            EnsureMeasure();
-            if (_buttonFont == null) RebuildFonts();
-
-            int pad = S(ToolbarPadLogical);
-            int gap = S(ItemGapLogical);
-            int buttonH = S(ButtonHeightLogical);
-            int buttonPad = S(ButtonPadLogical);
             _toolbarH = S(ToolbarHeightLogical);
+            EnsureToolbar();
+            if (_toolbar == null)
+            {
+                _toolbarW = _toolbarH;
+                return;
+            }
 
-            int ox = _toolbarOffset.X;
-            int oy = _toolbarOffset.Y;
-            int y = oy + Math.Max(0, (_toolbarH - buttonH) / 2);
+            RenderToolbar();
+            _toolbarW = (int)Math.Ceiling(_toolbar.MeasureWidthDip() * _scale);
+            if (_toolbarW < _toolbarH) _toolbarW = _toolbarH;
+        }
 
-            _originalRect = Rectangle.Empty;
-            _translatedRect = Rectangle.Empty;
-            _copyRect = Rectangle.Empty;
-            _closeRect = Rectangle.Empty;
-            _retryRect = Rectangle.Empty;
-            _labelRect = Rectangle.Empty;
-            _labelText = "";
-            _labelColor = PopupTheme.TextSecondary;
+        /// <summary>
+        /// Creates the WPF toolbar on first use. Kept out of line so that constructing the form,
+        /// and every signature it exposes, stays free of WPF types until the overlay is shown.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EnsureToolbar()
+        {
+            if (_toolbar != null) return;
 
-            int x = ox + pad;
-            int closeW = buttonH;
+            var view = new InPlaceToolbarView();
+            view.ActionRequested += OnToolbarAction;
+            view.DragRequested += OnToolbarDrag;
+
+            System.Windows.Forms.Control host = WpfChrome.CreateHost(view, true);
+            // CreateHost docks by default; the strip is placed at explicit physical bounds.
+            host.Dock = DockStyle.None;
+            host.BackColor = PopupTheme.FooterBackground;
+            Controls.Add(host);
+
+            _toolbar = view;
+            _toolbarHost = host;
+        }
+
+        /// <summary>Moves the WPF host onto the toolbar rect and pushes the current state.</summary>
+        private void PositionToolbar()
+        {
+            if (_toolbar == null || _toolbarHost == null) return;
+
+            Rectangle bounds = new Rectangle(_toolbarOffset.X, _toolbarOffset.Y, Math.Max(1, _toolbarW), Math.Max(1, _toolbarH));
+            if (_toolbarHost.Bounds != bounds) _toolbarHost.Bounds = bounds;
+
+            // Rounded corners expose the host background; match whatever sits behind the pill.
+            Color chrome = ChromeBackColor();
+            if (_toolbarHost.BackColor != chrome) _toolbarHost.BackColor = chrome;
+
+            RenderToolbar();
+        }
+
+        private void RenderToolbar()
+        {
+            if (_toolbar == null) return;
+            _toolbar.Render(BuildToolbarState());
+        }
+
+        private InPlaceToolbarState BuildToolbarState()
+        {
+            var state = new InPlaceToolbarState();
+            state.ShowTranslated = _showTranslated;
+            state.Status = _status;
+            state.HasCopyText = CopyText().Length > 0;
+            state.Border = _toolbarBorderColor;
 
             switch (_mode)
             {
                 case Mode.Translated:
-                {
-                    _originalRect = new Rectangle(x, y, ButtonWidth("原文", buttonPad), buttonH);
-                    x = _originalRect.Right + S(2);
-                    _translatedRect = new Rectangle(x, y, ButtonWidth("译文", buttonPad), buttonH);
-                    x = _translatedRect.Right + gap;
-                    _copyRect = new Rectangle(x, y, ButtonWidth("复制", buttonPad), buttonH);
-                    x = _copyRect.Right + gap + S(StatusSlotLogical) + gap;
-                    _closeRect = new Rectangle(x, y, closeW, buttonH);
-                    _toolbarW = _closeRect.Right + pad - ox;
+                    state.Mode = InPlaceToolbarMode.Translated;
                     break;
-                }
                 case Mode.Error:
-                {
-                    _labelText = PopupForm.ErrorText(_error);
-                    _labelColor = PopupTheme.Error;
-                    int labelW = Math.Min(LabelWidth(_labelText), S(MaxLabelLogical));
-                    _labelRect = new Rectangle(x, oy, labelW, _toolbarH);
-                    x = _labelRect.Right + gap;
-                    if (_canRetry)
-                    {
-                        _retryRect = new Rectangle(x, y, ButtonWidth("重试", buttonPad), buttonH);
-                        x = _retryRect.Right + gap;
-                    }
-                    _closeRect = new Rectangle(x, y, closeW, buttonH);
-                    _toolbarW = _closeRect.Right + pad - ox;
+                    state.Mode = InPlaceToolbarMode.Error;
+                    state.Label = PopupForm.ErrorText(_error);
+                    state.CanRetry = _canRetry;
+                    state.RetrySubmitted = _retrySubmitted;
                     break;
-                }
                 default:
-                {
-                    _labelText = "正在翻译…";
-                    _labelColor = PopupTheme.TextSecondary;
-                    int labelW = Math.Min(LabelWidth(_labelText), S(MaxLabelLogical));
-                    _labelRect = new Rectangle(x, oy, labelW, _toolbarH);
-                    x = _labelRect.Right + gap;
-                    _closeRect = new Rectangle(x, y, closeW, buttonH);
-                    _toolbarW = _closeRect.Right + pad - ox;
+                    state.Mode = InPlaceToolbarMode.Loading;
                     break;
-                }
             }
 
-            if (_toolbarW < buttonH) _toolbarW = buttonH;
+            return state;
         }
 
-        private int ButtonWidth(string text, int pad)
+        /// <summary>Colour behind the pill's rounded corners.</summary>
+        private Color ChromeBackColor()
         {
-            return (int)Math.Ceiling(PopupTheme.Measure(_measureGraphics, text, _buttonFont)) + 2 * pad;
+            if (_placement != Placement.Inside || _crop == null) return PopupTheme.FooterBackground;
+
+            Rectangle local = Rectangle.Intersect(
+                new Rectangle(_toolbarOffset.X - _imageOffset.X, _toolbarOffset.Y - _imageOffset.Y, _toolbarW, _toolbarH),
+                new Rectangle(0, 0, _crop.Width, _crop.Height));
+            if (local.Width <= 0 || local.Height <= 0) return PopupTheme.FooterBackground;
+            return SampleBackground(_crop, local);
         }
 
-        private int LabelWidth(string text)
+        private void OnToolbarAction(int action)
         {
-            return (int)Math.Ceiling(PopupTheme.Measure(_measureGraphics, text, _labelFont)) + S(4);
+            if (!Visible || IsDisposed) return;
+
+            switch (action)
+            {
+                case InPlaceToolbarAction.Original:
+                    if (!_showTranslated) return;
+                    _showTranslated = false;
+                    break;
+                case InPlaceToolbarAction.Translated:
+                    if (_showTranslated) return;
+                    _showTranslated = true;
+                    break;
+                case InPlaceToolbarAction.Copy:
+                    CopyTranslations();
+                    return;
+                case InPlaceToolbarAction.Close:
+                    CloseUserInitiated();
+                    return;
+                case InPlaceToolbarAction.Retry:
+                    if (_retrySubmitted) return;
+                    _retrySubmitted = true;
+                    RenderToolbar();
+                    RaiseRetryRequested();
+                    return;
+                default:
+                    return;
+            }
+
+            Invalidate();
+            RenderToolbar();
         }
 
-        // ----- painting -----
-
-        private void PaintToolbar(Graphics g)
+        /// <summary>Presses that no control claimed start the form's own capture drag.</summary>
+        private void OnToolbarDrag()
         {
-            if (_mode == Mode.Translated)
-            {
-                PaintButton(g, _originalRect, "原文", !_showTranslated, false, 0);
-                PaintButton(g, _translatedRect, "译文", _showTranslated, false, 1);
-                PaintButton(g, _copyRect, "复制", false, CopyText().Length == 0, 2);
-                if (!string.IsNullOrEmpty(_status))
-                {
-                    Rectangle slot = new Rectangle(_copyRect.Right + S(ItemGapLogical), _toolbarOffset.Y, S(StatusSlotLogical), _toolbarH);
-                    using (SolidBrush brush = new SolidBrush(PopupTheme.Accent))
-                    {
-                        g.DrawString(_status, _labelFont, brush, slot, _centerFormat);
-                    }
-                }
-            }
-            else
-            {
-                if (!string.IsNullOrEmpty(_labelText) && _labelRect.Width > 0)
-                {
-                    string text = PopupTheme.Ellipsize(g, _labelText, _labelFont, _labelRect.Width);
-                    using (SolidBrush brush = new SolidBrush(_labelColor))
-                    {
-                        g.DrawString(text, _labelFont, brush, _labelRect, _leftMiddleFormat);
-                    }
-                }
-                if (_mode == Mode.Error && _canRetry)
-                {
-                    PaintButton(g, _retryRect, "重试", true, _retrySubmitted, 4);
-                }
-            }
-
-            PaintButton(g, _closeRect, "×", false, false, 3);
-        }
-
-        private void PaintButton(Graphics g, Rectangle rect, string text, bool active, bool disabled, int index)
-        {
-            if (rect.Width <= 0 || rect.Height <= 0) return;
-
-            Color fill;
-            Color fore;
-            if (disabled)
-            {
-                fill = PopupTheme.DisabledBackground;
-                fore = PopupTheme.Hint;
-            }
-            else if (active)
-            {
-                fill = PopupTheme.AccentSoft;
-                fore = PopupTheme.Accent;
-            }
-            else
-            {
-                fill = _hover == index ? PopupTheme.ButtonHover : PopupTheme.ButtonBackground;
-                fore = PopupTheme.TextPrimary;
-            }
-
-            PopupTheme.FillRoundRect(g, rect, S(5), fill);
-            using (SolidBrush brush = new SolidBrush(fore))
-            {
-                g.DrawString(text, _buttonFont, brush, rect, _centerFormat);
-            }
+            if (!Visible || IsDisposed) return;
+            BeginDrag();
         }
 
         private void FireFirstResultPainted()
@@ -1128,7 +1062,7 @@ namespace ScreenDict.UI.Popup
             _statusTimer.Interval = StatusIntervalMs;
             _statusTimer.Stop();
             _statusTimer.Start();
-            Invalidate();
+            RenderToolbar();
         }
 
         private void OnStatusTick(object sender, EventArgs e)
@@ -1136,30 +1070,13 @@ namespace ScreenDict.UI.Popup
             StopStatusTimer();
             if (_statusGeneration != _generation) return;
             _status = "";
-            Invalidate();
+            RenderToolbar();
         }
 
         private void StopStatusTimer()
         {
             if (_statusTimer == null) return;
             _statusTimer.Stop();
-        }
-
-        private int HitTest(Point point)
-        {
-            if (_mode == Mode.Translated)
-            {
-                if (_originalRect.Contains(point)) return 0;
-                if (_translatedRect.Contains(point)) return 1;
-                // A disabled copy button lets the click fall through to the drag area.
-                if (_copyRect.Contains(point) && CopyText().Length > 0) return 2;
-                if (_closeRect.Contains(point)) return 3;
-                return -1;
-            }
-
-            if (_mode == Mode.Error && _canRetry && !_retrySubmitted && _retryRect.Contains(point)) return 4;
-            if (_closeRect.Contains(point)) return 3;
-            return -1;
         }
 
         private void RaiseRetryRequested()
@@ -1186,9 +1103,10 @@ namespace ScreenDict.UI.Popup
             if (!_swallowingEsc) UninstallKeyboardHook();
             StopStatusTimer();
             _status = "";
-            _hover = -1;
             _retrySubmitted = false;
             _pendingPaintGeneration = null;
+            // The spinner must not keep a clock running on a hidden window.
+            if (_toolbar != null) _toolbar.StopAnimations();
             EndDrag(true);
 
             bool wasVisible = Visible;
@@ -1202,7 +1120,7 @@ namespace ScreenDict.UI.Popup
 
         // ----- drag -----
 
-        private void BeginDrag(Point point)
+        private void BeginDrag()
         {
             _dragging = true;
             PopupNative.POINT cursor;
@@ -1249,7 +1167,6 @@ namespace ScreenDict.UI.Popup
             int dpi = (int)((long)wParam & 0xFFFF);
             if (dpi <= 0) dpi = PopupNative.GetDpiForWindowSafe(Handle);
             _scale = Math.Max(0.5f, dpi / 96f);
-            RebuildFonts();
             if (_mode == Mode.Translated) BuildTranslatedLayer();
 
             if (!IsHandleCreated || IsDisposed) return;
@@ -1456,6 +1373,7 @@ namespace ScreenDict.UI.Popup
             {
                 _showTranslated = !_showTranslated;
                 Invalidate();
+                RenderToolbar();
                 return;
             }
 
@@ -1479,36 +1397,6 @@ namespace ScreenDict.UI.Popup
             finally
             {
                 _probe = false;
-            }
-        }
-
-        private void EnsureMeasure()
-        {
-            if (_measureGraphics != null) return;
-            _measureBitmap = new Bitmap(1, 1, PixelFormat.Format32bppPArgb);
-            _measureGraphics = Graphics.FromImage(_measureBitmap);
-            _measureGraphics.SmoothingMode = SmoothingMode.AntiAlias;
-            _measureGraphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        }
-
-        private void RebuildFonts()
-        {
-            DisposeFonts();
-            _buttonFont = new Font(TextFamily, 12f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            _labelFont = new Font(TextFamily, 11.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
-        }
-
-        private void DisposeFonts()
-        {
-            if (_buttonFont != null)
-            {
-                _buttonFont.Dispose();
-                _buttonFont = null;
-            }
-            if (_labelFont != null)
-            {
-                _labelFont.Dispose();
-                _labelFont = null;
             }
         }
 
