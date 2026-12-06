@@ -415,6 +415,21 @@ namespace ScreenDict.UI.Popup
         }
 
         /// <summary>
+        /// Settles a visible card after a DPI change. The island takes its new composition scale
+        /// only after the form handled WM_DPICHANGED, so re-measure at the target DPI: a card that
+        /// shrank keeps its old pixel width otherwise, because the first frame was measured at the
+        /// island's stale scale.
+        /// </summary>
+        private void RelayoutAfterDpiChange(int dpi)
+        {
+            if (IsDisposed || !Visible || _dragging || dpi != _dpi) return;
+            // Measure from where the window actually is: the anchor may sit on the monitor the
+            // card just left, and anchoring to it would drag a non-manual card back there.
+            Reflow(new Point(Left + _clientWidth / 2, Top + _totalHeight / 2), dpi);
+            PlaceWindow(true);
+        }
+
+        /// <summary>
         /// Separate frame so the JIT keeps WPF types out of every other method until the card is
         /// actually needed; constructing or merely starting the app never loads WPF.
         /// </summary>
@@ -457,6 +472,17 @@ namespace ScreenDict.UI.Popup
 
         private void Reflow(Point center)
         {
+            Reflow(center, MeasureDpi());
+        }
+
+        /// <summary>
+        /// Measures the card at <paramref name="dpi"/>. A DPI change passes the monitor's target
+        /// DPI explicitly: <see cref="MeasureDpi"/> still sees the island's previous scale until
+        /// the island has processed the same change, and measuring at that stale scale would keep
+        /// a shrinking card at its old pixel size.
+        /// </summary>
+        private void Reflow(Point center, int dpi)
+        {
             _scale = Math.Max(0.5f, _dpi / 96f);
 
             Rectangle work = PopupNative.GetWorkArea(center);
@@ -469,7 +495,7 @@ namespace ScreenDict.UI.Popup
             int available = Math.Max(S(200), work.Width - S(16));
             Size size = _view == null
                 ? Size.Empty
-                : _view.MeasurePixels(MeasureDpi(), available, work.Height - S(24));
+                : _view.MeasurePixels(dpi, available, work.Height - S(24));
             _clientWidth = size.Width;
             _totalHeight = size.Height;
         }
@@ -803,7 +829,7 @@ namespace ScreenDict.UI.Popup
 
             _dpi = dpi;
             _scale = Math.Max(0.5f, _dpi / 96f);
-            Reflow(suggestedCenter);
+            Reflow(suggestedCenter, dpi);
 
             bool manual = _dragging || _userDragged || _hasManualLocation;
             int x;
@@ -840,6 +866,11 @@ namespace ScreenDict.UI.Popup
                 PopupNative.POINT cursor;
                 if (PopupNative.GetCursorPos(out cursor)) _dragCursorOrigin = cursor;
                 _dragWindowOrigin = new Point(x, y);
+            }
+            else if (Visible)
+            {
+                // The island still reports the old scale here; settle the frame once it lands.
+                BeginInvoke(new Action<int>(RelayoutAfterDpiChange), dpi);
             }
         }
 
