@@ -90,9 +90,9 @@ namespace ScreenDict.App
         }
 
         /// <summary>
-        /// Restores <paramref name="previous"/> only while the Run value still holds
-        /// <paramref name="writtenCommand"/>; a concurrent user edit wins and is left alone.
-        /// Returns true when the snapshot was restored.
+        /// Restores <paramref name="previous"/> only while the Run value is still the REG_SZ
+        /// <paramref name="writtenCommand"/> we wrote; a concurrent user edit wins and is left
+        /// alone. Returns true when the snapshot was restored.
         /// </summary>
         internal bool RestoreRunSnapshot(StartupRunSnapshot previous, string writtenCommand)
         {
@@ -104,6 +104,9 @@ namespace ScreenDict.App
 
                 object raw = key.GetValue(
                     ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                // A missing or non-REG_SZ value is not the one we wrote, so it is not ours to undo.
+                if (raw == null) return false;
+                if (key.GetValueKind(ValueName) != RegistryValueKind.String) return false;
                 if (!string.Equals(raw as string, writtenCommand, StringComparison.OrdinalIgnoreCase))
                     return false;
 
@@ -119,6 +122,60 @@ namespace ScreenDict.App
                 key.SetValue(ValueName, previous.RawValue, previous.ValueKind);
                 return true;
             }
+        }
+
+        /// <summary>
+        /// Restores <paramref name="previous"/> only while the Run value is still missing, the
+        /// state <see cref="RemoveCommand"/> leaves behind; a concurrent user write wins and is
+        /// left alone. Returns true when the entry is back to its pre-remove state.
+        /// </summary>
+        internal bool RestoreRunSnapshotAfterRemove(StartupRunSnapshot previous)
+        {
+            if (previous == null) return false;
+
+            using (var key = _currentUser.OpenSubKey(RunKeyPath, true))
+            {
+                if (key == null) return !previous.Exists;
+
+                object missing = new object();
+                object raw = key.GetValue(
+                    ValueName, missing, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (!ReferenceEquals(raw, missing)) return false;
+                if (!previous.Exists) return true;
+
+                // A dataless value cannot be recreated through the managed API; leave it be.
+                if (previous.RawValue == null) return false;
+
+                key.SetValue(ValueName, previous.RawValue, previous.ValueKind);
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Repairs the command of an existing, approved entry without ever creating one. The value
+        /// is rewritten only while it still holds what was inspected and Windows still approves it;
+        /// a delete or a StartupApproved change in between wins. The freshly reconciled action is
+        /// returned either way, so the caller can follow an external delete or disable.
+        /// </summary>
+        internal StartupAction TryRepairExistingCommand(bool requested, string expectedCommand)
+        {
+            StartupRunSnapshot observed = TryReadRunSnapshot();
+            StartupAction action = StartupPolicy.Reconcile(
+                requested, observed.Exists, CommandOf(observed), expectedCommand, ReadApproval());
+            if (action != StartupAction.RepairCommand) return action;
+
+            // Re-read right before the write: the entry must not reappear after the user removed
+            // it, nor be rewritten after its approval state moved.
+            StartupRunSnapshot current = TryReadRunSnapshot();
+            StartupAction fresh = StartupPolicy.Reconcile(
+                requested, current.Exists, CommandOf(current), expectedCommand, ReadApproval());
+            if (fresh != StartupAction.RepairCommand ||
+                current.ValueKind != observed.ValueKind ||
+                !object.Equals(current.RawValue, observed.RawValue))
+                return fresh;
+
+            WriteCommand(expectedCommand);
+            return StartupAction.Keep;
         }
 
         internal void WriteCommand(string expectedCommand)
@@ -159,24 +216,16 @@ namespace ScreenDict.App
 
         private void ReadRunValue(out bool exists, out string command)
         {
-            exists = false;
-            command = null;
+            StartupRunSnapshot snapshot = TryReadRunSnapshot();
+            exists = snapshot.Exists;
+            command = CommandOf(snapshot);
+        }
 
-            using (var key = _currentUser.OpenSubKey(RunKeyPath, false))
-            {
-                if (key == null) return;
-
-                object missing = new object();
-                object raw = key.GetValue(
-                    ValueName, missing, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                if (ReferenceEquals(raw, missing)) return;
-
-                exists = true;
-                // Anything but REG_SZ is not a usable command; Reconcile then repairs it.
-                command = key.GetValueKind(ValueName) == RegistryValueKind.String
-                    ? raw as string
-                    : null;
-            }
+        // Anything but REG_SZ is not a usable command; Reconcile then repairs it.
+        private static string CommandOf(StartupRunSnapshot snapshot)
+        {
+            if (snapshot == null || !snapshot.Exists) return null;
+            return snapshot.ValueKind == RegistryValueKind.String ? snapshot.RawValue as string : null;
         }
     }
 }

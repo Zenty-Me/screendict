@@ -413,29 +413,32 @@ namespace ScreenDict.App
         /// <summary>
         /// Queues one settings change on the storage thread. The change is applied to the last
         /// committed snapshot, never to the live object, so a stale full snapshot cannot win.
+        /// <paramref name="onCommitted"/> runs on that same thread right after the commit or the
+        /// failure, so callers can hand results on in strict post order.
         /// </summary>
-        private void PostSettingsMutation(Action<AppSettings> mutate, TaskCompletionSource<Exception> completion)
+        private void PostSettingsMutation(Action<AppSettings> mutate, TaskCompletionSource<Exception> completion,
+            Action<Exception> onCommitted = null)
         {
             if (_settingsReadOnly)
             {
                 if (completion != null) completion.TrySetResult(null);
+                if (onCommitted != null) onCommitted(null);
                 return;
             }
 
             _storage.Post(delegate
             {
                 AppSettings candidate = CloneSettings(_committedSettings);
+                Exception failure = null;
                 try
                 {
                     mutate(candidate);
                     _settingsFile.Save(candidate);
                     _committedSettings = candidate;
-                    if (completion != null) completion.TrySetResult(null);
                 }
-                catch (Exception ex)
-                {
-                    if (completion != null) completion.TrySetResult(ex);
-                }
+                catch (Exception ex) { failure = ex; }
+                if (completion != null) completion.TrySetResult(failure);
+                if (onCommitted != null) onCommitted(failure);
             });
         }
 
@@ -458,12 +461,16 @@ namespace ScreenDict.App
                 {
                     StartupRegistration registration = new StartupRegistration(Registry.CurrentUser);
                     string expected = StartupPolicy.BuildCommand(Application.ExecutablePath, _options.StartupDataDir);
-                    StartupAction action = registration.Check(_settings.RunAtStartup, expected);
-                    if (action == StartupAction.RepairCommand)
+                    StartupAction action = registration.TryRepairExistingCommand(_settings.RunAtStartup, expected);
+                    if (action == StartupAction.ReportUnknown)
                     {
-                        registration.WriteCommand(expected);
+                        // Unreadable approval marker: report it, but never guess at the registry or
+                        // flip the saved preference on an unknown.
+                        CrashLog.Write(_dataDir, new InvalidOperationException(
+                            "startup self-heal: Windows approval marker unreadable, registry left untouched"));
                         return;
                     }
+                    // An external delete or disable falls through to the same sync as ClearSetting.
                     if (action != StartupAction.ClearSetting) return;
 
                     if (_settings.RunAtStartup)
@@ -506,6 +513,12 @@ namespace ScreenDict.App
         private void ToggleRunAtStartup()
         {
             if (_shuttingDown || _startupTogglePending) return;
+            if (_settingsReadOnly)
+            {
+                // The preference cannot be saved, so the registry must not drift from it either.
+                ShowBalloon("设置文件已损坏或不可写，开机自启无法保存；请修复 settings.json 后再试。");
+                return;
+            }
             _startupTogglePending = true;
             bool enable = !(_startupItem != null && _startupItem.Checked);
             if (enable) EnableRunAtStartup(); else DisableRunAtStartup();
@@ -516,11 +529,11 @@ namespace ScreenDict.App
             string expected = StartupPolicy.BuildCommand(Application.ExecutablePath, _options.StartupDataDir);
             _storage.Post(delegate
             {
+                var registration = new StartupRegistration(Registry.CurrentUser);
                 string message = null;
                 bool persisted = false;
                 try
                 {
-                    StartupRegistration registration = new StartupRegistration(Registry.CurrentUser);
                     StartupApproval approval = registration.ReadApproval();
                     if (approval == StartupApproval.Disabled)
                     {
@@ -557,7 +570,7 @@ namespace ScreenDict.App
                 {
                     message = "开机自启设置失败：" + ex.Message;
                 }
-                FinishStartupToggle(false, false, message);
+                FinishStartupToggle(ReadBackStartupState(registration, expected), false, message);
             });
         }
 
@@ -566,11 +579,11 @@ namespace ScreenDict.App
             string expected = StartupPolicy.BuildCommand(Application.ExecutablePath, _options.StartupDataDir);
             _storage.Post(delegate
             {
+                var registration = new StartupRegistration(Registry.CurrentUser);
                 string message = null;
                 bool persisted = false;
                 try
                 {
-                    StartupRegistration registration = new StartupRegistration(Registry.CurrentUser);
                     StartupRunSnapshot previous = registration.TryReadRunSnapshot();
                     registration.RemoveCommand();
                     try
@@ -583,7 +596,8 @@ namespace ScreenDict.App
                     }
                     catch (Exception ex)
                     {
-                        registration.RestoreRunSnapshot(previous, expected);
+                        // Only a still-missing value is put back: a concurrent user write wins.
+                        registration.RestoreRunSnapshotAfterRemove(previous);
                         message = "开机自启设置保存失败：" + ex.Message;
                     }
                     FinishStartupToggle(registration.IsEnabledInRegistry(expected), persisted, message);
@@ -593,15 +607,23 @@ namespace ScreenDict.App
                 {
                     message = "开机自启设置失败：" + ex.Message;
                 }
-                FinishStartupToggle(false, false, message);
+                FinishStartupToggle(ReadBackStartupState(registration, expected), false, message);
             });
         }
 
+        /// <summary>Registry read-back for a failed toggle; null when even that read failed.</summary>
+        private static bool? ReadBackStartupState(StartupRegistration registration, string expected)
+        {
+            try { return registration.IsEnabledInRegistry(expected); }
+            catch (Exception) { return null; }
+        }
+
         /// <summary>
-        /// Paints the outcome on the UI thread. The checkmark always mirrors the registry; the live
-        /// setting is only touched when the file write itself committed.
+        /// Paints the outcome on the UI thread. The checkmark mirrors the registry; null means the
+        /// registry could not be read back, so the last known state is kept instead of guessing.
+        /// The live setting is only touched when the file write itself committed.
         /// </summary>
-        private void FinishStartupToggle(bool enabled, bool persisted, string message)
+        private void FinishStartupToggle(bool? enabled, bool persisted, string message)
         {
             try
             {
@@ -609,8 +631,11 @@ namespace ScreenDict.App
                 {
                     _startupTogglePending = false;
                     if (_shuttingDown) return;
-                    if (persisted) _settings.RunAtStartup = enabled;
-                    if (_startupItem != null) _startupItem.Checked = enabled;
+                    if (enabled != null)
+                    {
+                        if (persisted) _settings.RunAtStartup = enabled.Value;
+                        if (_startupItem != null) _startupItem.Checked = enabled.Value;
+                    }
                     if (message != null) ShowBalloon(message);
                 });
             }
@@ -772,6 +797,15 @@ namespace ScreenDict.App
         /// <summary>Quick look-up box: samples the foreign source window and physical cursor, then opens the launcher.</summary>
         private void OpenQuickLauncher()
         {
+            // A second Alt+Q while the box is up only re-activates it: the reset path below would
+            // cancel the in-flight lookup and wipe the card the user is reading.
+            if (_quickLauncher != null && _quickLauncher.Visible)
+            {
+                try { _quickLauncher.ShowFor(IntPtr.Zero, Point.Empty); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+                return;
+            }
+
             // A capture overlay or stale card is abandoned: the launcher owns the next round. The
             // overlay is closed before its frame is released, exactly like a hotkey replacement.
             try { if (_selection != null && _selection.IsSelecting) _selection.CancelSelection(); }
@@ -846,8 +880,6 @@ namespace ScreenDict.App
 
             var cts = new CancellationTokenSource();
             _activeCts = cts;
-            // Esc must keep cancelling while the launcher sits behind the card, so arm its window.
-            _hotkey.ArmCancel(_quickSourceWindow, generation);
 
             QuickLookup(generation, query, forceSentence, Rectangle.Empty, _quickSourceWindow, cts);
         }
@@ -1445,7 +1477,8 @@ namespace ScreenDict.App
             {
                 Ts = DateTime.UtcNow,
                 Kind = intent == LookupIntent.Sentence ? "sentence" : "word",
-                Text = rawText ?? "",
+                // Launcher text is what the user is typing or pasting: never persist it as a log line.
+                Text = host == ResultHost.QuickLauncher ? "" : (rawText ?? ""),
                 Chars = rawText == null ? 0 : rawText.Length,
                 Capture = captureMs,
                 Ocr = ocrMs,
@@ -1550,6 +1583,9 @@ namespace ScreenDict.App
 
             _hotkey.DisarmCancel();
             _settledGeneration = generation;
+            // A loading card of this same generation is already on screen; remembering that before
+            // the marker is cleared keeps BeginLookup from resetting its (possibly dragged) position.
+            bool hadLoading = _loadingGeneration == generation;
             _loadingGeneration = -1;
             SetRawContext(host, rawText ?? "");
             // Only a retryable failure keeps enough context for the inline "重试" button.
@@ -1585,7 +1621,7 @@ namespace ScreenDict.App
                 // Every card of this round anchors at the selection / launcher bounds of its own generation.
                 // A loading card of this same generation already began it; beginning it again would reset
                 // the position the user dragged the card to mid-round.
-                if (_loadingGeneration != generation) popup.BeginLookup(generation, anchor, sourceWindow);
+                if (!hadLoading) popup.BeginLookup(generation, anchor, sourceWindow);
 
                 if (error != ErrorCode.None)
                 {
@@ -1664,7 +1700,6 @@ namespace ScreenDict.App
                 launcher.RefreshCard(launcherGeneration, false);
                 var launcherCts = new CancellationTokenSource();
                 _activeCts = launcherCts;
-                _hotkey.ArmCancel(retry.SourceWindow, launcherGeneration);
                 RetryLookup(launcherGeneration, retry, launcherCts);
                 return;
             }
@@ -2132,16 +2167,17 @@ namespace ScreenDict.App
                 return;
             }
 
-            // The live flag flips only after the queued write committed, so a failed save never
-            // reads back as the chosen preference.
-            var completion = new TaskCompletionSource<Exception>();
-            PostSettingsMutation(delegate(AppSettings candidate) { candidate.ReviewAutoAudio = enabled; }, completion);
-            completion.Task.ContinueWith(delegate(Task<Exception> task)
-            {
-                Exception failure = task.Result;
-                if (failure == null) _settings.ReviewAutoAudio = enabled;
-                PostAudioSettingResult(failure == null, failure == null ? null : failure.Message);
-            }, TaskScheduler.Default);
+            // The live flag flips only after the queued write committed. The receipt is posted from
+            // the single storage thread, so concurrent toggles reach the form in FIFO order and its
+            // request/result pairing cannot be reordered.
+            PostSettingsMutation(
+                delegate(AppSettings candidate) { candidate.ReviewAutoAudio = enabled; },
+                null,
+                delegate(Exception failure)
+                {
+                    PostAudioSettingResult(failure == null, failure == null ? null : failure.Message,
+                        failure == null, enabled);
+                });
         }
 
         private static AppSettings CloneSettings(AppSettings source)
@@ -2164,9 +2200,19 @@ namespace ScreenDict.App
 
         private void PostAudioSettingResult(bool ok, string error)
         {
+            PostAudioSettingResult(ok, error, false, false);
+        }
+
+        /// <summary>
+        /// Paints one audio-preference receipt on the UI thread together with the live flag when the
+        /// write committed.
+        /// </summary>
+        private void PostAudioSettingResult(bool ok, string error, bool committed, bool enabled)
+        {
             _hotkey.Post(delegate
             {
                 if (_shuttingDown) return;
+                if (committed) _settings.ReviewAutoAudio = enabled;
                 ReviewForm form = _review;
                 if (form == null || form.IsDisposed) return;
                 try { form.OnAudioSettingPersisted(ok, error); }
