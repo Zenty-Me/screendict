@@ -1,38 +1,30 @@
 using System;
-using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ScreenDict.Core;
+
 namespace ScreenDict.UI.Popup
 {
     /// <summary>
-    /// Activating single-overlay launcher: an input header plus the shared lookup card below it.
-    /// The window takes foreground so the user can type, then returns focus to the source window
-    /// when it is dismissed. Results are drawn by <see cref="LookupCardRenderer"/> with
-    /// <see cref="CardHost.QuickLauncher"/> chrome; this form only owns the window, placement and
-    /// input routing.
+    /// Activating single-overlay launcher: a Spotlight-style porcelain header with the shared
+    /// lookup card below it. The header chrome is a WPF island loaded on first show; the query
+    /// box stays a native edit control, a sibling of the island, so typing, IME composition and
+    /// WM_CHAR keep behaving like a plain Win32 window. This form owns the window, placement,
+    /// keyboard routing and the card state facade.
     /// </summary>
     public sealed class QuickLauncherForm : Form
     {
-        private const string InputPlaceholder = "输入单词或句子，Enter 查询 · Shift+Enter 整句";
-        private const string HintEmpty = "输入单词或句子，Enter 查询 · Shift+Enter 整句";
+        private const string InputPlaceholder = "输入单词或句子";
+        // The key hints live in the WPF row: the native edit clips its placeholder instead of
+        // ellipsizing it, so the long sentence never fits there at any DPI.
+        private const string HintEmpty = "Enter 查询 · Shift+Enter 整句";
         private const string HintShort = "继续输入，或按 Enter 直接查询";
         private const string HintRight = "Esc 取消";
         private const string UiFamily = "Microsoft YaHei UI";
 
         private const int LogicalWidth = 520;
         private const int LogicalMargin = 12;
-        private const int LogicalInputHeight = 44;
-        private const int LogicalInputInset = 12;
-        private const int LogicalInputRadius = 10;
-        private const int LogicalCloseSize = 30;
-        private const int LogicalCloseGap = 8;
-        private const int LogicalCardRadius = 12;
-        private const int LogicalCardGap = 8;
-        private const int LogicalBottomGap = 10;
-        private const int LogicalHintGap = 6;
         private const int LogicalHintHeight = 20;
 
         private const int DebounceMs = 350;
@@ -111,30 +103,20 @@ namespace ScreenDict.UI.Popup
         private readonly LookupCardRenderer _card = new LookupCardRenderer(CardHost.QuickLauncher);
         private readonly Timer _debounce = new Timer();
 
+        private IQuickLauncherView _view;
         private Timer _statusTimer;
         private IntPtr _sourceWindow = IntPtr.Zero;
         private bool _closing;
         private bool _probe;
         private bool _suppressTextChange;
         private bool _cardVisible;
-        private bool _closeHover;
-        private int _pendingGeneration = -1;
         private int _dpi = 96;
         private float _scale = 1f;
         private int _top;
         private Rectangle _workArea;
+        private Rectangle _inputSlot;
 
         private Font _inputFont;
-        private Font _hintFont;
-        private StringFormat _formatLeft;
-        private StringFormat _formatRight;
-
-        private Rectangle _headerRect;
-        private Rectangle _closeRect;
-        private Rectangle _hintRect;
-        private Rectangle _cardRect;
-        private Size _cardSize;
-        private CardHit _hover = CardHit.None;
 
         public QuickLauncherForm()
         {
@@ -164,9 +146,6 @@ namespace ScreenDict.UI.Popup
 
             _debounce.Interval = DebounceMs;
             _debounce.Tick += OnDebounceTick;
-
-            _formatLeft = CreateFormat(StringAlignment.Near);
-            _formatRight = CreateFormat(StringAlignment.Far);
         }
 
         /// <summary>Raised when the user edits the query; the app cancels any in-flight lookup.</summary>
@@ -224,6 +203,9 @@ namespace ScreenDict.UI.Popup
             Show();
             Activate();
             _input.Focus();
+            // The island is only connected once the window is up, so the first frame used the
+            // fallback scale; re-measure on the next message loop turn with the real one.
+            BeginInvoke((Action)Reflow);
         }
 
         /// <summary>Hides without raising <see cref="Cancelled"/> and without touching the foreground window.</summary>
@@ -238,16 +220,21 @@ namespace ScreenDict.UI.Popup
 
         /// <summary>
         /// Re-measures the card for its current content and repaints. When
-        /// <paramref name="finalResult"/> is true the next paint of a real result raises
-        /// <see cref="FirstResultPainted"/> once for that generation.
+        /// <paramref name="finalResult"/> is true the next real paint of that generation raises
+        /// <see cref="FirstResultPainted"/> once.
         /// </summary>
         internal void RefreshCard(int generation, bool finalResult)
         {
             if (IsDisposed) return;
+
+            EnsureView();
             _cardVisible = true;
-            _pendingGeneration = finalResult ? generation : -1;
-            Relayout();
-            Invalidate();
+            if (_view != null)
+            {
+                _view.CardVisible = true;
+                _view.Refresh(generation, finalResult);
+            }
+            if (IsHandleCreated) Relayout();
         }
 
         protected override CreateParams CreateParams
@@ -260,14 +247,72 @@ namespace ScreenDict.UI.Popup
             }
         }
 
-        private static StringFormat CreateFormat(StringAlignment alignment)
+        // ---------------------------------------------------------------- WPF island
+
+        /// <summary>
+        /// Loads the WPF surface on first use. Kept separate and non-inlined so creating the form
+        /// never JITs the presentation types.
+        /// </summary>
+        private void EnsureView()
         {
-            var format = new StringFormat(StringFormat.GenericTypographic);
-            format.FormatFlags |= StringFormatFlags.NoWrap;
-            format.Trimming = StringTrimming.EllipsisCharacter;
-            format.Alignment = alignment;
-            format.LineAlignment = StringAlignment.Center;
-            return format;
+            if (_view != null || !IsHandleCreated || IsDisposed) return;
+
+            IQuickLauncherView view = QuickLauncherSurface.Create(_card);
+            Control host = view.Host;
+            host.Dock = DockStyle.Fill;
+            Controls.Add(host);
+            // Create the island window now: MeasureFrame reads its render scale, and until the
+            // HwndSource exists that read falls back to the monitor DPI guess.
+            IntPtr connected = host.Handle;
+            host.BringToFront();
+            _input.BringToFront();
+
+            view.ActionRequested += OnViewAction;
+            view.ResultRendered += OnViewResultRendered;
+            view.FocusRequested += RefocusInput;
+            view.ApplyCorners(Handle);
+
+            _view = view;
+        }
+
+        private void OnViewAction(CardHit hit)
+        {
+            if (_closing || IsDisposed) return;
+
+            switch (hit)
+            {
+                case CardHit.Close:
+                    CloseExplicit();
+                    return;
+                case CardHit.Copy:
+                    CopyCardText();
+                    break;
+                case CardHit.Retry:
+                    if (!_card.CanRetry || _card.RetrySubmitted) return;
+                    // One shot: a fast double press must not queue a second retry generation.
+                    _card.MarkRetrySubmitted();
+                    RaiseRetryRequested();
+                    break;
+                case CardHit.Save:
+                    RaiseSaveRequested();
+                    break;
+                case CardHit.Audio:
+                    RaiseAudioRequested();
+                    break;
+                case CardHit.Expand:
+                    SetExpanded(!_card.Expanded);
+                    break;
+            }
+
+            RefocusInput();
+        }
+
+        /// <summary>The card reports a committed frame; the form keeps the "never while hidden" rule.</summary>
+        private void OnViewResultRendered(int generation, long timestamp)
+        {
+            if (!_cardVisible || !Visible || _closing) return;
+            EventHandler<long> handler = FirstResultPainted;
+            if (handler != null) handler(this, timestamp);
         }
 
         // ---------------------------------------------------------------- show / layout
@@ -290,7 +335,6 @@ namespace ScreenDict.UI.Popup
             ProbeMonitor(cursorPhysical);
             _dpi = PopupNative.GetDpiForWindowSafe(Handle);
             _scale = Math.Max(0.5f, _dpi / 96f);
-            BuildFonts();
 
             _workArea = PopupNative.GetWorkArea(cursorPhysical);
             if (_workArea.Width <= 0 || _workArea.Height <= 0)
@@ -299,8 +343,13 @@ namespace ScreenDict.UI.Popup
             }
 
             _top = _workArea.Top + (int)(_workArea.Height * 0.28);
+
+            EnsureView();
             Relayout();
-            UpdateRegion();
+            // The island reports the scale it really renders with only after it is connected,
+            // so the native query font is rebuilt once the first measurement has landed.
+            BuildFonts();
+            LayoutInput();
         }
 
         /// <summary>Moves the hidden window onto the cursor monitor so GetDpiForWindow reports that monitor's DPI.</summary>
@@ -320,28 +369,19 @@ namespace ScreenDict.UI.Popup
 
         private void BuildFonts()
         {
-            float inputSize = 15f * _scale;
-            float hintSize = 10.5f * _scale;
+            float scale = _view != null && _view.RenderScale > 0.1 ? (float)_view.RenderScale : _scale;
+            float inputSize = 15f * scale;
 
             // Control.Font ignores an assignment whose font is equal to the current one, so
             // recreating the same size would leave the control on the old instance and the
             // dispose below would kill a font that is still being painted with.
-            if (_inputFont != null && _hintFont != null &&
-                _inputFont.Size == inputSize && _hintFont.Size == hintSize)
-            {
-                return;
-            }
+            if (_inputFont != null && _inputFont.Size == inputSize) return;
 
             var input = new Font(UiFamily, inputSize, FontStyle.Regular, GraphicsUnit.Pixel);
-            var hint = new Font(UiFamily, hintSize, FontStyle.Regular, GraphicsUnit.Pixel);
-
             _input.Font = input;
-            Font oldInput = _inputFont;
-            Font oldHint = _hintFont;
+            Font old = _inputFont;
             _inputFont = input;
-            _hintFont = hint;
-            if (oldInput != null) oldInput.Dispose();
-            if (oldHint != null) oldHint.Dispose();
+            if (old != null) old.Dispose();
         }
 
         /// <summary>
@@ -351,64 +391,59 @@ namespace ScreenDict.UI.Popup
         /// </summary>
         private void Relayout()
         {
+            if (!IsHandleCreated || IsDisposed) return;
+
             Rectangle work = _workArea;
             if (work.Width <= 0 || work.Height <= 0) work = Screen.PrimaryScreen.WorkingArea;
+
+            // The island knows the real render scale; S() must not keep the stale guess.
+            if (_view != null) _scale = (float)_view.RenderScale;
 
             int width = S(LogicalWidth);
             int maxWidth = work.Width - S(16);
             if (maxWidth < S(240)) maxWidth = S(240);
             if (width > maxWidth) width = maxWidth;
 
-            int margin = S(LogicalMargin);
-            int inputHeight = S(LogicalInputHeight);
-            int close = S(LogicalCloseSize);
-            int gap = S(LogicalCloseGap);
+            int maxHeight = work.Bottom - _top;
+            if (maxHeight < S(80)) maxHeight = S(80);
 
-            int headerWidth = width - margin * 2 - close - gap;
-            if (headerWidth < S(120)) headerWidth = S(120);
-            _headerRect = new Rectangle(margin, margin, headerWidth, inputHeight);
-            _closeRect = new Rectangle(width - margin - close, margin + (inputHeight - close) / 2, close, close);
-
-            int bodyTop = margin + inputHeight + S(LogicalCardGap);
-            int height;
-            int inner = width - margin * 2;
-
-            if (_cardVisible)
+            Rectangle slot;
+            if (_view != null)
             {
-                int maxHeight = work.Bottom - _top - bodyTop - S(LogicalBottomGap);
-                if (maxHeight < S(80)) maxHeight = S(80);
-                _cardSize = _card.Measure(_dpi, inner, maxHeight);
-                _cardRect = new Rectangle((width - _cardSize.Width) / 2, bodyTop, _cardSize.Width, _cardSize.Height);
-                _hintRect = Rectangle.Empty;
-                height = _cardRect.Bottom + S(LogicalBottomGap);
+                Size frame = _view.MeasureFrame(width, maxHeight, _dpi, out slot);
+                if (frame.Width > 0 && frame.Height > 0) ClientSize = frame;
             }
             else
             {
-                _cardSize = Size.Empty;
-                _cardRect = Rectangle.Empty;
-                int hintTop = margin + inputHeight + S(LogicalHintGap);
-                int inset = S(LogicalInputInset);
-                _hintRect = new Rectangle(margin + inset, hintTop, width - (margin + inset) * 2,
-                    S(LogicalHintHeight));
-                height = _hintRect.Bottom + S(LogicalBottomGap);
+                // Prepare() builds the view before the first Relayout; keep a usable frame anyway.
+                slot = Rectangle.Empty;
+                ClientSize = new Size(width, S(LogicalMargin * 2 + LogicalHintHeight));
             }
 
-            ClientSize = new Size(width, height);
+            _inputSlot = slot;
+            UpdateHint();
             LayoutInput();
             PlaceWindow();
         }
 
         private void LayoutInput()
         {
-            int height = _input.PreferredHeight;
-            if (height <= 0) height = _input.Height;
-            if (height <= 0) height = S(24);
+            Rectangle slot = _inputSlot;
+            if (slot.Width <= 0 || slot.Height <= 0) return;
 
-            int inset = S(LogicalInputInset);
-            int x = _headerRect.X + inset;
-            int width = _headerRect.Width - inset * 2;
-            if (width < S(40)) width = S(40);
-            _input.SetBounds(x, _headerRect.Y + (_headerRect.Height - height) / 2, width, height);
+            int height = _input.PreferredHeight;
+            if (height <= 0) height = slot.Height;
+            if (height > slot.Height) height = slot.Height;
+
+            _input.SetBounds(slot.X, slot.Y + (slot.Height - height) / 2, slot.Width, height);
+        }
+
+        private void UpdateHint()
+        {
+            if (_view == null) return;
+            // The long sentence lives only here: the native edit clips its placeholder instead of
+            // ellipsizing, so the key hints need this row once the input has real text.
+            _view.SetHint(TrimmedText().Length == 0 ? HintEmpty : HintShort, HintRight);
         }
 
         /// <summary>Horizontally centered, anchored at the same top edge, clamped inside the work area.</summary>
@@ -441,109 +476,6 @@ namespace ScreenDict.UI.Popup
         {
             int value = (int)Math.Round(logical * _scale);
             return value < 1 ? 1 : value;
-        }
-
-        private void UpdateRegion()
-        {
-            if (!IsHandleCreated || IsDisposed) return;
-            if (Width <= 0 || Height <= 0) return;
-            using (GraphicsPath path = PopupTheme.RoundedPath(new Rectangle(0, 0, Width, Height), S(LogicalCardRadius)))
-            {
-                Region old = Region;
-                Region = new Region(path);
-                if (old != null) old.Dispose();
-            }
-        }
-
-        protected override void OnSizeChanged(EventArgs e)
-        {
-            base.OnSizeChanged(e);
-            UpdateRegion();
-        }
-
-        // ---------------------------------------------------------------- paint
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            PopupTheme.Prepare(g);
-            g.Clear(PopupTheme.Background);
-
-            PaintHeader(g);
-            if (_cardVisible) PaintCard(g);
-            else PaintHint(g);
-            PaintCloseButton(g);
-
-            RaisePendingPaint();
-        }
-
-        private void PaintHeader(Graphics g)
-        {
-            if (_headerRect.Width <= 0 || _headerRect.Height <= 0) return;
-            PopupTheme.FillRoundRect(g, _headerRect, S(LogicalInputRadius), Color.White);
-            using (GraphicsPath path = PopupTheme.RoundedPath(_headerRect, S(LogicalInputRadius)))
-            using (var pen = new Pen(PopupTheme.Border))
-            {
-                g.DrawPath(pen, path);
-            }
-        }
-
-        private void PaintCard(Graphics g)
-        {
-            if (_cardSize.Width <= 0 || _cardSize.Height <= 0) return;
-
-            GraphicsState state = g.Save();
-            g.SetClip(_cardRect, CombineMode.Intersect);
-            g.TranslateTransform(_cardRect.X, _cardRect.Y);
-            _card.Paint(g);
-            g.Restore(state);
-        }
-
-        private void PaintHint(Graphics g)
-        {
-            if (_hintFont == null || _hintRect.Width <= 0) return;
-
-            float half = _hintRect.Width / 2f;
-            var left = new RectangleF(_hintRect.X, _hintRect.Y, half, _hintRect.Height);
-            var right = new RectangleF(_hintRect.X + half, _hintRect.Y, half, _hintRect.Height);
-
-            string text = TrimmedText().Length == 0 ? HintEmpty : HintShort;
-            using (var brush = new SolidBrush(PopupTheme.Hint))
-            {
-                g.DrawString(PopupTheme.Ellipsize(g, text, _hintFont, half), _hintFont, brush, left, _formatLeft);
-                g.DrawString(HintRight, _hintFont, brush, right, _formatRight);
-            }
-        }
-
-        private void PaintCloseButton(Graphics g)
-        {
-            if (_closeRect.Width <= 0) return;
-
-            PopupTheme.FillRoundRect(g, _closeRect, S(8),
-                _closeHover ? PopupTheme.ButtonHover : PopupTheme.ButtonBackground);
-
-            int size = S(15);
-            float x = _closeRect.X + (_closeRect.Width - size) / 2f;
-            float y = _closeRect.Y + (_closeRect.Height - size) / 2f;
-            float inset = size * 0.3f;
-            using (var pen = new Pen(PopupTheme.TextSecondary, PopupTheme.StrokeFor(size)))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                g.DrawLine(pen, x + inset, y + inset, x + size - inset, y + size - inset);
-                g.DrawLine(pen, x + size - inset, y + inset, x + inset, y + size - inset);
-            }
-        }
-
-        /// <summary>One first-paint report per generation, and never for loading or hidden cards.</summary>
-        private void RaisePendingPaint()
-        {
-            if (_pendingGeneration < 0 || !_cardVisible || !Visible) return;
-            if (_card.IsLoading) return;
-
-            _pendingGeneration = -1;
-            EventHandler<long> handler = FirstResultPainted;
-            if (handler != null) handler(this, Stopwatch.GetTimestamp());
         }
 
         // ---------------------------------------------------------------- input / lookup
@@ -582,13 +514,11 @@ namespace ScreenDict.UI.Popup
         {
             bool wasVisible = _cardVisible;
             _cardVisible = false;
-            _pendingGeneration = -1;
-            _hover = CardHit.None;
+            if (_view != null) _view.CardVisible = false;
             _card.Reset(0);
             StopStatusTimer();
 
             if (wasVisible) Relayout();
-            Invalidate();
         }
 
         /// <summary>Schedules the 350ms auto-lookup; callers must not run it while composing.</summary>
@@ -658,20 +588,12 @@ namespace ScreenDict.UI.Popup
                     return true;
                 case Keys.Down:
                     if (_input.Composing || !_cardVisible) return base.ProcessCmdKey(ref msg, keyData);
-                    if (_card.IsWord && !_card.Expanded)
-                    {
-                        SetExpanded(true);
-                        return true;
-                    }
-                    if (_card.CanScroll && _card.Scroll(S(40))) Invalidate();
+                    if (_card.IsWord && !_card.Expanded) SetExpanded(true);
+                    else ScrollBy(S(40));
                     return true;
                 case Keys.Up:
                     if (_input.Composing || !_cardVisible) return base.ProcessCmdKey(ref msg, keyData);
-                    if (_card.CanScroll && _card.Scroll(-S(40)))
-                    {
-                        Invalidate();
-                        return true;
-                    }
+                    if (ScrollBy(-S(40))) return true;
                     if (_card.IsWord && _card.Expanded) SetExpanded(false);
                     return true;
                 default:
@@ -683,155 +605,18 @@ namespace ScreenDict.UI.Popup
         {
             if (!_card.SetExpanded(expanded)) return;
             Relayout();
-            Invalidate();
         }
 
-        private void ScrollBy(int delta)
+        private bool ScrollBy(int delta)
         {
-            if (_card.Scroll(delta)) Invalidate();
+            if (!_cardVisible || _view == null) return false;
+            return _view.ScrollBy(delta);
         }
 
         private void HandleWheel(int delta)
         {
             if (!_cardVisible || delta == 0) return;
             ScrollBy(delta > 0 ? -S(40) : S(40));
-        }
-
-        // ---------------------------------------------------------------- mouse
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
-
-            if (_closeRect.Contains(e.Location))
-            {
-                CloseExplicit();
-                return;
-            }
-
-            if (_cardVisible && _cardRect.Contains(e.Location))
-            {
-                HandleCardPress(ToCard(e.Location));
-                RefocusInput();
-                return;
-            }
-
-            RefocusInput();
-        }
-
-        private void HandleCardPress(Point cardPoint)
-        {
-            switch (_card.HitTest(cardPoint))
-            {
-                case CardHit.Close:
-                    CloseExplicit();
-                    return;
-                case CardHit.Copy:
-                    CopyCardText();
-                    return;
-                case CardHit.Retry:
-                    _card.SetRetryDown(true);
-                    Invalidate();
-                    return;
-                case CardHit.Save:
-                    RaiseSaveRequested();
-                    return;
-                case CardHit.Audio:
-                    RaiseAudioRequested();
-                    return;
-                case CardHit.Expand:
-                    SetExpanded(!_card.Expanded);
-                    return;
-            }
-
-            if (_card.IsScrollbarHit(cardPoint))
-            {
-                Rectangle content = _card.ContentRect;
-                ScrollBy(cardPoint.Y < content.Top + content.Height / 2 ? -content.Height : content.Height);
-            }
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            if (!_card.RetryDown) return;
-
-            _card.SetRetryDown(false);
-            bool inside = _cardVisible && _cardRect.Contains(e.Location) &&
-                          _card.HitTest(ToCard(e.Location)) == CardHit.Retry;
-            if (inside)
-            {
-                // One shot: a double click must not queue a second retry generation.
-                _card.MarkRetrySubmitted();
-                _card.SetHover(CardHit.None);
-            }
-            Invalidate();
-            if (inside) RaiseRetryRequested();
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-
-            bool dirty = false;
-            bool closeHover = _closeRect.Contains(e.Location);
-            if (closeHover != _closeHover)
-            {
-                _closeHover = closeHover;
-                dirty = true;
-            }
-
-            CardHit hit = CardHit.None;
-            if (_cardVisible && _cardRect.Contains(e.Location))
-            {
-                Point cardPoint = ToCard(e.Location);
-                hit = _card.HitTest(cardPoint);
-                if (hit == CardHit.Copy && _card.GetCopyText().Length == 0) hit = CardHit.None;
-                if (hit == CardHit.Header) hit = CardHit.None;
-            }
-
-            if (hit != _hover)
-            {
-                _hover = hit;
-                dirty = _card.SetHover(hit) || dirty;
-            }
-
-            if (dirty)
-            {
-                Cursor = closeHover || IsActionable(hit) ? Cursors.Hand : Cursors.Default;
-                Invalidate();
-            }
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            bool dirty = _closeHover;
-            _closeHover = false;
-            _hover = CardHit.None;
-            if (_card.SetHover(CardHit.None)) dirty = true;
-            if (_card.SetRetryDown(false)) dirty = true;
-            if (!dirty) return;
-            Cursor = Cursors.Default;
-            Invalidate();
-        }
-
-        protected override void OnMouseWheel(MouseEventArgs e)
-        {
-            base.OnMouseWheel(e);
-            HandleWheel(e.Delta);
-        }
-
-        private static bool IsActionable(CardHit hit)
-        {
-            return hit == CardHit.Close || hit == CardHit.Copy || hit == CardHit.Retry ||
-                   hit == CardHit.Save || hit == CardHit.Audio || hit == CardHit.Expand;
-        }
-
-        private Point ToCard(Point point)
-        {
-            return new Point(point.X - _cardRect.X, point.Y - _cardRect.Y);
         }
 
         /// <summary>Card buttons must not steal the caret from the query box.</summary>
@@ -874,14 +659,21 @@ namespace ScreenDict.UI.Popup
             }
             _statusTimer.Stop();
             _statusTimer.Start();
-            Invalidate();
+            RepaintCard();
         }
 
         private void OnStatusTimeout(object sender, EventArgs e)
         {
             _statusTimer.Stop();
             _card.SetStatusMessage("");
-            Invalidate();
+            RepaintCard();
+        }
+
+        /// <summary>Refreshes the card chrome (status line, saved star) without re-measuring.</summary>
+        private void RepaintCard()
+        {
+            if (_view == null || !_cardVisible) return;
+            _view.Refresh(-1, false);
         }
 
         private void StopStatusTimer()
@@ -955,9 +747,11 @@ namespace ScreenDict.UI.Popup
             _debounce.Stop();
             StopStatusTimer();
             _cardVisible = false;
-            _pendingGeneration = -1;
-            _hover = CardHit.None;
-            _closeHover = false;
+            if (_view != null)
+            {
+                _view.CardVisible = false;
+                _view.CancelPendingPaint();
+            }
             _card.Reset(0);
             Cursor = Cursors.Default;
         }
@@ -974,8 +768,9 @@ namespace ScreenDict.UI.Popup
         {
             if (m.Msg == PopupNative.WM_DPICHANGED)
             {
-                if (_probe) return;
-                ApplyDpi(m.WParam, m.LParam);
+                // Base first: the ElementHost learns the new scale from the parent notification.
+                base.WndProc(ref m);
+                if (!_probe) ApplyDpi(m.WParam, m.LParam);
                 m.Result = IntPtr.Zero;
                 return;
             }
@@ -989,7 +784,6 @@ namespace ScreenDict.UI.Popup
             if (dpi <= 0) dpi = PopupNative.GetDpiForWindowSafe(Handle);
             _dpi = dpi;
             _scale = Math.Max(0.5f, _dpi / 96f);
-            BuildFonts();
 
             Rectangle work = Rectangle.Empty;
             if (lParam != IntPtr.Zero)
@@ -1011,9 +805,22 @@ namespace ScreenDict.UI.Popup
             _workArea = work;
             if (_top < work.Top || _top > work.Bottom - S(80)) _top = work.Top + (int)(work.Height * 0.28);
 
+            BuildFonts();
             Relayout();
-            UpdateRegion();
-            Invalidate();
+
+            // The island may still be re-scaling itself; reflow once it has settled.
+            if (IsHandleCreated && !IsDisposed)
+            {
+                BeginInvoke((Action)Reflow);
+            }
+        }
+
+        private void Reflow()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            Relayout();
+            BuildFonts();
+            LayoutInput();
         }
 
         protected override void Dispose(bool disposing)
@@ -1030,26 +837,19 @@ namespace ScreenDict.UI.Popup
                     _statusTimer.Dispose();
                     _statusTimer = null;
                 }
+                if (_view != null)
+                {
+                    _view.ActionRequested -= OnViewAction;
+                    _view.ResultRendered -= OnViewResultRendered;
+                    _view.FocusRequested -= RefocusInput;
+                    _view.Dispose();
+                    _view = null;
+                }
                 _card.Dispose();
                 if (_inputFont != null)
                 {
                     _inputFont.Dispose();
                     _inputFont = null;
-                }
-                if (_hintFont != null)
-                {
-                    _hintFont.Dispose();
-                    _hintFont = null;
-                }
-                if (_formatLeft != null)
-                {
-                    _formatLeft.Dispose();
-                    _formatLeft = null;
-                }
-                if (_formatRight != null)
-                {
-                    _formatRight.Dispose();
-                    _formatRight = null;
                 }
             }
             base.Dispose(disposing);
