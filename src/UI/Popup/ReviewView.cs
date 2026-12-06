@@ -985,12 +985,10 @@ namespace ScreenDict.UI.Popup
                     e.Handled = Raise(ReviewCommand.PlayAudio, "");
                     return;
                 case Key.Up:
-                    ScrollActive(-42d);
-                    e.Handled = true;
+                    e.Handled = Navigate(-1);
                     return;
                 case Key.Down:
-                    ScrollActive(42d);
-                    e.Handled = true;
+                    e.Handled = Navigate(1);
                     return;
             }
         }
@@ -1016,18 +1014,58 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
+            // Arrows pick another word while the search box keeps the focus.
+            if (e.Key == Key.Up || e.Key == Key.Down)
+            {
+                if ((modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0)
+                {
+                    e.Handled = Navigate(e.Key == Key.Up ? -1 : 1);
+                }
+                return;
+            }
+
             // Enter plays the selected word, as the old list did; digits stay ordinary text.
             if (e.Key == Key.Enter && Raise(ReviewCommand.PlayAudio, "")) e.Handled = true;
         }
 
-        private void ScrollActive(double delta)
+        /// <summary>
+        /// In vocab mode the arrows walk the filtered list and keep the selected row in view; on the
+        /// flashcard they only scroll the answer, so a card can never lose its place.
+        /// </summary>
+        private bool Navigate(int step)
         {
-            if (_vocabPanel.Visibility == Visibility.Visible)
+            if (_vocabPanel.Visibility != Visibility.Visible)
             {
-                _listScroll.ScrollToVerticalOffset(_listScroll.VerticalOffset + delta);
-                return;
+                _defsScroll.ScrollToVerticalOffset(_defsScroll.VerticalOffset + 42d * step);
+                return true;
             }
-            _defsScroll.ScrollToVerticalOffset(_defsScroll.VerticalOffset + delta);
+
+            if (_rows.Count == 0) return false;
+
+            int index = -1;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                if (_rows[i].Selected)
+                {
+                    index = i;
+                    break;
+                }
+            }
+
+            int target = index < 0
+                ? 0
+                : Math.Min(_rows.Count - 1, Math.Max(0, index + step));
+            if (target != index)
+            {
+                Raise(ReviewCommand.SelectWord, _rows[target].Word);
+                for (int i = 0; i < _rows.Count; i++)
+                {
+                    if (!_rows[i].Selected) continue;
+                    _rows[i].Button.BringIntoView();
+                    break;
+                }
+            }
+            return true;
         }
 
         private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
