@@ -50,8 +50,6 @@ namespace ScreenDict.UI.Popup
     {
         private const string UiFontFamily = "Microsoft YaHei UI, Segoe UI";
         private const string LatinFontFamily = "Segoe UI, Microsoft YaHei UI";
-        private const double IconDesignSize = 24d;
-
         private static readonly FontFamily UiFont = new FontFamily(UiFontFamily);
         private static readonly FontFamily LatinFont = new FontFamily(LatinFontFamily);
         private static readonly SolidColorBrush[] ToneBrushes = CreateBrushes();
@@ -153,45 +151,61 @@ namespace ScreenDict.UI.Popup
             if (double.IsNaN(size) || size < 1d) size = 1d;
             if (size > 512d) size = 512d;
 
+            // The design box is 24 units: scale the geometry itself into the requested box
+            // instead of leaving 24-unit coordinates inside a size-sized box (that clipped
+            // the glyph and let a RenderTransform shrink the clipped remains).
             SolidColorBrush brush = Brush(tone);
             var path = new Path();
             path.Data = IconGeometries[index];
             path.Width = size;
             path.Height = size;
-            path.Stretch = Stretch.None;
-            path.RenderTransform = new ScaleTransform(size / IconDesignSize, size / IconDesignSize);
+            path.Stretch = Stretch.Uniform;
+            path.HorizontalAlignment = HorizontalAlignment.Center;
+            path.VerticalAlignment = VerticalAlignment.Center;
             path.StrokeLineJoin = PenLineJoin.Round;
             path.StrokeStartLineCap = PenLineCap.Round;
             path.StrokeEndLineCap = PenLineCap.Round;
             path.StrokeDashCap = PenLineCap.Round;
             path.Focusable = false;
 
+            // Stretch does not scale the stroke, so the weight is set in DIP for the
+            // rendered box: 1.0 DIP at 14, 1.25 at 15-17, 1.5 at 18 keeps every glyph crisp.
+            double stroke = IconStroke(size);
             switch (icon)
             {
                 case UiIcon.Speaker:
                     path.Fill = brush;
                     path.Stroke = brush;
-                    path.StrokeThickness = 1.7d;
+                    path.StrokeThickness = stroke;
                     break;
                 case UiIcon.Chevron:
                     path.Stroke = brush;
-                    path.StrokeThickness = 2d;
+                    path.StrokeThickness = stroke + 0.25d;
                     break;
                 case UiIcon.Copy:
                     path.Stroke = brush;
-                    path.StrokeThickness = 1.9d;
+                    path.StrokeThickness = stroke;
                     break;
                 case UiIcon.Close:
                     path.Stroke = brush;
-                    path.StrokeThickness = 2d;
+                    path.StrokeThickness = stroke + 0.25d;
                     break;
                 case UiIcon.Star:
                 default:
                     path.Stroke = brush;
-                    path.StrokeThickness = 1.7d;
+                    path.StrokeThickness = stroke;
                     break;
             }
             return path;
+        }
+
+        /// <summary>Stroke weight in DIP, quarter-step rounded so hairlines stay sharp.</summary>
+        private static double IconStroke(double size)
+        {
+            double stroke = Math.Round(size * 0.08d * 4d) / 4d;
+            if (stroke < 1d) stroke = 1d;
+            if (stroke > 2.5d) stroke = 2.5d;
+            return stroke;
         }
 
         private static SolidColorBrush[] CreateBrushes()

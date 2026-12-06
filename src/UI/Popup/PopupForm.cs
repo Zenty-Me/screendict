@@ -346,6 +346,12 @@ namespace ScreenDict.UI.Popup
             bool wasVisible = Visible;
             if (!wasVisible) Show();
             PlaceWindow(true);
+            if (!wasVisible)
+            {
+                // The island only knows its composition scale once the window is up, so the frame
+                // measured above may still use the window DPI. Re-measure on the next message turn.
+                BeginInvoke((Action)RelayoutAfterShow);
+            }
             InstallHooks(boundSource);
             // One entrance per appearance; an update to an already visible card must not re-fade.
             if (!wasVisible) _view.Enter();
@@ -359,6 +365,17 @@ namespace ScreenDict.UI.Popup
             _view.ResultRendered += OnCardResultRendered;
             _wpfHost = _view.Host;
             Controls.Add(_wpfHost);
+            // Connect the island now: its HwndSource must exist before the first measure, otherwise
+            // RenderDpi falls back to 96 and a scaled monitor gets a wrongly sized first frame.
+            _wpfHost.CreateControl();
+        }
+
+        /// <summary>Re-measures the first frame with the island's real composition scale.</summary>
+        private void RelayoutAfterShow()
+        {
+            if (IsDisposed || !Visible) return;
+            Reflow();
+            PlaceWindow(true);
         }
 
         /// <summary>
@@ -415,7 +432,7 @@ namespace ScreenDict.UI.Popup
 
             int available = Math.Max(S(200), work.Width - S(16));
             Size size = _view == null
-                ? _card.Measure(_dpi, available, work.Height - S(24))
+                ? Size.Empty
                 : _view.MeasurePixels(MeasureDpi(), available, work.Height - S(24));
             _clientWidth = size.Width;
             _totalHeight = size.Height;
@@ -563,18 +580,14 @@ namespace ScreenDict.UI.Popup
 
         private void ScrollBy(int delta)
         {
-            if (_view != null)
-            {
-                _view.ScrollBy(delta);
-                return;
-            }
-            if (_card.Scroll(delta)) Invalidate();
+            // Scrolling needs a connected island; before the first show there is nothing to scroll.
+            if (_view != null) _view.ScrollBy(delta);
         }
 
         /// <summary>Scrollability comes from the card that is actually laid out right now.</summary>
         private bool CanScroll
         {
-            get { return _view != null ? _view.CanScroll : _card.CanScroll; }
+            get { return _view != null && _view.CanScroll; }
         }
 
         private void SetExpanded(bool expanded)

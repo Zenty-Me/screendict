@@ -355,13 +355,7 @@ namespace ScreenDict.UI.Popup
                 Cursor = Cursors.Hand
             };
             Path cross = WpfTheme.Icon(UiIcon.Close, UiTone.SecondaryText, 14d);
-            // WpfTheme.Icon keeps a 24-unit geometry inside a size-sized box and scales it again, so
-            // the glyph is clipped; stretch the geometry into the box instead (see handoff note).
-            cross.Stretch = Stretch.Uniform;
-            cross.RenderTransform = Transform.Identity;
             cross.IsHitTestVisible = false;
-            cross.HorizontalAlignment = HorizontalAlignment.Center;
-            cross.VerticalAlignment = VerticalAlignment.Center;
             close.Child = cross;
             close.MouseEnter += delegate { WpfMotion.Tint(idle, UiTone.Control); };
             close.MouseLeave += delegate { WpfMotion.Tint(idle, UiTone.Surface); };

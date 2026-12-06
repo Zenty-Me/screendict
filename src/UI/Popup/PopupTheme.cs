@@ -2,14 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 
 namespace ScreenDict.UI.Popup
 {
-    /// <summary>Shared palette, fonts and paint helpers for the popup windows.</summary>
+    /// <summary>Shared palette and GDI+ text helpers for the popup windows.</summary>
     internal static class PopupTheme
     {
-        // Porcelain light palette. These are the single source for GDI+ paint and WpfTheme.
+        // Porcelain light palette. These are the single source for WpfTheme.
         public static readonly Color Background = Color.FromArgb(255, 255, 255); // Surface #FFFFFF
         public static readonly Color FooterBackground = Color.FromArgb(247, 248, 250); // SecondarySurface #F7F8FA
         public static readonly Color Border = Color.FromArgb(229, 231, 235); // #E5E7EB
@@ -42,13 +41,6 @@ namespace ScreenDict.UI.Popup
             return format;
         }
 
-        public static void Prepare(Graphics g)
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        }
-
         public static GraphicsPath RoundedPath(Rectangle bounds, int radius)
         {
             var path = new GraphicsPath();
@@ -78,21 +70,6 @@ namespace ScreenDict.UI.Popup
             using (var brush = new SolidBrush(color))
             {
                 g.FillPath(brush, path);
-            }
-        }
-
-        public static void DrawButton(Graphics g, Rectangle rect, string text, Font font,
-            bool primary, bool disabled)
-        {
-            Color fill = disabled ? DisabledBackground : primary ? Accent : ButtonBackground;
-            Color textColor = disabled ? Hint : primary ? Color.White : TextPrimary;
-            FillRoundRect(g, rect, Math.Max(6, rect.Height / 4), fill);
-            using (var format = new StringFormat())
-            using (var brush = new SolidBrush(textColor))
-            {
-                format.Alignment = StringAlignment.Center;
-                format.LineAlignment = StringAlignment.Center;
-                g.DrawString(text, font, brush, rect, format);
             }
         }
 
@@ -190,164 +167,6 @@ namespace ScreenDict.UI.Popup
                 }
             }
             return best;
-        }
-
-        /// <summary>Stroke width in device pixels, rounded so DPI-scaled icons keep an even weight.</summary>
-        public static float StrokeFor(float size)
-        {
-            float stroke = size * 0.10f;
-            return stroke < 1.25f ? 1f : (float)Math.Round(stroke);
-        }
-
-        private static RectangleF CenteredSquare(RectangleF box, float size)
-        {
-            return new RectangleF(box.X + (box.Width - size) / 2f, box.Y + (box.Height - size) / 2f, size, size);
-        }
-
-        public static void DrawStar(Graphics g, RectangleF box, Color color, bool filled)
-        {
-            float size = Math.Min(box.Width, box.Height);
-            RectangleF square = CenteredSquare(box, size);
-            float stroke = StrokeFor(size);
-            float cx = square.X + size / 2f;
-            float cy = square.Y + size / 2f;
-            float outer = size / 2f - stroke / 2f;
-            float inner = outer * 0.46f;
-            var points = new PointF[10];
-            for (int i = 0; i < 10; i++)
-            {
-                double angle = -Math.PI / 2 + i * Math.PI / 5;
-                double radius = (i % 2 == 0) ? outer : inner;
-                points[i] = new PointF(cx + (float)(Math.Cos(angle) * radius),
-                    cy + (float)(Math.Sin(angle) * radius));
-            }
-
-            if (filled)
-            {
-                using (var brush = new SolidBrush(color)) g.FillPolygon(brush, points);
-                return;
-            }
-            using (var pen = new Pen(color, stroke))
-            {
-                pen.LineJoin = LineJoin.Round;
-                g.DrawPolygon(pen, points);
-            }
-        }
-
-        public static void DrawSpeaker(Graphics g, RectangleF box, Color color)
-        {
-            float size = Math.Min(box.Width, box.Height);
-            RectangleF square = CenteredSquare(box, size);
-            float stroke = StrokeFor(size);
-            float x = square.X;
-            float y = square.Y;
-            var cone = new[]
-            {
-                new PointF(x + size * 0.10f, y + size * 0.37f),
-                new PointF(x + size * 0.31f, y + size * 0.37f),
-                new PointF(x + size * 0.53f, y + size * 0.15f),
-                new PointF(x + size * 0.53f, y + size * 0.85f),
-                new PointF(x + size * 0.31f, y + size * 0.63f),
-                new PointF(x + size * 0.10f, y + size * 0.63f)
-            };
-            using (var brush = new SolidBrush(color)) g.FillPolygon(brush, cone);
-            using (var pen = new Pen(color, stroke))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                g.DrawArc(pen, x + size * 0.53f, y + size * 0.31f, size * 0.28f, size * 0.38f, -52f, 104f);
-                g.DrawArc(pen, x + size * 0.51f, y + size * 0.13f, size * 0.52f, size * 0.74f, -52f, 104f);
-            }
-        }
-
-        /// <summary>Chevron used by the expand/collapse button; <paramref name="left"/> points it left.</summary>
-        public static void DrawArrow(Graphics g, RectangleF box, Color color, bool left)
-        {
-            float size = Math.Min(box.Width, box.Height);
-            RectangleF square = CenteredSquare(box, size);
-            float stroke = StrokeFor(size);
-            float cx = square.X + size / 2f;
-            float cy = square.Y + size / 2f;
-            float half = size * 0.27f;
-            float reach = size * 0.20f;
-            using (var pen = new Pen(color, stroke))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                pen.LineJoin = LineJoin.Round;
-                float tip = left ? cx - reach : cx + reach;
-                float tail = left ? cx + reach : cx - reach;
-                g.DrawLine(pen, tail, cy - half, tip, cy);
-                g.DrawLine(pen, tip, cy, tail, cy + half);
-            }
-        }
-
-        /// <summary>Static arc used as the loading indicator; no animation keeps paint cheap.</summary>
-        public static void DrawSpinner(Graphics g, RectangleF box, Color color)
-        {
-            float size = Math.Min(box.Width, box.Height);
-            RectangleF square = CenteredSquare(box, size);
-            float stroke = Math.Max(1.5f, (float)Math.Round(size * 0.17f));
-            float inset = stroke / 2f;
-            var arc = new RectangleF(square.X + inset, square.Y + inset, size - stroke, size - stroke);
-            using (var pen = new Pen(color, stroke))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                g.DrawArc(pen, arc, -90f, 285f);
-            }
-        }
-    }
-
-    /// <summary>Font set rebuilt on DPI change; all sizes are in device pixels.</summary>
-    internal sealed class PopupFonts : IDisposable
-    {
-        private const string UiFamily = "Microsoft YaHei UI";
-        private const string LatinFamily = "Segoe UI";
-
-        private float _scale = -1f;
-
-        public Font Word, Phone, Body, BodySmall, Section, Button, Hint, Title, Big, Sentence, Badge;
-
-        public PopupFonts(float scale)
-        {
-            Rebuild(scale);
-        }
-
-        public void Rebuild(float scale)
-        {
-            if (scale < 0.5f) scale = 1f;
-            if (Math.Abs(scale - _scale) < 0.01f) return;
-            DisposeFonts();
-            _scale = scale;
-
-            Word = new Font(LatinFamily, 17f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            Phone = new Font(LatinFamily, 11.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            Body = new Font(UiFamily, 12.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            BodySmall = new Font(UiFamily, 11.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            Section = new Font(UiFamily, 11f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            Button = new Font(UiFamily, 11.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            Hint = new Font(UiFamily, 10.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            Title = new Font(UiFamily, 15f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            Big = new Font(LatinFamily, 26f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            Sentence = new Font(UiFamily, 13f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            Badge = new Font(LatinFamily, 9.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-        }
-
-        private void DisposeFonts()
-        {
-            Font[] all = { Word, Phone, Body, BodySmall, Section, Button, Hint, Title, Big, Sentence, Badge };
-            foreach (Font font in all)
-            {
-                if (font != null) font.Dispose();
-            }
-            Word = Phone = Body = BodySmall = Section = Button = Hint = Title = Big = Sentence = Badge = null;
-        }
-
-        public void Dispose()
-        {
-            DisposeFonts();
-            _scale = -1f;
         }
     }
 }
