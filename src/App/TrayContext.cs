@@ -91,6 +91,8 @@ namespace ScreenDict.App
         private bool _ocrUnavailableNotified;
         private bool _shuttingDown;
         private bool _readyReached;
+        // One-shot idle hook that builds the popup's WPF island after the current UI queue drain.
+        private EventHandler _popupWarmUpIdle;
         // UI work that arrived before the first Idle is announced, replayed once at WarmUp entrance.
         // Touched from the UI thread only: hotkey WndProc, tray events and the posted review request.
         private readonly Queue<Action> _preReadyActions = new Queue<Action>();
@@ -218,16 +220,25 @@ namespace ScreenDict.App
             }
             catch (Exception) { }
 
-            // The popup's WPF island is built on its own UI-thread turn, so a Shutdown posted
-            // earlier still wins and the first lookup does not pay for assembly loading or layout.
-            _hotkey.Post(delegate
+            // The popup's WPF island is built on a later idle turn: the current DrainUiQueue call
+            // returns to the Win32 message loop first, so a Shutdown or hotkey posted earlier still
+            // wins and the first lookup does not pay for assembly loading or layout.
+            if (!_shuttingDown && _popupWarmUpIdle == null)
             {
-                if (_shuttingDown) return;
-                PopupForm popup = _popup;
-                if (popup == null) return;
-                try { popup.WarmUp(); }
-                catch (Exception) { }
-            });
+                EventHandler onIdle = null;
+                onIdle = delegate
+                {
+                    Application.Idle -= onIdle;
+                    if (ReferenceEquals(_popupWarmUpIdle, onIdle)) _popupWarmUpIdle = null;
+                    if (_shuttingDown) return;
+                    PopupForm popup = _popup;
+                    if (popup == null) return;
+                    try { popup.WarmUp(); }
+                    catch (Exception) { }
+                };
+                _popupWarmUpIdle = onIdle;
+                Application.Idle += onIdle;
+            }
 
             Task.Run(delegate
             {
@@ -254,6 +265,12 @@ namespace ScreenDict.App
         {
             if (_shuttingDown) return;
             _shuttingDown = true;
+            // Exiting before the idle hook fired: unsubscribe it so no WPF work runs on the way out.
+            if (_popupWarmUpIdle != null)
+            {
+                Application.Idle -= _popupWarmUpIdle;
+                _popupWarmUpIdle = null;
+            }
             // Exiting before WarmUp: requests that never ran are discarded, not executed on the way out.
             _preReadyActions.Clear();
             _lookupGen++;
@@ -1995,8 +2012,7 @@ namespace ScreenDict.App
             {
                 QuickLauncherForm launcher = _quickLauncher;
                 if (launcher == null) return;
-                launcher.Card.SetSavedState(saved);
-                launcher.Invalidate();
+                launcher.SetSavedState(saved);
                 return;
             }
             if (_popup != null) _popup.SetSavedState(saved);
@@ -2008,8 +2024,7 @@ namespace ScreenDict.App
             {
                 QuickLauncherForm launcher = _quickLauncher;
                 if (launcher == null) return;
-                launcher.Card.SetStatusMessage(message);
-                launcher.Invalidate();
+                launcher.SetStatusMessage(message);
                 return;
             }
             if (_popup != null) _popup.SetStatusMessage(message);

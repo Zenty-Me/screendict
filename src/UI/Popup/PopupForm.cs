@@ -387,6 +387,8 @@ namespace ScreenDict.UI.Popup
             _view.Refresh(_lookupGeneration, false);
             _view.MeasurePixels(96, 400, 1200);
             _card.Reset(_lookupGeneration);
+            // The probe card is thrown away: stop its spinner and drop the warmed visuals.
+            _view.ClearVisual();
         }
 
         private void EnsureCardView()
@@ -397,9 +399,11 @@ namespace ScreenDict.UI.Popup
             _view.ResultRendered += OnCardResultRendered;
             _wpfHost = _view.Host;
             Controls.Add(_wpfHost);
-            // Connect the island now: its HwndSource must exist before the first measure, otherwise
-            // RenderDpi falls back to 96 and a scaled monitor gets a wrongly sized first frame.
-            _wpfHost.CreateControl();
+            // Force the ElementHost HWND now: while the form is hidden CreateControl alone does not
+            // create the child HwndSource, so PresentationSource would be null and the first measure
+            // would fall back to 96 DPI on a scaled monitor. Reading Handle creates it without
+            // showing or activating the window.
+            IntPtr connected = _wpfHost.Handle;
         }
 
         /// <summary>Re-measures the first frame with the island's real composition scale.</summary>
@@ -1219,6 +1223,7 @@ namespace ScreenDict.UI.Popup
             System.Drawing.Size MeasurePixels(int dpi, int widthPx, int maxHeightPx);
             bool ScrollBy(int deltaPx);
             void CancelPendingPaint();
+            void ClearVisual();
             void Enter();
         }
 
@@ -1286,6 +1291,11 @@ namespace ScreenDict.UI.Popup
             public void CancelPendingPaint()
             {
                 _card.CancelPendingPaint();
+            }
+
+            public void ClearVisual()
+            {
+                _card.ClearVisual();
             }
 
             public void Enter()

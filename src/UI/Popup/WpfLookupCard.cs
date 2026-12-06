@@ -44,6 +44,7 @@ namespace ScreenDict.UI.Popup
 
         private string _contentKey = "";
         private int _armedGeneration = -1;
+        private int _renderGeneration = -1;
         private int _pendingGeneration = -1;
         private int _reportedGeneration = -1;
         private DispatcherOperation _pendingPaint;
@@ -81,17 +82,41 @@ namespace ScreenDict.UI.Popup
         {
             if (_disposed) return;
             InvalidatePendingPaint();
+            _renderGeneration = -1;
             EnsureContent();
 
             if (finalResult && generation >= 0)
             {
+                // Arm the report and force a real render pass; the callback is only queued from
+                // OnRender, so a card that never painted can never claim a first paint.
                 _armedGeneration = generation;
-                TrySchedulePaint();
+                InvalidateVisual();
             }
             else
             {
                 _armedGeneration = -1;
             }
+        }
+
+        /// <summary>
+        /// Pushes saved state, status message and badge into the live tree. Unlike
+        /// <see cref="Refresh"/> this keeps the armed generation and any pending paint report,
+        /// so a status change never steals the first-paint timing of the result being shown.
+        /// </summary>
+        internal void SyncChrome()
+        {
+            if (_disposed || _surface == null) return;
+            UpdateChrome();
+        }
+
+        /// <summary>
+        /// Drops the visual tree and stops its animations. The warm-up probe uses this so its
+        /// throwaway loading card leaves no animation clock or visuals alive behind it.
+        /// </summary>
+        internal void ClearVisual()
+        {
+            if (_disposed) return;
+            DropVisual();
         }
 
         /// <summary>
@@ -161,6 +186,7 @@ namespace ScreenDict.UI.Popup
         internal void CancelPendingPaint()
         {
             _armedGeneration = -1;
+            _renderGeneration = -1;
             InvalidatePendingPaint();
             StopSpinner();
             StopEnter();
@@ -174,10 +200,14 @@ namespace ScreenDict.UI.Popup
             Loaded -= OnLoaded;
             IsVisibleChanged -= OnIsVisibleChanged;
             PreviewMouseWheel -= OnMouseWheel;
-            CancelPendingPaint();
             ActionRequested = null;
             ResultRendered = null;
+            DropVisual();
+        }
 
+        private void DropVisual()
+        {
+            CancelPendingPaint();
             Children.Clear();
             _surface = null;
             _header = null;
@@ -908,6 +938,24 @@ namespace ScreenDict.UI.Popup
 
         // ----------------------------------------------------------- paint report
 
+        /// <summary>
+        /// Marks the generation as rendered by WPF itself and reports it after the frame. A report
+        /// is queued only from here, so a hidden or unconnected card cannot fake a first paint.
+        /// </summary>
+        protected override void OnRender(DrawingContext drawingContext)
+        {
+            base.OnRender(drawingContext);
+
+            if (_disposed || _armedGeneration < 0) return;
+            if (_renderGeneration == _armedGeneration) return;
+            if (_reportedGeneration == _armedGeneration) return;
+            if (!IsVisible || PresentationSource.FromVisual(this) == null) return;
+            if (_card.IsLoading) return;
+
+            _renderGeneration = _armedGeneration;
+            QueuePaint(_armedGeneration);
+        }
+
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             TrySchedulePaint();
@@ -918,15 +966,21 @@ namespace ScreenDict.UI.Popup
             if (IsVisible) TrySchedulePaint();
         }
 
+        /// <summary>Asks WPF for a render pass once the card is visible; the report waits for OnRender.</summary>
         private void TrySchedulePaint()
         {
             if (_disposed || _armedGeneration < 0) return;
-            if (_pendingPaint != null) return;
             if (_reportedGeneration == _armedGeneration) return;
             if (!IsVisible) return;
-            if (PresentationSource.FromVisual(this) == null) return;
 
-            _pendingGeneration = _armedGeneration;
+            InvalidateVisual();
+        }
+
+        private void QueuePaint(int generation)
+        {
+            if (_pendingPaint != null) return;
+
+            _pendingGeneration = generation;
             _pendingPaint = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(OnPaintCommitted));
         }
 

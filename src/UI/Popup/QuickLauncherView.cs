@@ -34,6 +34,9 @@ namespace ScreenDict.UI.Popup
 
         void Refresh(int generation, bool finalResult);
 
+        /// <summary>Repaints saved state / status text without re-arming or aborting the paint report.</summary>
+        void SyncChrome();
+
         bool CanScroll { get; }
 
         bool ScrollBy(int deltaPx);
@@ -263,6 +266,11 @@ namespace ScreenDict.UI.Popup
         {
             if (_disposed) return;
             _card.Refresh(generation, finalResult);
+        }
+
+        public void SyncChrome()
+        {
+            _card.SyncChrome();
         }
 
         public bool CanScroll

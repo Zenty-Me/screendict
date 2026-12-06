@@ -237,6 +237,25 @@ namespace ScreenDict.UI.Popup
             if (IsHandleCreated) Relayout();
         }
 
+        /// <summary>
+        /// Updates the saved star in the WPF header. This never re-arms or cancels the pending
+        /// first-paint report of the result already on screen.
+        /// </summary>
+        public void SetSavedState(bool saved)
+        {
+            if (IsDisposed) return;
+            _card.SetSavedState(saved);
+            RepaintCard();
+        }
+
+        /// <summary>Updates the card footer status without cancelling a pending first-paint report.</summary>
+        public void SetStatusMessage(string message)
+        {
+            if (IsDisposed) return;
+            _card.SetStatusMessage(message);
+            RepaintCard();
+        }
+
         protected override CreateParams CreateParams
         {
             get
@@ -673,7 +692,9 @@ namespace ScreenDict.UI.Popup
         private void RepaintCard()
         {
             if (_view == null || !_cardVisible) return;
-            _view.Refresh(-1, false);
+            // Chrome only: Refresh(-1, false) would clear the armed generation and abort the
+            // pending first paint of the result being shown.
+            _view.SyncChrome();
         }
 
         private void StopStatusTimer()
