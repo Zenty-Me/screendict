@@ -2329,7 +2329,9 @@ namespace ScreenDict.App
                 UsAudio = source.UsAudio,
                 OutfoxSearchUserId = source.OutfoxSearchUserId,
                 AllowStaleCache = source.AllowStaleCache,
-                RunAtStartup = source.RunAtStartup
+                RunAtStartup = source.RunAtStartup,
+                QuickLauncherX = source.QuickLauncherX,
+                QuickLauncherY = source.QuickLauncherY
             };
         }
 
@@ -2412,6 +2414,19 @@ namespace ScreenDict.App
             }
         }
 
+        private void OnQuickLocationCommitted(Point location)
+        {
+            if (_shuttingDown) return;
+            if (_settings.QuickLauncherX == location.X && _settings.QuickLauncherY == location.Y) return;
+            _settings.QuickLauncherX = location.X;
+            _settings.QuickLauncherY = location.Y;
+            PostSettingsMutation(delegate(AppSettings candidate)
+            {
+                candidate.QuickLauncherX = location.X;
+                candidate.QuickLauncherY = location.Y;
+            }, null);
+        }
+
         private QuickLauncherForm EnsureQuickLauncher()
         {
             QuickLauncherForm form = _quickLauncher;
@@ -2421,9 +2436,16 @@ namespace ScreenDict.App
                 if (_quickLauncher == null)
                 {
                     var created = new QuickLauncherForm();
+                    if (_settings.QuickLauncherX.HasValue && _settings.QuickLauncherY.HasValue)
+                    {
+                        created.SetSavedLocation(new Point(
+                            _settings.QuickLauncherX.Value,
+                            _settings.QuickLauncherY.Value));
+                    }
                     created.InputInvalidated += OnQuickInputInvalidated;
                     created.LookupRequested += OnQuickLookupRequested;
                     created.Cancelled += OnQuickCancelled;
+                    created.LocationCommitted += OnQuickLocationCommitted;
                     created.SaveRequested += delegate { OnCardSaveRequested(ResultHost.QuickLauncher); };
                     created.AudioRequested += delegate { OnCardAudioRequested(ResultHost.QuickLauncher); };
                     created.RetryRequested += delegate { OnCardRetryRequested(ResultHost.QuickLauncher); };

@@ -172,6 +172,10 @@ namespace ScreenDict.Core
 
         // Startup-entry opt-in; false until the user turns it on.
         public bool RunAtStartup { get; set; }
+
+        // Persisted top-left physical screen coordinates of the quick launcher after dragging.
+        public int? QuickLauncherX { get; set; }
+        public int? QuickLauncherY { get; set; }
     }
 
     public sealed class TimingRecord

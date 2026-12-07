@@ -69,8 +69,16 @@ namespace ScreenDict.Core
                     // Missing or null means the user never turned the cache off.
                     AllowStaleCache = JsonValues.GetBool(root, "allowStaleCache", true),
                     // Missing or null means the startup entry was never requested.
-                    RunAtStartup = JsonValues.GetBool(root, "runAtStartup", false)
+                    RunAtStartup = JsonValues.GetBool(root, "runAtStartup", false),
+                    QuickLauncherX = JsonValues.GetNullableInt(root, "quickLauncherX"),
+                    QuickLauncherY = JsonValues.GetNullableInt(root, "quickLauncherY")
                 };
+
+                if (!settings.QuickLauncherX.HasValue || !settings.QuickLauncherY.HasValue)
+                {
+                    settings.QuickLauncherX = null;
+                    settings.QuickLauncherY = null;
+                }
 
                 if (settings.DailyNewLimit < 0)
                     throw new InvalidDataException("settings.json has a negative dailyNewLimit.");
@@ -100,6 +108,12 @@ namespace ScreenDict.Core
                 { "outfoxSearchUserId", settings.OutfoxSearchUserId ?? "" },
                 { "runAtStartup", settings.RunAtStartup }
             };
+
+            if (settings.QuickLauncherX.HasValue && settings.QuickLauncherY.HasValue)
+            {
+                root["quickLauncherX"] = settings.QuickLauncherX.Value;
+                root["quickLauncherY"] = settings.QuickLauncherY.Value;
+            }
 
             lock (_gate)
             {

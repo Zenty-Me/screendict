@@ -517,39 +517,55 @@ namespace ScreenDict.Bench
                     var file = new SettingsFile(path);
                     var defaults = file.Load();
                     if (defaults.QuickHotkeyModifiers != 1 || defaults.QuickHotkeyVk != 81 ||
-                        !defaults.ReviewAutoAudio)
+                        !defaults.ReviewAutoAudio || defaults.QuickLauncherX.HasValue ||
+                        defaults.QuickLauncherY.HasValue)
                         return "missing-file defaults mod=" + defaults.QuickHotkeyModifiers + " vk=" +
-                               defaults.QuickHotkeyVk + " autoAudio=" + defaults.ReviewAutoAudio;
+                               defaults.QuickHotkeyVk + " autoAudio=" + defaults.ReviewAutoAudio +
+                               " pos=" + defaults.QuickLauncherX + "," + defaults.QuickLauncherY;
 
                     defaults.QuickHotkeyModifiers = 3;
                     defaults.QuickHotkeyVk = 112;
                     defaults.ReviewAutoAudio = false;
+                    defaults.QuickLauncherX = -420;
+                    defaults.QuickLauncherY = 0;
                     file.Save(defaults);
 
                     var loaded = new SettingsFile(path).Load();
                     if (loaded.QuickHotkeyModifiers != 3 || loaded.QuickHotkeyVk != 112 ||
-                        loaded.ReviewAutoAudio)
+                        loaded.ReviewAutoAudio || loaded.QuickLauncherX != -420 || loaded.QuickLauncherY != 0)
                         return "roundtrip mod=" + loaded.QuickHotkeyModifiers + " vk=" +
-                               loaded.QuickHotkeyVk + " autoAudio=" + loaded.ReviewAutoAudio;
+                               loaded.QuickHotkeyVk + " autoAudio=" + loaded.ReviewAutoAudio +
+                               " pos=" + loaded.QuickLauncherX + "," + loaded.QuickLauncherY;
 
-                    // An explicit false survives a re-save and a second reload.
+                    // An explicit false and saved position survive a re-save and a second reload.
                     new SettingsFile(path).Save(loaded);
                     var again = new SettingsFile(path).Load();
                     if (again.ReviewAutoAudio) return "explicit false was lost on re-save";
                     if (again.QuickHotkeyModifiers != 3 || again.QuickHotkeyVk != 112)
                         return "quick hotkey lost on re-save";
+                    if (again.QuickLauncherX != -420 || again.QuickLauncherY != 0)
+                        return "quick launcher position lost on re-save";
 
                     File.WriteAllText(path, "{\"version\":1}", new UTF8Encoding(false));
                     var missing = new SettingsFile(path).Load();
                     if (missing.QuickHotkeyModifiers != 1 || missing.QuickHotkeyVk != 81 ||
-                        !missing.ReviewAutoAudio) return "missing keys did not fall back";
+                        !missing.ReviewAutoAudio || missing.QuickLauncherX.HasValue ||
+                        missing.QuickLauncherY.HasValue) return "missing keys did not fall back";
 
                     File.WriteAllText(path,
                         "{\"version\":1,\"quickHotkeyModifiers\":null,\"quickHotkeyVk\":null," +
-                        "\"reviewAutoAudio\":null}", new UTF8Encoding(false));
+                        "\"reviewAutoAudio\":null,\"quickLauncherX\":null,\"quickLauncherY\":null}",
+                        new UTF8Encoding(false));
                     var nulls = new SettingsFile(path).Load();
                     if (nulls.QuickHotkeyModifiers != 1 || nulls.QuickHotkeyVk != 81 ||
-                        !nulls.ReviewAutoAudio) return "null keys did not fall back";
+                        !nulls.ReviewAutoAudio || nulls.QuickLauncherX.HasValue ||
+                        nulls.QuickLauncherY.HasValue) return "null keys did not fall back";
+
+                    // Partial position (only X) is treated as unset so a half-edited file never jumps to (X, 0).
+                    File.WriteAllText(path, "{\"version\":1,\"quickLauncherX\":120}", new UTF8Encoding(false));
+                    var partial = new SettingsFile(path).Load();
+                    if (partial.QuickLauncherX.HasValue || partial.QuickLauncherY.HasValue)
+                        return "partial quickLauncherX should clear both coordinates";
 
                     // String-encoded values that Convert understands still load cleanly.
                     File.WriteAllText(path,

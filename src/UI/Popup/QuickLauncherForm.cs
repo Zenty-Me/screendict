@@ -39,9 +39,17 @@ namespace ScreenDict.UI.Popup
         private sealed class InputControl : TextBox
         {
             private const int WmPaint = 0x000F;
-            private const int WmMouseWheel = 0x020A;
+            private const int WmInputLangChange = 0x0051;
+            private const int WmChar = 0x0102;
             private const int WmImeStartComposition = 0x010D;
             private const int WmImeEndComposition = 0x010E;
+            private const int WmImeComposition = 0x010F;
+            private const int WmMouseWheel = 0x020A;
+            private const int WmImeNotify = 0x0282;
+            private const int ImnSetConversionMode = 0x0006;
+            private const int ImnSetOpenStatus = 0x0008;
+            private const int GcsCompStr = 0x0008;
+            private const int GcsResultStr = 0x0800;
 
             public string Placeholder = "";
             public Color PlaceholderColor = Color.Gray;
@@ -49,18 +57,122 @@ namespace ScreenDict.UI.Popup
             /// <summary>Wheel delta while the pointer is over the edit box; the card owns scrolling.</summary>
             public Action<int> WheelScrolled;
 
-            /// <summary>Raised with true before composition starts and false after it ends.</summary>
+            /// <summary>Raised with true after composition starts and false after it ends.</summary>
             public Action<bool> ComposingChanged;
 
+            /// <summary>Raised when Enter reaches WM_CHAR (not consumed by an active IME composition).</summary>
+            public Action<bool> EnterPressed;
+
+            /// <summary>Raised when Esc reaches WM_CHAR (not consumed by an active IME composition).</summary>
+            public Action EscapePressed;
+
             public bool Composing { get; private set; }
+
+            private string _pendingCompText = "";
+            private bool _receivedResult;
+            private bool _imeSwitched;
+
+            public void ResetImeState()
+            {
+                Composing = false;
+                _pendingCompText = "";
+                _receivedResult = false;
+                _imeSwitched = false;
+            }
+
+            public bool IsComposing()
+            {
+                if (Composing) return true;
+                if (!IsHandleCreated) return false;
+                IntPtr himc = ImmGetContext(Handle);
+                if (himc == IntPtr.Zero) return false;
+                try
+                {
+                    return ImmGetCompositionStringW(himc, GcsCompStr, null, 0) > 0;
+                }
+                finally
+                {
+                    ImmReleaseContext(Handle, himc);
+                }
+            }
+
+            private string ReadCompositionString(int index)
+            {
+                if (!IsHandleCreated) return "";
+                IntPtr himc = ImmGetContext(Handle);
+                if (himc == IntPtr.Zero) return "";
+                try
+                {
+                    int bytes = ImmGetCompositionStringW(himc, index, null, 0);
+                    if (bytes <= 0) return "";
+                    var buf = new byte[bytes];
+                    int read = ImmGetCompositionStringW(himc, index, buf, bytes);
+                    if (read <= 0) return "";
+                    return System.Text.Encoding.Unicode.GetString(buf, 0, read);
+                }
+                finally
+                {
+                    ImmReleaseContext(Handle, himc);
+                }
+            }
 
             protected override void WndProc(ref Message m)
             {
                 if (m.Msg == WmImeStartComposition)
                 {
-                    // Set before the IME runs so the confirming Enter sees a live composition.
                     Composing = true;
+                    _pendingCompText = "";
+                    _receivedResult = false;
+                    _imeSwitched = false;
+                    base.WndProc(ref m);
                     if (ComposingChanged != null) ComposingChanged(true);
+                    return;
+                }
+
+                if (m.Msg == WmImeComposition)
+                {
+                    int flags = (int)m.LParam;
+                    if ((flags & GcsResultStr) != 0)
+                    {
+                        _receivedResult = true;
+                        _pendingCompText = "";
+                    }
+                    if ((flags & GcsCompStr) != 0)
+                    {
+                        string comp = ReadCompositionString(GcsCompStr);
+                        if (!string.IsNullOrEmpty(comp))
+                        {
+                            _pendingCompText = comp;
+                            _receivedResult = false;
+                        }
+                        else if (!_imeSwitched)
+                        {
+                            _pendingCompText = "";
+                        }
+                    }
+                    else if (flags == 0 && !_imeSwitched)
+                    {
+                        _pendingCompText = "";
+                    }
+                    base.WndProc(ref m);
+                    return;
+                }
+
+                if (m.Msg == WmImeNotify)
+                {
+                    int cmd = (int)m.WParam;
+                    if ((cmd == ImnSetConversionMode || cmd == ImnSetOpenStatus) &&
+                        (Composing || _pendingCompText.Length > 0))
+                    {
+                        _imeSwitched = true;
+                    }
+                    base.WndProc(ref m);
+                    return;
+                }
+
+                if (m.Msg == WmInputLangChange)
+                {
+                    if (Composing || _pendingCompText.Length > 0) _imeSwitched = true;
                     base.WndProc(ref m);
                     return;
                 }
@@ -68,9 +180,36 @@ namespace ScreenDict.UI.Popup
                 if (m.Msg == WmImeEndComposition)
                 {
                     base.WndProc(ref m);
+                    string recover = (_imeSwitched && !_receivedResult) ? _pendingCompText : "";
                     Composing = false;
+                    _pendingCompText = "";
+                    _receivedResult = false;
+                    _imeSwitched = false;
+                    // Some Chinese IMEs (e.g. Sogou) cancel composition on Shift without GCS_RESULTSTR.
+                    if (recover.Length > 0) SelectedText = recover;
                     if (ComposingChanged != null) ComposingChanged(false);
                     return;
+                }
+
+                if (m.Msg == WmChar)
+                {
+                    int ch = (int)m.WParam;
+                    if (ch == '\r')
+                    {
+                        if (!IsComposing() && (Control.ModifierKeys & (Keys.Control | Keys.Alt)) == 0)
+                        {
+                            if (EnterPressed != null) EnterPressed((Control.ModifierKeys & Keys.Shift) != 0);
+                        }
+                        return;
+                    }
+                    if (ch == 0x1B)
+                    {
+                        if (!IsComposing() && (Control.ModifierKeys & (Keys.Control | Keys.Alt | Keys.Shift)) == 0)
+                        {
+                            if (EscapePressed != null) EscapePressed();
+                        }
+                        return;
+                    }
                 }
 
                 if (m.Msg == WmMouseWheel && WheelScrolled != null)
@@ -148,6 +287,8 @@ namespace ScreenDict.UI.Popup
             _input.TextChanged += OnInputTextChanged;
             _input.WheelScrolled = HandleWheel;
             _input.ComposingChanged = OnComposingChanged;
+            _input.EnterPressed = Submit;
+            _input.EscapePressed = CloseExplicit;
             Controls.Add(_input);
 
             _debounce.Interval = DebounceMs;
@@ -170,6 +311,24 @@ namespace ScreenDict.UI.Popup
         public event EventHandler RetryRequested;
 
         public event EventHandler<long> FirstResultPainted;
+
+        /// <summary>Raised once a drag settles on a new physical top-left screen coordinate.</summary>
+        public event Action<Point> LocationCommitted;
+
+        /// <summary>Restores a persisted manual location, or clears it when null.</summary>
+        public void SetSavedLocation(Point? location)
+        {
+            if (location.HasValue)
+            {
+                _hasManualLocation = true;
+                _manualLocation = location.Value;
+            }
+            else
+            {
+                _hasManualLocation = false;
+                _manualLocation = Point.Empty;
+            }
+        }
 
         /// <summary>The shared card renderer; the app fills it and asks for a repaint.</summary>
         internal LookupCardRenderer Card
@@ -361,17 +520,29 @@ namespace ScreenDict.UI.Popup
                 }
             }
 
-            ProbeMonitor(cursorPhysical);
+            Point anchor = _hasManualLocation ? _manualLocation : cursorPhysical;
+            _workArea = PopupNative.GetWorkArea(anchor);
+            if (_workArea.Width <= 0 || _workArea.Height <= 0)
+            {
+                _workArea = Screen.FromPoint(anchor).WorkingArea;
+            }
+
+            // Probe inside the resolved monitor work area so a disconnected-monitor coordinate still picks its DPI.
+            Point probePoint = new Point(
+                Math.Max(_workArea.Left, Math.Min(_workArea.Right - 1, anchor.X)),
+                Math.Max(_workArea.Top, Math.Min(_workArea.Bottom - 1, anchor.Y)));
+            ProbeMonitor(probePoint);
             _dpi = PopupNative.GetDpiForWindowSafe(Handle);
             _scale = Math.Max(0.5f, _dpi / 96f);
 
-            _workArea = PopupNative.GetWorkArea(cursorPhysical);
-            if (_workArea.Width <= 0 || _workArea.Height <= 0)
+            if (_hasManualLocation)
             {
-                _workArea = Screen.FromPoint(cursorPhysical).WorkingArea;
+                _top = Math.Max(_workArea.Top, Math.Min(_workArea.Bottom - S(80), _manualLocation.Y));
             }
-
-            _top = _workArea.Top + (int)(_workArea.Height * 0.28);
+            else
+            {
+                _top = _workArea.Top + (int)(_workArea.Height * 0.28);
+            }
 
             EnsureView();
             Relayout();
@@ -603,15 +774,14 @@ namespace ScreenDict.UI.Popup
             switch (keyData)
             {
                 case Keys.Enter:
-                    // A confirming Enter belongs to the IME, never to the lookup.
-                    if (_input.Composing) return base.ProcessCmdKey(ref msg, keyData);
-                    Submit(false);
-                    return true;
                 case Keys.Shift | Keys.Enter:
-                    if (_input.Composing) return base.ProcessCmdKey(ref msg, keyData);
-                    Submit(true);
+                    // Let TranslateMessage and IME process Enter first; non-composing Enter arrives at WM_CHAR('\r').
+                    if (_input.Focused) return base.ProcessCmdKey(ref msg, keyData);
+                    Submit((keyData & Keys.Shift) != 0);
                     return true;
                 case Keys.Escape:
+                    // Let TranslateMessage and IME process Esc first; non-composing Esc arrives at WM_CHAR(0x1B).
+                    if (_input.Focused) return base.ProcessCmdKey(ref msg, keyData);
                     CloseExplicit();
                     return true;
                 case Keys.Control | Keys.S:
@@ -626,12 +796,12 @@ namespace ScreenDict.UI.Popup
                     if (_cardVisible && _card.GetCopyText().Length > 0) CopyCardText();
                     return true;
                 case Keys.Down:
-                    if (_input.Composing || !_cardVisible) return base.ProcessCmdKey(ref msg, keyData);
+                    if (_input.IsComposing() || !_cardVisible) return base.ProcessCmdKey(ref msg, keyData);
                     if (_card.IsWord && !_card.Expanded) SetExpanded(true);
                     else ScrollBy(S(40));
                     return true;
                 case Keys.Up:
-                    if (_input.Composing || !_cardVisible) return base.ProcessCmdKey(ref msg, keyData);
+                    if (_input.IsComposing() || !_cardVisible) return base.ProcessCmdKey(ref msg, keyData);
                     if (ScrollBy(-S(40))) return true;
                     if (_card.IsWord && _card.Expanded) SetExpanded(false);
                     return true;
@@ -797,6 +967,9 @@ namespace ScreenDict.UI.Popup
                 Rectangle work = PopupNative.GetWorkArea(center);
                 if (work.Width <= 0 || work.Height <= 0) work = Screen.FromPoint(center).WorkingArea;
                 if (work.Width > 0 && work.Height > 0) _workArea = work;
+
+                Action<Point> committed = LocationCommitted;
+                if (committed != null) committed(now);
             }
 
             // Clicking or dragging the chrome must never leave the native query box unfocused.
@@ -872,9 +1045,8 @@ namespace ScreenDict.UI.Popup
             EndDrag(true);
             _debounce.Stop();
             StopStatusTimer();
+            _input.ResetImeState();
             _cardVisible = false;
-            _hasManualLocation = false;
-            _manualLocation = Point.Empty;
             if (_view != null)
             {
                 _view.CardVisible = false;
@@ -1022,5 +1194,14 @@ namespace ScreenDict.UI.Popup
 
         [DllImport("user32.dll")]
         private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("imm32.dll")]
+        private static extern IntPtr ImmGetContext(IntPtr hWnd);
+
+        [DllImport("imm32.dll")]
+        private static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hImc);
+
+        [DllImport("imm32.dll", CharSet = CharSet.Unicode)]
+        private static extern int ImmGetCompositionStringW(IntPtr hImc, int dwIndex, byte[] lpBuf, int dwBufLen);
     }
 }

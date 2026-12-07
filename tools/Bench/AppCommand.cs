@@ -1045,11 +1045,42 @@ namespace ScreenDict.Bench
                         var reason = reopenProblem ??
                                      "launcher did not reopen with an input box after Esc";
                         // Only a bench foreground failure is SKIP; a real reopen failure is the app's.
+                        if (reopenProblem != null) result.Skip("workflow/quick_drag_saved", reason);
+                        else result.Fail("workflow/quick_drag_saved", reason);
                         if (reopenProblem != null) result.Skip("workflow/quick_cjk", reason);
                         else result.Fail("workflow/quick_cjk", reason);
                         result.Skip("workflow/quick_light_dismiss", reason);
                         return;
                     }
+
+                    // Reopening after Esc keeps the dragged spot and persists it into settings.json.
+                    var settingsPath = Path.Combine(driver.DataDir, "settings.json");
+                    AppSettings savedSettings = null;
+                    var saveDeadline = Environment.TickCount + 2000;
+                    while (Environment.TickCount - saveDeadline < 0)
+                    {
+                        if (File.Exists(settingsPath))
+                        {
+                            var loaded = new SettingsFile(settingsPath).Load();
+                            if (loaded.QuickLauncherX.HasValue && loaded.QuickLauncherY.HasValue)
+                            {
+                                savedSettings = loaded;
+                                break;
+                            }
+                        }
+                        Thread.Sleep(50);
+                    }
+                    var reopenKept = afterDrag.HasValue &&
+                                     Math.Abs(cjkHint.Value.Left - afterDrag.Value.Left) <= 4 &&
+                                     Math.Abs(cjkHint.Value.Top - afterDrag.Value.Top) <= 4;
+                    var persistedKept = afterDrag.HasValue && savedSettings != null &&
+                                        savedSettings.QuickLauncherX.HasValue && savedSettings.QuickLauncherY.HasValue &&
+                                        Math.Abs(savedSettings.QuickLauncherX.Value - afterDrag.Value.Left) <= 4 &&
+                                        Math.Abs(savedSettings.QuickLauncherY.Value - afterDrag.Value.Top) <= 4;
+                    result.Check(reopenKept && persistedKept, "workflow/quick_drag_saved",
+                        "reopening after Esc kept the dragged position and saved it to settings.json",
+                        "afterDrag=" + afterDrag + " reopen=" + cjkHint + " saved=" +
+                        (savedSettings == null ? "<none>" : savedSettings.QuickLauncherX + "," + savedSettings.QuickLauncherY));
 
                     InputSim.PostChar(input, '\u4e2d');
                     var cjkGrew = WaitCardGrowth(launcher, cjkHint, 8000);
@@ -1356,6 +1387,42 @@ namespace ScreenDict.Bench
                         "graded card and daily.new=1 survived restart; ReviewForm reopens after restart",
                         "alive=" + restarted.Alive + " reviewVisible=" + reviewRestartedAlive +
                         " daily.new=" + newUsed + " gradedOk=" + gradedOk);
+
+                    // Verify the dragged quick-launcher coordinates survive a full process restart.
+                    var restartedSettings = new SettingsFile(Path.Combine(dataDir, "settings.json")).Load();
+                    if (!restartedSettings.QuickLauncherX.HasValue || !restartedSettings.QuickLauncherY.HasValue)
+                    {
+                        result.Skip("workflow/quick_drag_restart", "no persisted quick launcher position in settings.json");
+                    }
+                    else
+                    {
+                        using (var qImg = SyntheticSamples.Render("restart"))
+                        using (var qSrc = new ForegroundSample(qImg))
+                        {
+                            string qProblem;
+                            var qHandle = OpenQuickLauncher(restarted, qSrc, out qProblem);
+                            var qRect = qHandle == IntPtr.Zero ? (Rectangle?)null : WindowProbe.RectOf(qHandle);
+                            if (qHandle != IntPtr.Zero)
+                            {
+                                InputSim.Escape();
+                                WindowProbe.WaitGone(restarted.ProcessId, PopupTitle, 2000);
+                            }
+                            if (qHandle == IntPtr.Zero && qProblem != null)
+                            {
+                                result.Skip("workflow/quick_drag_restart", qProblem);
+                            }
+                            else
+                            {
+                                var restartPosOk = qRect.HasValue &&
+                                                   Math.Abs(qRect.Value.Left - restartedSettings.QuickLauncherX.Value) <= 4 &&
+                                                   Math.Abs(qRect.Value.Top - restartedSettings.QuickLauncherY.Value) <= 4;
+                                result.Check(restartPosOk, "workflow/quick_drag_restart",
+                                    "quick launcher reopened at its persisted dragged position after restart",
+                                    "saved=" + restartedSettings.QuickLauncherX + "," + restartedSettings.QuickLauncherY +
+                                    " actual=" + qRect);
+                            }
+                        }
+                    }
                 }
                 finally
                 {

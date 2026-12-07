@@ -731,6 +731,13 @@ namespace ScreenDict.Core
             return Convert.ToInt32(value, CultureInfo.InvariantCulture);
         }
 
+        public static int? GetNullableInt(Dictionary<string, object> node, string key)
+        {
+            object value;
+            if (node == null || !node.TryGetValue(key, out value) || value == null) return null;
+            return Convert.ToInt32(value, CultureInfo.InvariantCulture);
+        }
+
         public static double GetDouble(Dictionary<string, object> node, string key, double fallback)
         {
             object value;
