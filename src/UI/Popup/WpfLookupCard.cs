@@ -56,6 +56,9 @@ namespace ScreenDict.UI.Popup
         private DispatcherOperation _pendingPaint;
         private double _scale = 1d;
         private double _scrollTarget;
+        // A target handed to the viewer this frame is not visible in VerticalOffset until the next
+        // layout pass, so a second wheel notch must build on it instead of re-seeding from 0.
+        private bool _scrollPending;
         private bool _disposed;
 
         internal WpfLookupCard(LookupCardRenderer card)
@@ -182,14 +185,17 @@ namespace ScreenDict.UI.Popup
             double scale = _scale <= 0d ? 1d : _scale;
             double max = Math.Max(0d, _scroller.ScrollableHeight);
             // Scrollbar paging and thumb drags move the viewer without touching the target; re-seed
-            // from the real offset so the next step is relative to what the user sees.
-            if (!WpfMotion.IsScrollAnimating(_scroller)) _scrollTarget = _scroller.VerticalOffset;
+            // from the real offset so the next step is relative to what the user sees. A target
+            // still pending in the viewer must not be re-seeded from the offset it has not reached.
+            if (!_scrollPending && !WpfMotion.IsScrollAnimating(_scroller))
+                _scrollTarget = _scroller.VerticalOffset;
             double target = _scrollTarget + deltaPx / scale;
             if (target < 0d) target = 0d;
             if (target > max) target = max;
             if (Math.Abs(target - _scrollTarget) < 0.01d) return false;
 
             _scrollTarget = target;
+            _scrollPending = true;
             WpfMotion.ScrollTo(_scroller, target);
             return true;
         }
@@ -220,6 +226,7 @@ namespace ScreenDict.UI.Popup
         private void DropVisual()
         {
             CancelPendingPaint();
+            _scrollPending = false;
             Children.Clear();
             _surface = null;
             _header = null;
@@ -494,6 +501,7 @@ namespace ScreenDict.UI.Popup
             scroller.PreviewMouseLeftButtonDown += delegate
             {
                 WpfMotion.CancelScroll(scroller);
+                _scrollPending = false;
                 _scrollTarget = scroller.VerticalOffset;
             };
             scroller.ScrollChanged += delegate(object sender, ScrollChangedEventArgs e)
@@ -501,6 +509,8 @@ namespace ScreenDict.UI.Popup
                 // An extent-only change is the rebuild whose restore ApplyScroll is about to run,
                 // and a running animation already owns the target until it lands.
                 if (e.VerticalChange == 0d || WpfMotion.IsScrollAnimating(scroller)) return;
+                // The viewer reached the pending target, so the offset is the truth again.
+                _scrollPending = false;
                 _scrollTarget = scroller.VerticalOffset;
             };
             return scroller;
@@ -1040,6 +1050,7 @@ namespace ScreenDict.UI.Popup
 
         private void ApplyScroll()
         {
+            _scrollPending = false;
             if (_scroller == null || _scrollTarget <= 0.01d) return;
             WpfMotion.ScrollTo(_scroller, _scrollTarget);
         }
