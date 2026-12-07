@@ -893,6 +893,7 @@ namespace ScreenDict.Bench
             result.Skip("workflow/quick_cjk", reason);
             result.Skip("workflow/quick_esc_restore", reason);
             result.Skip("workflow/quick_light_dismiss", reason);
+            result.Skip("workflow/quick_drag", reason);
         }
 
         /// <summary>
@@ -989,6 +990,38 @@ namespace ScreenDict.Bench
                         repeatForeground + " repeatQuery='" + repeatQuery + "' afterEnter=" +
                         keptAfterEnter + " enterSettled=" + enterSettled + " enterChars=" + enterChars +
                         " enterText='" + enterText + "' titles=" + WindowProbe.TitlesText(driver.ProcessId));
+
+                    // Pressing the header outside the query box drags the launcher; a later
+                    // relayout must keep the dragged position instead of centering it again.
+                    var dragStart = WindowProbe.RectOf(launcher);
+                    if (dragStart.HasValue)
+                    {
+                        InputSim.DragBy(dragStart.Value.Left + 20, dragStart.Value.Top + 30, 60, 40);
+                    }
+                    var afterDrag = dragStart.HasValue ? WindowProbe.RectOf(launcher) : null;
+                    var dragMoved = dragStart.HasValue && afterDrag.HasValue &&
+                                    (Math.Abs(afterDrag.Value.Left - dragStart.Value.Left) >= 30 ||
+                                     Math.Abs(afterDrag.Value.Top - dragStart.Value.Top) >= 30);
+                    var dragVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, PopupTitle) == launcher;
+                    var dragForeground = WindowProbe.IsForeground(launcher);
+
+                    Rectangle? afterRelayout = null;
+                    var dragSettled = false;
+                    if (afterDrag.HasValue)
+                    {
+                        var dragLine = driver.CountTimingLines();
+                        InputSim.Enter();
+                        dragSettled = driver.WaitTimingAfter(dragLine, out _, 8000);
+                        afterRelayout = WindowProbe.RectOf(launcher);
+                    }
+                    var dragKept = afterRelayout.HasValue && afterDrag.HasValue &&
+                                   Math.Abs(afterRelayout.Value.Left - afterDrag.Value.Left) <= 4;
+                    result.Check(dragMoved && dragVisible && dragForeground && dragSettled && dragKept,
+                        "workflow/quick_drag",
+                        "dragging the header moved the launcher and the next lookup kept its dragged position",
+                        "start=" + dragStart + " afterDrag=" + afterDrag + " moved=" + dragMoved +
+                        " visible=" + dragVisible + " foreground=" + dragForeground + " settled=" +
+                        dragSettled + " afterRelayout=" + afterRelayout + " kept=" + dragKept);
 
                     // Esc is the explicit close: hide the launcher and hand the foreground back.
                     InputSim.Escape();

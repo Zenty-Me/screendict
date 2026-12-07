@@ -54,8 +54,6 @@ namespace ScreenDict.UI.Popup
         event Action<CardHit> ActionRequested;
 
         event Action<int, long> ResultRendered;
-
-        event Action FocusRequested;
     }
 
     internal static class QuickLauncherSurface
@@ -152,7 +150,7 @@ namespace ScreenDict.UI.Popup
             var content = new Grid();
             content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(HeaderHeightDip) });
             content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(DividerDip) });
-            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1d, GridUnitType.Star) });
 
             var header = BuildHeader();
             var divider = new Border
@@ -207,8 +205,6 @@ namespace ScreenDict.UI.Popup
         public event Action<CardHit> ActionRequested;
 
         public event Action<int, long> ResultRendered;
-
-        public event Action FocusRequested;
 
         public void SetHint(string left, string right)
         {
@@ -316,7 +312,6 @@ namespace ScreenDict.UI.Popup
             _card.Dispose();
             ActionRequested = null;
             ResultRendered = null;
-            FocusRequested = null;
             Children.Clear();
         }
 
@@ -388,11 +383,15 @@ namespace ScreenDict.UI.Popup
             return header;
         }
 
+        /// <summary>
+        /// A left press that no child claimed — header padding, divider, hint row or panel
+        /// margins — starts the drag. The close button and card buttons mark it handled.
+        /// </summary>
         private void OnSurfacePressed(object sender, MouseButtonEventArgs e)
         {
             if (e.Handled) return;
-            Action handler = FocusRequested;
-            if (handler != null) handler();
+            e.Handled = true;
+            RaiseAction(CardHit.Header);
         }
 
         private void OnWheel(object sender, MouseWheelEventArgs e)

@@ -29,6 +29,7 @@ namespace ScreenDict.UI.Popup
 
         private const int DebounceMs = 350;
         private const int StatusMs = 1800;
+        private const int WM_CANCELMODE = 0x001F;
 
         /// <summary>
         /// Single-line borderless edit control that paints its own placeholder (the native cue
@@ -110,6 +111,11 @@ namespace ScreenDict.UI.Popup
         private bool _probe;
         private bool _suppressTextChange;
         private bool _cardVisible;
+        private bool _dragging;
+        private bool _hasManualLocation;
+        private Point _manualLocation;
+        private PopupNative.POINT _dragCursorOrigin;
+        private Point _dragWindowOrigin;
         private int _dpi = 96;
         private float _scale = 1f;
         private int _top;
@@ -215,6 +221,7 @@ namespace ScreenDict.UI.Popup
             _debounce.Stop();
             StopStatusTimer();
             _closing = true;
+            EndDrag(true);
             Hide();
             if (_view != null) _view.ClearVisual();
         }
@@ -289,7 +296,6 @@ namespace ScreenDict.UI.Popup
 
             view.ActionRequested += OnViewAction;
             view.ResultRendered += OnViewResultRendered;
-            view.FocusRequested += RefocusInput;
             view.ApplyCorners(Handle);
 
             _view = view;
@@ -301,6 +307,9 @@ namespace ScreenDict.UI.Popup
 
             switch (hit)
             {
+                case CardHit.Header:
+                    BeginDrag();
+                    return;
                 case CardHit.Close:
                     CloseExplicit();
                     return;
@@ -466,7 +475,7 @@ namespace ScreenDict.UI.Popup
             _view.SetHint(TrimmedText().Length == 0 ? HintEmpty : HintShort, HintRight);
         }
 
-        /// <summary>Horizontally centered, anchored at the same top edge, clamped inside the work area.</summary>
+        /// <summary>Keeps the dragged top-left; otherwise centers horizontally at the anchored top edge.</summary>
         private void PlaceWindow()
         {
             if (!IsHandleCreated) return;
@@ -477,15 +486,20 @@ namespace ScreenDict.UI.Popup
             int height = ClientSize.Height;
             if (width <= 0 || height <= 0) return;
 
-            int x = work.Left + (work.Width - width) / 2;
-            int y = _top;
+            int x = _hasManualLocation ? _manualLocation.X : work.Left + (work.Width - width) / 2;
+            int y = _hasManualLocation ? _manualLocation.Y : _top;
 
-            if (y + height > work.Bottom) y = work.Bottom - height;
-            if (y < work.Top) y = work.Top;
-            if (x + width > work.Right) x = work.Right - width;
-            if (x < work.Left) x = work.Left;
+            // Mid-drag a repaint must not fight the cursor; settle the clamp once the drag ends.
+            if (!_dragging)
+            {
+                if (y + height > work.Bottom) y = work.Bottom - height;
+                if (y < work.Top) y = work.Top;
+                if (x + width > work.Right) x = work.Right - width;
+                if (x < work.Left) x = work.Left;
 
-            _top = y;
+                _top = y;
+                if (_hasManualLocation) _manualLocation = new Point(x, y);
+            }
 
             uint flags = PopupNative.SWP_NOACTIVATE;
             if (Visible) flags |= PopupNative.SWP_SHOWWINDOW;
@@ -727,6 +741,87 @@ namespace ScreenDict.UI.Popup
             if (handler != null) handler(this, EventArgs.Empty);
         }
 
+        // ---------------------------------------------------------------- drag
+
+        private void BeginDrag()
+        {
+            if (!Visible || _closing || IsDisposed) return;
+
+            PopupNative.POINT cursor;
+            if (!PopupNative.GetCursorPos(out cursor)) return;
+            _dragCursorOrigin = cursor;
+            _dragWindowOrigin = new Point(Left, Top);
+            _dragging = true;
+            Capture = true;
+        }
+
+        /// <summary>Moves the window from physical cursor deltas; the query box keeps the keyboard.</summary>
+        private void MoveDrag()
+        {
+            if (!_dragging || _closing || IsDisposed) return;
+
+            PopupNative.POINT cursor;
+            if (!PopupNative.GetCursorPos(out cursor)) return;
+            int x = _dragWindowOrigin.X + (cursor.X - _dragCursorOrigin.X);
+            int y = _dragWindowOrigin.Y + (cursor.Y - _dragCursorOrigin.Y);
+            if (x == Left && y == Top) return;
+
+            _hasManualLocation = true;
+            _manualLocation = new Point(x, y);
+            _top = y;
+            PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, 0, 0,
+                PopupNative.SWP_NOSIZE | PopupNative.SWP_NOACTIVATE);
+        }
+
+        /// <summary>
+        /// Single exit from a drag. <paramref name="releaseCapture"/> stays false when the capture was
+        /// already lost, so re-clearing it cannot recurse.
+        /// </summary>
+        private void EndDrag(bool releaseCapture = true)
+        {
+            bool wasDragging = _dragging;
+            _dragging = false;
+            if (releaseCapture && Capture) Capture = false;
+            if (!wasDragging) return;
+
+            var now = new Point(Left, Top);
+            if (now != _dragWindowOrigin)
+            {
+                _hasManualLocation = true;
+                _manualLocation = now;
+                _top = now.Y;
+
+                // The drag may have crossed a monitor edge; later relayouts clamp to that one.
+                Rectangle bounds = Bounds;
+                var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+                Rectangle work = PopupNative.GetWorkArea(center);
+                if (work.Width <= 0 || work.Height <= 0) work = Screen.FromPoint(center).WorkingArea;
+                if (work.Width > 0 && work.Height > 0) _workArea = work;
+            }
+
+            // Clicking or dragging the chrome must never leave the native query box unfocused.
+            RefocusInput();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging) MoveDrag();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging) EndDrag(true);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            // Only a lost capture ends the drag; acquiring capture also raises this event.
+            if (_dragging && !Capture) EndDrag(false);
+        }
+
         // ---------------------------------------------------------------- dismiss
 
         /// <summary>Explicit close restores the window the launcher was opened from.</summary>
@@ -741,6 +836,7 @@ namespace ScreenDict.UI.Popup
             _closing = true;
             _debounce.Stop();
             StopStatusTimer();
+            EndDrag(true);
             Hide();
             // A hidden launcher must not leave the card's spinner clock running.
             if (_view != null) _view.ClearVisual();
@@ -773,9 +869,12 @@ namespace ScreenDict.UI.Popup
 
         private void ResetState()
         {
+            EndDrag(true);
             _debounce.Stop();
             StopStatusTimer();
             _cardVisible = false;
+            _hasManualLocation = false;
+            _manualLocation = Point.Empty;
             if (_view != null)
             {
                 _view.CardVisible = false;
@@ -804,6 +903,12 @@ namespace ScreenDict.UI.Popup
                 return;
             }
 
+            if (m.Msg == WM_CANCELMODE && _dragging)
+            {
+                // Something else took the mouse (dialog, menu, another window's capture).
+                EndDrag(true);
+            }
+
             base.WndProc(ref m);
         }
 
@@ -815,13 +920,14 @@ namespace ScreenDict.UI.Popup
             _scale = Math.Max(0.5f, _dpi / 96f);
 
             Rectangle work = Rectangle.Empty;
+            Rectangle suggested = Rectangle.Empty;
             if (lParam != IntPtr.Zero)
             {
-                PopupNative.RECT suggested =
+                PopupNative.RECT rect =
                     (PopupNative.RECT)Marshal.PtrToStructure(lParam, typeof(PopupNative.RECT));
-                int cx = suggested.Left + (suggested.Right - suggested.Left) / 2;
-                int cy = suggested.Top + (suggested.Bottom - suggested.Top) / 2;
-                work = PopupNative.GetWorkArea(new Point(cx, cy));
+                suggested = new Rectangle(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
+                work = PopupNative.GetWorkArea(new Point(
+                    suggested.Left + suggested.Width / 2, suggested.Top + suggested.Height / 2));
             }
             if (work.Width <= 0 || work.Height <= 0)
             {
@@ -832,10 +938,37 @@ namespace ScreenDict.UI.Popup
             if (work.Width <= 0 || work.Height <= 0) work = Screen.PrimaryScreen.WorkingArea;
 
             _workArea = work;
-            if (_top < work.Top || _top > work.Bottom - S(80)) _top = work.Top + (int)(work.Height * 0.28);
+            if ((_dragging || _hasManualLocation) && suggested.Width > 0 && suggested.Height > 0)
+            {
+                // Keep the user's placement on the new monitor, clamped unless mid-drag.
+                int x = suggested.Left;
+                int y = suggested.Top;
+                if (!_dragging)
+                {
+                    if (x + suggested.Width > work.Right) x = work.Right - suggested.Width;
+                    if (x < work.Left) x = work.Left;
+                    if (y + suggested.Height > work.Bottom) y = work.Bottom - suggested.Height;
+                    if (y < work.Top) y = work.Top;
+                }
+                _hasManualLocation = true;
+                _manualLocation = new Point(x, y);
+                _top = y;
+            }
+            else if (_top < work.Top || _top > work.Bottom - S(80))
+            {
+                _top = work.Top + (int)(work.Height * 0.28);
+            }
 
             BuildFonts();
             Relayout();
+
+            if (_dragging)
+            {
+                // Re-sample the drag origin after the frame settles so mixed-DPI crossing does not jump.
+                PopupNative.POINT cursor;
+                if (PopupNative.GetCursorPos(out cursor)) _dragCursorOrigin = cursor;
+                _dragWindowOrigin = new Point(Left, Top);
+            }
 
             // The island may still be re-scaling itself; reflow once it has settled.
             if (IsHandleCreated && !IsDisposed)
@@ -856,6 +989,7 @@ namespace ScreenDict.UI.Popup
         {
             if (disposing)
             {
+                EndDrag(true);
                 _debounce.Stop();
                 _debounce.Tick -= OnDebounceTick;
                 _debounce.Dispose();
@@ -870,7 +1004,6 @@ namespace ScreenDict.UI.Popup
                 {
                     _view.ActionRequested -= OnViewAction;
                     _view.ResultRendered -= OnViewResultRendered;
-                    _view.FocusRequested -= RefocusInput;
                     _view.Dispose();
                     _view = null;
                 }
