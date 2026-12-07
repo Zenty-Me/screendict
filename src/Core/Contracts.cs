@@ -32,13 +32,20 @@ namespace ScreenDict.Core
     public sealed class OcrTextRegion
     {
         public OcrTextRegion(string text, Rectangle bounds)
+            : this(text, bounds, bounds.Height)
+        {
+        }
+
+        public OcrTextRegion(string text, Rectangle bounds, int lineHeight)
         {
             Text = text ?? "";
             Bounds = bounds;
+            LineHeight = lineHeight > 0 ? lineHeight : bounds.Height;
         }
 
         public string Text { get; }
         public Rectangle Bounds { get; } // physical pixels relative to the crop
+        public int LineHeight { get; }   // representative single-line height in physical pixels
     }
 
     public sealed class OcrLayout

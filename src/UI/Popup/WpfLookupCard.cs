@@ -22,13 +22,16 @@ namespace ScreenDict.UI.Popup
     {
         private const double PadDip = 16d;
         private const double FooterDip = 30d;
+        private const double SurfaceBorderDip = 2d;
         private const double MaxHeightDip = 480d;
         private const double MinHeightDip = 100d;
         private const double ButtonDip = 28d;
         private const double ButtonGapDip = 4d;
         private const double SectionGapDip = 8d;
-        private const double BodyBottomDip = 10d;
+        private const double BodyBottomDip = 12d;
         private const double ScrollBarWidthDip = 8d;
+        private const double ScrollerRightMarginDip = 6d;
+        private const double BodyRightMarginDip = 10d;
 
         /// <summary>One wheel notch moves the content 40 physical pixels, like the GDI card.</summary>
         private const double WheelStepPx = 40d;
@@ -56,6 +59,7 @@ namespace ScreenDict.UI.Popup
         private DispatcherOperation _pendingPaint;
         private double _scale = 1d;
         private double _scrollTarget;
+        private bool _canScroll;
         // A target handed to the viewer this frame is not visible in VerticalOffset until the next
         // layout pass, so a second wheel notch must build on it instead of re-seeding from 0.
         private bool _scrollPending;
@@ -86,7 +90,7 @@ namespace ScreenDict.UI.Popup
 
         internal bool CanScroll
         {
-            get { return _scroller != null && _scroller.ScrollableHeight > 0.5d; }
+            get { return _scroller != null && (_scroller.ScrollableHeight > 0.5d || _canScroll); }
         }
 
         /// <summary>Rebuilds the visual tree for the current card state; chrome changes update in place.</summary>
@@ -153,23 +157,37 @@ namespace ScreenDict.UI.Popup
             double maxHeightDip = Math.Min(maxHeightPx / scale, MaxHeightDip);
             if (maxHeightDip < MinHeightDip) maxHeightDip = MinHeightDip;
 
-            _header.Measure(new Size(widthDip, double.PositiveInfinity));
+            double innerWidthDip = Math.Max(0d, widthDip - SurfaceBorderDip);
+            _header.Measure(new Size(innerWidthDip, double.PositiveInfinity));
             double headerHeight = _header.DesiredSize.Height;
 
-            _body.Measure(new Size(Math.Max(0d, widthDip - PadDip * 2d), double.PositiveInfinity));
+            double bodyInsetDip = PadDip + ScrollerRightMarginDip + BodyRightMarginDip;
+            _body.Measure(new Size(Math.Max(0d, innerWidthDip - bodyInsetDip), double.PositiveInfinity));
             double bodyHeight = _body.DesiredSize.Height;
 
-            double viewport = Math.Min(bodyHeight, Math.Max(0d, maxHeightDip - headerHeight - FooterDip));
+            double viewport = Math.Min(bodyHeight, Math.Max(0d, maxHeightDip - headerHeight - FooterDip - SurfaceBorderDip));
             if (viewport < 0d) viewport = 0d;
             _scroller.Height = viewport;
+            _canScroll = bodyHeight > viewport + 0.5d;
 
-            double total = headerHeight + viewport + FooterDip;
-            _surface.Measure(new Size(widthDip, total));
-            Measure(new Size(widthDip, total));
-            Arrange(new Rect(0d, 0d, widthDip, total));
-            // The scroll extent only reaches the ScrollViewer after a real layout pass, and the
-            // host asks CanScroll as soon as this returns.
-            UpdateLayout();
+            double total = headerHeight + viewport + FooterDip + SurfaceBorderDip;
+            if (Parent == null)
+            {
+                _surface.Measure(new Size(widthDip, total));
+                Measure(new Size(widthDip, total));
+                Arrange(new Rect(0d, 0d, widthDip, total));
+                // The scroll extent only reaches the ScrollViewer after a real layout pass, and the
+                // host asks CanScroll as soon as this returns.
+                UpdateLayout();
+            }
+            else
+            {
+                // Hosted inside a parent panel (QuickLauncherView): never call Measure/Arrange
+                // directly on a child behind its parent's back, or WPF skips parent invalidation
+                // and clips the card to the previous height.
+                Width = widthDip;
+                Height = total;
+            }
             ApplyScroll();
 
             return new System.Drawing.Size(
@@ -480,13 +498,13 @@ namespace ScreenDict.UI.Popup
                 Focusable = false,
                 Margin = _card.Mode == LookupCardMode.Loading
                     ? new Thickness(0d)
-                    : new Thickness(0d, 0d, 0d, BodyBottomDip)
+                    : new Thickness(0d, 0d, BodyRightMarginDip, BodyBottomDip)
             };
             BuildBody();
 
             var scroller = new ScrollViewer
             {
-                Margin = new Thickness(PadDip, 0d, PadDip, 0d),
+                Margin = new Thickness(PadDip, 0d, ScrollerRightMarginDip, 0d),
                 // Auto brings the baseline page-scroll track back, and only when the body
                 // overflows; the slim template below keeps it passive instead of WPF chrome.
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -525,21 +543,21 @@ namespace ScreenDict.UI.Popup
                     break;
                 case LookupCardMode.Sentence:
                     AddSection("原文");
-                    AddLine(_card.SentenceOriginal, UiText.Body, UiTone.Text, new Thickness(0d));
+                    AddProse(_card.SentenceOriginal, 13.5d, 20d, UiTone.SecondaryText, new Thickness(0d));
                     AddSection("译文");
                     bool translated = !string.IsNullOrEmpty(_card.SentenceTranslation);
-                    AddLine(translated ? _card.SentenceTranslation : "（无译文）", UiText.Body,
+                    AddProse(translated ? _card.SentenceTranslation : "（无译文）", 15d, 23d,
                         translated ? UiTone.Text : UiTone.Hint, new Thickness(0d));
                     break;
                 case LookupCardMode.Error:
                     string reason = string.IsNullOrEmpty(_card.ErrorMessage)
                         ? PopupForm.ErrorText(_card.Error)
                         : _card.ErrorMessage;
-                    AddLine(reason, UiText.Body, UiTone.Error, new Thickness(0d));
+                    AddProse(reason, 14d, 21d, UiTone.Error, new Thickness(0d));
                     if (!string.IsNullOrEmpty(_card.ErrorOriginal))
                     {
                         AddSection("原文");
-                        AddLine(_card.ErrorOriginal, UiText.Caption, UiTone.SecondaryText, new Thickness(0d));
+                        AddProse(_card.ErrorOriginal, 12.5d, 19d, UiTone.SecondaryText, new Thickness(0d));
                     }
                     break;
             }
@@ -550,7 +568,7 @@ namespace ScreenDict.UI.Popup
             WordEntry word = _card.CurrentWord;
             if (word == null)
             {
-                AddLine("未找到该词", UiText.Body, UiTone.Hint, new Thickness(0d));
+                AddProse("未找到该词", 14d, 21d, UiTone.Hint, new Thickness(0d));
                 return;
             }
 
@@ -564,30 +582,31 @@ namespace ScreenDict.UI.Popup
 
             if (HasText(word.Definitions))
             {
-                AddSection("释义");
                 foreach (string definition in word.Definitions)
                 {
                     if (string.IsNullOrEmpty(definition)) continue;
                     string trimmed = definition.Trim();
                     if (trimmed.Length == 0) continue;
-                    AddLine("·  " + trimmed, UiText.Body, UiTone.Text, new Thickness(0d, 0d, 0d, 4d));
+                    AddDefinitionRow(trimmed, 6d);
                     wrote = true;
                 }
             }
 
             if (word.Forms != null && word.Forms.Length > 0)
             {
-                bool section = false;
+                var labels = new System.Collections.Generic.List<string>();
                 foreach (TextPair form in word.Forms)
                 {
                     if (form == null || string.IsNullOrEmpty(form.Text)) continue;
-                    if (!section)
-                    {
-                        AddSection("词形");
-                        section = true;
-                    }
-                    AddLine(form.Text + (string.IsNullOrEmpty(form.Meaning) ? "" : "  ·  " + form.Meaning),
-                        UiText.Caption, UiTone.SecondaryText, new Thickness(0d, 0d, 0d, 3d));
+                    string item = string.IsNullOrEmpty(form.Meaning)
+                        ? form.Text.Trim()
+                        : form.Text.Trim() + " " + form.Meaning.Trim();
+                    labels.Add(item);
+                }
+                if (labels.Count > 0)
+                {
+                    AddSection("词形");
+                    AddPillWrap(labels.ToArray(), UiTone.SecondaryText);
                     wrote = true;
                 }
             }
@@ -603,12 +622,7 @@ namespace ScreenDict.UI.Popup
                         AddSection("例句");
                         section = true;
                     }
-                    AddLine(example.Text, UiText.Body, UiTone.Text, new Thickness(0d));
-                    if (!string.IsNullOrEmpty(example.Meaning))
-                    {
-                        AddLine(example.Meaning, UiText.Caption, UiTone.SecondaryText,
-                            new Thickness(8d, 0d, 0d, 6d));
-                    }
+                    AddPairedItem(example.Text.Trim(), example.Meaning, 8d);
                     wrote = true;
                 }
             }
@@ -616,7 +630,7 @@ namespace ScreenDict.UI.Popup
             if (HasText(word.Synonyms))
             {
                 AddSection("同义词");
-                AddLine(string.Join("、", Filtered(word.Synonyms)), UiText.Body, UiTone.Text, new Thickness(0d));
+                AddPillWrap(Filtered(word.Synonyms), UiTone.Text);
                 wrote = true;
             }
 
@@ -631,24 +645,21 @@ namespace ScreenDict.UI.Popup
                         AddSection("短语");
                         section = true;
                     }
-                    AddLine(phrase.Text, UiText.Body, UiTone.Text, new Thickness(0d));
-                    if (!string.IsNullOrEmpty(phrase.Meaning))
-                    {
-                        AddLine(phrase.Meaning, UiText.Caption, UiTone.SecondaryText,
-                            new Thickness(8d, 0d, 0d, 4d));
-                    }
+                    AddPairedItem(phrase.Text.Trim(), phrase.Meaning, 6d);
                     wrote = true;
                 }
             }
 
-            if (!string.IsNullOrEmpty(_card.Context))
+            string context = (_card.Context ?? "").Trim();
+            string headword = (word.Word ?? "").Trim();
+            if (context.Length > 0 && !string.Equals(context, headword, StringComparison.OrdinalIgnoreCase))
             {
                 AddSection("语境");
-                AddLine(_card.Context, UiText.Caption, UiTone.SecondaryText, new Thickness(0d));
+                AddProse(context, 12.5d, 19d, UiTone.SecondaryText, new Thickness(0d));
                 wrote = true;
             }
 
-            if (!wrote) AddLine("暂无更多内容", UiText.Body, UiTone.Hint, new Thickness(0d));
+            if (!wrote) AddProse("暂无更多内容", 14d, 21d, UiTone.Hint, new Thickness(0d));
         }
 
         private void BuildCompactWord(WordEntry word)
@@ -661,17 +672,17 @@ namespace ScreenDict.UI.Popup
                     if (string.IsNullOrEmpty(definition)) continue;
                     string trimmed = definition.Trim();
                     if (trimmed.Length == 0) continue;
-                    AddLine("·  " + trimmed, UiText.Body, UiTone.Text, new Thickness(0d, 0d, 0d, 2d));
+                    AddDefinitionRow(trimmed, 4d);
                     if (++shown >= 3) break;
                 }
             }
 
-            if (shown == 0) AddLine("暂无释义", UiText.Body, UiTone.Hint, new Thickness(0d));
+            if (shown == 0) AddProse("暂无释义", 14d, 21d, UiTone.Hint, new Thickness(0d));
 
             string forms = LookupCardRenderer.BuildCompactForms(word);
             if (forms.Length > 0)
             {
-                AddLine(forms, UiText.Caption, UiTone.SecondaryText, new Thickness(0d, 3d, 0d, 0d));
+                AddProse(forms, 12d, 18d, UiTone.SecondaryText, new Thickness(0d, 4d, 0d, 0d));
             }
         }
 
@@ -691,6 +702,7 @@ namespace ScreenDict.UI.Popup
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             _footerText = Line("", UiText.Caption, UiTone.Hint);
+            _footerText.FontSize = 11.5d;
             _footerText.TextWrapping = TextWrapping.NoWrap;
             _footerText.TextTrimming = TextTrimming.CharacterEllipsis;
             _footerText.VerticalAlignment = VerticalAlignment.Center;
@@ -891,23 +903,193 @@ namespace ScreenDict.UI.Popup
             return block;
         }
 
-        private void AddLine(string text, UiText role, UiTone tone, Thickness margin)
+        private void AddProse(string text, double fontSize, double lineHeight, UiTone tone,
+            Thickness margin, bool latin = false)
         {
-            TextBlock block = Line(text, role, tone);
+            TextBlock block = Line(text, UiText.Body, tone, latin);
+            block.FontSize = fontSize;
+            block.LineHeight = lineHeight;
+            block.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
             block.Margin = margin;
             _body.Children.Add(block);
+        }
+
+        private void AddDefinitionRow(string definition, double bottomGap)
+        {
+            string pos;
+            string body;
+            SplitPartOfSpeech(definition, out pos, out body);
+
+            var row = new Grid { Margin = new Thickness(0d, 0d, 0d, bottomGap), Focusable = false };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1d, GridUnitType.Star) });
+
+            UIElement marker;
+            if (pos.Length > 0)
+            {
+                TextBlock tag = Line(pos, UiText.Caption, UiTone.SecondaryText, true);
+                tag.FontSize = 11d;
+                tag.FontWeight = FontWeights.SemiBold;
+                tag.TextWrapping = TextWrapping.NoWrap;
+                tag.HorizontalAlignment = HorizontalAlignment.Center;
+                marker = new Border
+                {
+                    Background = WpfTheme.Brush(UiTone.Control),
+                    CornerRadius = new CornerRadius(4d),
+                    MinWidth = 34d,
+                    Padding = new Thickness(6d, 1d, 6d, 1d),
+                    Margin = new Thickness(0d, 2d, 8d, 0d),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Focusable = false,
+                    Child = tag
+                };
+            }
+            else
+            {
+                TextBlock dot = Line("·", UiText.Body, UiTone.Hint);
+                dot.FontSize = 14d;
+                dot.LineHeight = 22d;
+                dot.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+                dot.MinWidth = 34d;
+                dot.TextAlignment = TextAlignment.Center;
+                dot.Margin = new Thickness(0d, 0d, 8d, 0d);
+                dot.VerticalAlignment = VerticalAlignment.Top;
+                marker = dot;
+            }
+
+            TextBlock meaning = Line(body, UiText.Body, UiTone.Text);
+            meaning.FontSize = 14d;
+            meaning.LineHeight = 22d;
+            meaning.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+
+            Grid.SetColumn(marker, 0);
+            Grid.SetColumn(meaning, 1);
+            row.Children.Add(marker);
+            row.Children.Add(meaning);
+            _body.Children.Add(row);
+        }
+
+        private void AddPairedItem(string primary, string secondary, double bottomGap)
+        {
+            var stack = new StackPanel { Focusable = false };
+            TextBlock top = Line(primary, UiText.Body, UiTone.Text, true);
+            top.FontSize = 13.5d;
+            top.LineHeight = 20d;
+            top.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+            stack.Children.Add(top);
+
+            if (!string.IsNullOrEmpty(secondary))
+            {
+                string meaning = secondary.Trim();
+                if (meaning.Length > 0)
+                {
+                    TextBlock sub = Line(meaning, UiText.Caption, UiTone.SecondaryText);
+                    sub.FontSize = 12.5d;
+                    sub.LineHeight = 18d;
+                    sub.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+                    sub.Margin = new Thickness(0d, 2d, 0d, 0d);
+                    stack.Children.Add(sub);
+                }
+            }
+
+            var bar = new Border
+            {
+                BorderBrush = WpfTheme.Brush(UiTone.Hairline),
+                BorderThickness = new Thickness(2d, 0d, 0d, 0d),
+                Padding = new Thickness(10d, 1d, 0d, 1d),
+                Margin = new Thickness(0d, 0d, 0d, bottomGap),
+                Focusable = false,
+                Child = stack
+            };
+            _body.Children.Add(bar);
+        }
+
+        private void AddPillWrap(string[] items, UiTone tone)
+        {
+            var wrap = new WrapPanel { Focusable = false };
+            foreach (string item in items)
+            {
+                if (string.IsNullOrEmpty(item)) continue;
+                TextBlock label = Line(item, UiText.Caption, tone);
+                label.FontSize = 12d;
+                label.TextWrapping = TextWrapping.NoWrap;
+                wrap.Children.Add(new Border
+                {
+                    Background = WpfTheme.Brush(UiTone.Control),
+                    CornerRadius = new CornerRadius(4d),
+                    Padding = new Thickness(7d, 2d, 7d, 2d),
+                    Margin = new Thickness(0d, 0d, 6d, 5d),
+                    Focusable = false,
+                    Child = label
+                });
+            }
+            _body.Children.Add(wrap);
+        }
+
+        /// <summary>Splits a leading part-of-speech marker ("n.", "adj.", "【名】") from a definition.</summary>
+        private static void SplitPartOfSpeech(string text, out string pos, out string body)
+        {
+            pos = "";
+            body = text;
+            if (string.IsNullOrEmpty(text)) return;
+
+            if (text[0] == '【')
+            {
+                int close = text.IndexOf('】');
+                if (close > 1 && close <= 6 && close + 1 < text.Length)
+                {
+                    string rest = text.Substring(close + 1).Trim();
+                    if (rest.Length > 0)
+                    {
+                        pos = text.Substring(1, close - 1);
+                        body = rest;
+                        return;
+                    }
+                }
+            }
+
+            int dot = text.IndexOf('.');
+            if (dot >= 1 && dot <= 6 && dot + 1 < text.Length)
+            {
+                bool allLetters = true;
+                for (int i = 0; i < dot; i++)
+                {
+                    char c = text[i];
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '&'))
+                    {
+                        allLetters = false;
+                        break;
+                    }
+                }
+                if (allLetters && char.IsWhiteSpace(text[dot + 1]))
+                {
+                    string rest = text.Substring(dot + 1).Trim();
+                    if (rest.Length > 0)
+                    {
+                        pos = text.Substring(0, dot + 1);
+                        body = rest;
+                    }
+                }
+            }
         }
 
         private void AddSection(string title)
         {
             if (_body.Children.Count > 0)
             {
-                _body.Children.Add(new Border { Height = SectionGapDip, Focusable = false });
+                _body.Children.Add(new Border
+                {
+                    Height = 1d,
+                    Background = WpfTheme.Brush(UiTone.Hairline),
+                    Margin = new Thickness(0d, SectionGapDip, 0d, SectionGapDip),
+                    Focusable = false
+                });
             }
 
             TextBlock block = Line(title, UiText.Caption, UiTone.SecondaryText);
+            block.FontSize = 11.5d;
             block.FontWeight = FontWeights.SemiBold;
-            block.Margin = new Thickness(0d, 0d, 0d, 4d);
+            block.Margin = new Thickness(0d, 0d, 0d, 5d);
             _body.Children.Add(block);
         }
 

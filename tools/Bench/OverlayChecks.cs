@@ -171,6 +171,8 @@ namespace ScreenDict.Bench
                 if (regions[1].Text != "Right one Right two") return "right='" + regions[1].Text + "'";
                 if (regions[0].Bounds != new Rectangle(0, 0, 200, 100)) return "left bounds=" + regions[0].Bounds;
                 if (regions[1].Bounds != new Rectangle(350, 10, 200, 60)) return "right bounds=" + regions[1].Bounds;
+                if (regions[0].LineHeight != 20 || regions[1].LineHeight != 20)
+                    return "lineHeight=" + regions[0].LineHeight + "," + regions[1].LineHeight;
                 return null;
             });
 

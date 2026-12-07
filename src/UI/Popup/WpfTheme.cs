@@ -277,9 +277,9 @@ namespace ScreenDict.UI.Popup
             var geometry = new StreamGeometry();
             using (StreamGeometryContext context = geometry.Open())
             {
-                context.BeginFigure(new Point(9.5d, 6.5d), false, false);
-                context.LineTo(new Point(15.5d, 12d), true, false);
-                context.LineTo(new Point(9.5d, 17.5d), true, false);
+                context.BeginFigure(new Point(6.5d, 9.5d), false, false);
+                context.LineTo(new Point(12d, 15.5d), true, false);
+                context.LineTo(new Point(17.5d, 9.5d), true, false);
             }
             geometry.Freeze();
             return geometry;

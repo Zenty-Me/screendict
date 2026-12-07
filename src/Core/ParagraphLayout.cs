@@ -150,16 +150,20 @@ namespace ScreenDict.Core
             StringBuilder text = new StringBuilder();
             Rectangle bounds = Rectangle.Empty;
             bool hasBounds = false;
+            int[] heights = new int[members.Count];
 
             for (int i = 0; i < members.Count; i++)
             {
                 if (text.Length > 0) text.Append('\n');
                 text.Append(members[i].Text);
                 bounds = hasBounds ? Rectangle.Union(bounds, members[i].Bounds) : members[i].Bounds;
+                heights[i] = members[i].LineHeight > 0 ? members[i].LineHeight : members[i].Bounds.Height;
                 hasBounds = true;
             }
 
-            return new OcrTextRegion(TextRules.CleanOcrText(text.ToString()), ClampBounds(bounds, cropSize));
+            Array.Sort(heights);
+            int lineHeight = heights.Length > 0 ? heights[heights.Length / 2] : 0;
+            return new OcrTextRegion(TextRules.CleanOcrText(text.ToString()), ClampBounds(bounds, cropSize), lineHeight);
         }
 
         private static Rectangle ClampBounds(Rectangle bounds, Size cropSize)
