@@ -147,17 +147,17 @@ namespace ScreenDict.UI.Popup
 
         // ------------------------------------------------------------------ session
 
-        public void ShowSession(VocabItem[] dueItems, VocabItem[] all, DailyUsage usage,
+        public void ShowSession(VocabItem[] due, VocabItem[] all, DailyUsage usage,
             int newLimit, int reviewLimit, bool autoAudio,
             Func<VocabItem, int, DateTime, VocabItem> preview)
         {
             _queue.Clear();
-            if (dueItems != null)
+            if (due != null)
             {
-                for (int i = 0; i < dueItems.Length; i++)
+                for (int i = 0; i < due.Length; i++)
                 {
-                    if (dueItems[i] == null) continue;
-                    _queue.Add(new SessionCard { Item = dueItems[i], Requeued = false });
+                    if (due[i] == null) continue;
+                    _queue.Add(new SessionCard { Item = due[i], Requeued = false });
                 }
             }
 
@@ -277,11 +277,11 @@ namespace ScreenDict.UI.Popup
             TryAutoAudio();
         }
 
-        public void OnUndoPersisted(bool success, string error = "")
+        public void OnUndoPersisted(bool ok, string error = "")
         {
             if (InvokeRequired)
             {
-                BeginInvoke(new Action<bool, string>(OnUndoPersisted), success, error);
+                BeginInvoke(new Action<bool, string>(OnUndoPersisted), ok, error);
                 return;
             }
 
@@ -294,7 +294,7 @@ namespace ScreenDict.UI.Popup
             if (!_busy || _pendingUndo == null) return;
             _busy = false;
 
-            if (!success)
+            if (!ok)
             {
                 _pendingUndo = null;
                 _error = string.IsNullOrEmpty(error) ? "撤销失败，请重试" : error;
@@ -335,11 +335,11 @@ namespace ScreenDict.UI.Popup
             RenderState();
         }
 
-        public void OnDeletePersisted(string word, bool success, string error = "")
+        public void OnDeletePersisted(string word, bool ok, string error = "")
         {
             if (InvokeRequired)
             {
-                BeginInvoke(new Action<string, bool, string>(OnDeletePersisted), word, success, error);
+                BeginInvoke(new Action<string, bool, string>(OnDeletePersisted), word, ok, error);
                 return;
             }
 
@@ -359,7 +359,7 @@ namespace ScreenDict.UI.Popup
             _pendingDeleteWord = "";
             if (!string.IsNullOrEmpty(word)) target = word;
 
-            if (!success)
+            if (!ok)
             {
                 _error = string.IsNullOrEmpty(error) ? "删除失败，请重试" : error;
                 RenderState();
