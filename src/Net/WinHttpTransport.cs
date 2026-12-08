@@ -60,6 +60,8 @@ namespace ScreenDict.Net
 
         private const int ErrorWinHttpTimeout = 12002;
         private const int ErrorWinHttpCannotConnect = 12029;
+        private const int ErrorWinHttpConnectionAborted = 12030;
+        private const int ErrorWinHttpConnectionReset = 12031;
 
         private const uint CallbackFlagConnectedToServer = 0x00000008;
         private const uint CallbackFlagSendingRequest = 0x00000010;
@@ -123,23 +125,59 @@ namespace ScreenDict.Net
                 };
             }
 
+            bool preferDirect = IsDirectFirstHost(uri);
             bool usedManualProxy;
             int win32Error;
             HttpResponseData first = SendAttempt(method, uri, body, contentType, headers,
-                connectTimeoutMs, totalTimeoutMs, ct, stopwatch, false, out usedManualProxy, out win32Error);
+                connectTimeoutMs, totalTimeoutMs, ct, stopwatch, preferDirect, out usedManualProxy, out win32Error);
+
+            if (ct.IsCancellationRequested)
+                return first;
+
+            // Direct-first domestic endpoints (e.g. Youdao) bypass flaky proxies; only if direct
+            // fails before receiving any HTTP status (e.g. corporate intranet), fall back once to proxy.
+            if (preferDirect && first.StatusCode == 0 &&
+                (first.Error == ErrorCode.Network || first.Error == ErrorCode.Timeout))
+            {
+                int remaining = totalTimeoutMs - (int)stopwatch.ElapsedMilliseconds;
+                if (remaining > 400)
+                {
+                    int retryConnect = Math.Min(connectTimeoutMs, remaining);
+                    bool ignoredProxy;
+                    int ignoredErr;
+                    return SendAttempt(method, uri, body, contentType, headers,
+                        retryConnect, remaining, ct, stopwatch, false, out ignoredProxy, out ignoredErr);
+                }
+            }
 
             // If a manual proxy (e.g. stale Clash/V2Ray port after abnormal exit) refuses connection,
             // fall back once to direct inside the remaining budget so direct-reachable endpoints still work.
             if (usedManualProxy && first.Error == ErrorCode.Network && win32Error == ErrorWinHttpCannotConnect)
             {
                 int remaining = totalTimeoutMs - (int)stopwatch.ElapsedMilliseconds;
-                if (remaining > 400 && !ct.IsCancellationRequested)
+                if (remaining > 400)
                 {
                     int retryConnect = Math.Min(connectTimeoutMs, remaining);
                     bool ignoredProxy;
                     int ignoredErr;
                     return SendAttempt(method, uri, body, contentType, headers,
                         retryConnect, remaining, ct, stopwatch, true, out ignoredProxy, out ignoredErr);
+                }
+            }
+
+            // Stale keep-alive pool after proxy node switch or restart: rotate session and retry once.
+            if (usedManualProxy && first.Error == ErrorCode.Network &&
+                (win32Error == ErrorWinHttpConnectionAborted || win32Error == ErrorWinHttpConnectionReset))
+            {
+                int remaining = totalTimeoutMs - (int)stopwatch.ElapsedMilliseconds;
+                if (remaining > 400)
+                {
+                    ResetProxySession();
+                    int retryConnect = Math.Min(connectTimeoutMs, remaining);
+                    bool ignoredProxy;
+                    int ignoredErr;
+                    return SendAttempt(method, uri, body, contentType, headers,
+                        retryConnect, remaining, ct, stopwatch, false, out ignoredProxy, out ignoredErr);
                 }
             }
 
@@ -186,9 +224,12 @@ namespace ScreenDict.Net
                     // From here the guard owns hRequest; it is closed exactly once.
                     guard.Set(hRequest);
 
-                    // Connected/Sending marks the end of the connect phase, including keep-alive reuse.
-                    WinHttpSetStatusCallback(hRequest, StatusCallbackDelegate,
-                        CallbackFlagConnectedToServer | CallbackFlagSendingRequest, IntPtr.Zero);
+                    // Direct connections disarm on Connected/Sending; manual proxies skip ConnectedToServer
+                    // because connecting to 127.0.0.1:7890 finishes in <1ms before CONNECT + TLS handshake.
+                    uint callbackFlags = usedManualProxy
+                        ? CallbackFlagSendingRequest
+                        : (CallbackFlagConnectedToServer | CallbackFlagSendingRequest);
+                    WinHttpSetStatusCallback(hRequest, StatusCallbackDelegate, callbackFlags, IntPtr.Zero);
                     ActiveRequests[hRequest] = abort;
 
                     // WinHTTP times DNS and TCP separately, so the connect budget below is the only
@@ -219,6 +260,7 @@ namespace ScreenDict.Net
                             win32Error = LastError();
                             return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs, win32Error);
                         }
+                        Interlocked.Exchange(ref abort.Connected, 1);
 
                         if (!WinHttpReceiveResponse(hRequest, IntPtr.Zero))
                         {
@@ -522,6 +564,26 @@ namespace ScreenDict.Net
             if (string.IsNullOrEmpty(path)) return "/";
             if (path[0] != '/') return "/" + path;
             return path;
+        }
+
+        /// <summary>Domestic endpoints reachable directly without a proxy.</summary>
+        public static bool IsDirectFirstHost(Uri uri)
+        {
+            if (uri == null || string.IsNullOrEmpty(uri.Host)) return false;
+            string host = uri.Host;
+            return host.Equals("youdao.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".youdao.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void ResetProxySession()
+        {
+            lock (_sessionLock)
+            {
+                if (_disposed || _session == IntPtr.Zero) return;
+                _retiredSessions.Add(_session);
+                _session = IntPtr.Zero;
+                _sessionProxyKey = null;
+            }
         }
 
         private IntPtr EnsureSession(Uri uri, bool forceDirect, out bool usedManualProxy)

@@ -614,6 +614,70 @@ namespace ScreenDict.Bench
                     if (batch.Value[1].Text != "Second" || batch.Value[1].Meaning != "\u7b2c\u4e8c\u6761") return "b1 wrong";
                     return null;
                 });
+
+                Case(result, prefix + "/direct_first_hosts", delegate
+                {
+                    if (!WinHttpTransport.IsDirectFirstHost(new Uri("https://dict.youdao.com/jsonapi?q=hi"))) return "dict.youdao.com";
+                    if (!WinHttpTransport.IsDirectFirstHost(new Uri("https://fanyi.youdao.com/webtranslate"))) return "fanyi.youdao.com";
+                    if (WinHttpTransport.IsDirectFirstHost(new Uri("https://translate.googleapis.com/translate_a/single"))) return "google should not be direct-first";
+                    if (WinHttpTransport.IsDirectFirstHost(new Uri("https://evil-youdao.com/jsonapi"))) return "suffix spoof";
+                    return null;
+                });
+
+                Case(result, prefix + "/fallback_primary_cap_and_cooldown", delegate
+                {
+                    int primaryCalls = 0;
+                    int fallbackCalls = 0;
+                    bool primaryHung = true;
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath.StartsWith("/translate_a/", StringComparison.Ordinal))
+                        {
+                            Interlocked.Increment(ref primaryCalls);
+                            if (primaryHung) Thread.Sleep(1500);
+                            FixtureServer.RespondJson(ctx, "[[[\"\\u8c37\\u6b4c\",\"Hi\",null,null,10]],null,\"en\"]");
+                            return;
+                        }
+                        Interlocked.Increment(ref fallbackCalls);
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        var input = FormInput(FixtureServer.ReadBody(ctx));
+                        var json = FixturePayloads.TranslationSlotsJson(new[] { Pair(input, "\u515c\u5e95:" + input) });
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, AesKeyText, AesIvText));
+                    };
+
+                    var google = new GoogleTranslateProvider(transport, server.BaseUrl);
+                    var youdao = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var fallback = new FallbackSentenceProvider(google, youdao, "google",
+                        totalBudgetMs: 3000, primaryTimeoutMs: 350, cooldownThreshold: 2, cooldownMs: 800);
+
+                    // 1st and 2nd calls: primary hits 350ms cap, falls back cleanly within budget.
+                    var r1 = Sync(fallback.TranslateAsync("One", CancellationToken.None));
+                    if (r1.Error != ErrorCode.None || r1.Source != "webtranslate") return "r1=" + r1.Error + "/" + r1.Source;
+                    var r2 = Sync(fallback.TranslateAsync("Two", CancellationToken.None));
+                    if (r2.Error != ErrorCode.None || r2.Source != "webtranslate") return "r2=" + r2.Error + "/" + r2.Source;
+                    if (Volatile.Read(ref primaryCalls) != 2) return "expected 2 primary calls, got " + primaryCalls;
+
+                    // 3rd call during cooldown: skips primary completely and answers fast via fallback.
+                    var watch = Stopwatch.StartNew();
+                    var r3 = Sync(fallback.TranslateAsync("Three", CancellationToken.None));
+                    watch.Stop();
+                    if (r3.Error != ErrorCode.None || r3.Source != "webtranslate") return "r3=" + r3.Error + "/" + r3.Source;
+                    if (Volatile.Read(ref primaryCalls) != 2) return "cooldown did not skip primary: " + primaryCalls;
+                    if (watch.ElapsedMilliseconds > 300) return "cooldown call too slow: " + watch.ElapsedMilliseconds + "ms";
+
+                    // After cooldown expires and primary recovers: switches back to primary.
+                    primaryHung = false;
+                    Thread.Sleep(850);
+                    var r4 = Sync(fallback.TranslateAsync("Four", CancellationToken.None));
+                    if (r4.Error != ErrorCode.None || r4.Source != "google") return "r4=" + r4.Error + "/" + r4.Source;
+                    if (Volatile.Read(ref primaryCalls) != 3) return "expected recovery probe, got " + primaryCalls;
+                    return null;
+                });
             }
         }
 
