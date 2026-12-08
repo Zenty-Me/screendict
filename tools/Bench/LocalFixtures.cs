@@ -573,6 +573,15 @@ namespace ScreenDict.Bench
                     return null;
                 });
 
+                Case(result, prefix + "/proxy_string_normalize", delegate
+                {
+                    if (WinHttpTransport.NormalizeProxyString("127.0.0.1:7890") != "127.0.0.1:7890") return "plain";
+                    if (WinHttpTransport.NormalizeProxyString("http://127.0.0.1:7890/") != "127.0.0.1:7890") return "url";
+                    if (WinHttpTransport.NormalizeProxyString("http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891") != "http=127.0.0.1:7890;https=127.0.0.1:7890") return "mixed";
+                    if (WinHttpTransport.NormalizeProxyString("socks5://127.0.0.1:7891") != "") return "socks";
+                    return null;
+                });
+
                 Case(result, prefix + "/openai_batch_and_auth", delegate
                 {
                     string seenAuth = null;

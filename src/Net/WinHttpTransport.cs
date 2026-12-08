@@ -59,6 +59,7 @@ namespace ScreenDict.Net
         private const int AddReqHeaderModifiers = unchecked((int)0xA0000000); // ADD | REPLACE
 
         private const int ErrorWinHttpTimeout = 12002;
+        private const int ErrorWinHttpCannotConnect = 12029;
 
         private const uint CallbackFlagConnectedToServer = 0x00000008;
         private const uint CallbackFlagSendingRequest = 0x00000010;
@@ -112,15 +113,46 @@ namespace ScreenDict.Net
             if (connectTimeoutMs > totalTimeoutMs) connectTimeoutMs = totalTimeoutMs;
 
             var stopwatch = Stopwatch.StartNew();
-            var result = new HttpResponseData();
-
             Uri uri;
             if (!TryParseHttpUri(url, out uri))
             {
-                result.Error = ErrorCode.Network;
-                result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
-                return result;
+                return new HttpResponseData
+                {
+                    Error = ErrorCode.Network,
+                    NetMs = stopwatch.Elapsed.TotalMilliseconds
+                };
             }
+
+            bool usedManualProxy;
+            int win32Error;
+            HttpResponseData first = SendAttempt(method, uri, body, contentType, headers,
+                connectTimeoutMs, totalTimeoutMs, ct, stopwatch, false, out usedManualProxy, out win32Error);
+
+            // If a manual proxy (e.g. stale Clash/V2Ray port after abnormal exit) refuses connection,
+            // fall back once to direct inside the remaining budget so direct-reachable endpoints still work.
+            if (usedManualProxy && first.Error == ErrorCode.Network && win32Error == ErrorWinHttpCannotConnect)
+            {
+                int remaining = totalTimeoutMs - (int)stopwatch.ElapsedMilliseconds;
+                if (remaining > 400 && !ct.IsCancellationRequested)
+                {
+                    int retryConnect = Math.Min(connectTimeoutMs, remaining);
+                    bool ignoredProxy;
+                    int ignoredErr;
+                    return SendAttempt(method, uri, body, contentType, headers,
+                        retryConnect, remaining, ct, stopwatch, true, out ignoredProxy, out ignoredErr);
+                }
+            }
+
+            return first;
+        }
+
+        private HttpResponseData SendAttempt(string method, Uri uri, byte[] body, string contentType,
+            IDictionary<string, string> headers, int connectTimeoutMs, int totalTimeoutMs, CancellationToken ct,
+            Stopwatch stopwatch, bool forceDirect, out bool usedManualProxy, out int win32Error)
+        {
+            usedManualProxy = false;
+            win32Error = 0;
+            var result = new HttpResponseData();
 
             var abort = new AbortState();
             var guard = new RequestHandle();
@@ -129,7 +161,7 @@ namespace ScreenDict.Net
 
             try
             {
-                IntPtr hSession = EnsureSession(uri);
+                IntPtr hSession = EnsureSession(uri, forceDirect, out usedManualProxy);
 
                 using (var internalCts = new CancellationTokenSource())
                 using (ct.Register(delegate { abort.UserCanceled = true; CancelQuietly(internalCts); }))
@@ -183,10 +215,16 @@ namespace ScreenDict.Net
 
                         int bodyLength = body == null ? 0 : body.Length;
                         if (!WinHttpSendRequest(hRequest, IntPtr.Zero, 0, body, bodyLength, bodyLength, IntPtr.Zero))
-                            return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+                        {
+                            win32Error = LastError();
+                            return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs, win32Error);
+                        }
 
                         if (!WinHttpReceiveResponse(hRequest, IntPtr.Zero))
-                            return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs);
+                        {
+                            win32Error = LastError();
+                            return FailWin32(result, stopwatch, abort, ct, totalTimeoutMs, win32Error);
+                        }
 
                         int status = QueryStatusCode(hRequest);
                         if (status <= 0)
@@ -241,9 +279,9 @@ namespace ScreenDict.Net
         }
 
         private static HttpResponseData FailWin32(HttpResponseData result, Stopwatch stopwatch, AbortState abort,
-            CancellationToken ct, int totalTimeoutMs)
+            CancellationToken ct, int totalTimeoutMs, int code = -1)
         {
-            result.Error = MapTransportError(abort, ct, stopwatch, totalTimeoutMs, LastError());
+            result.Error = MapTransportError(abort, ct, stopwatch, totalTimeoutMs, code >= 0 ? code : LastError());
             result.Body = new byte[0];
             result.NetMs = stopwatch.Elapsed.TotalMilliseconds;
             return result;
@@ -309,24 +347,96 @@ namespace ScreenDict.Net
         {
             proxy = null;
             bypass = null;
+            bool hasPacOrAuto = false;
+
             WinHttpCurrentUserIeProxyConfig config = new WinHttpCurrentUserIeProxyConfig();
-            if (!WinHttpGetIEProxyConfigForCurrentUser(ref config)) return false;
-            try
+            if (WinHttpGetIEProxyConfigForCurrentUser(ref config))
             {
-                if (config.Proxy == IntPtr.Zero) return false;
-                string rawProxy = Marshal.PtrToStringUni(config.Proxy);
-                if (string.IsNullOrWhiteSpace(rawProxy)) return false;
-                proxy = rawProxy.Trim();
-                string rawBypass = config.ProxyBypass != IntPtr.Zero ? Marshal.PtrToStringUni(config.ProxyBypass) : "";
-                bypass = EnsureLoopbackBypass(rawBypass);
+                try
+                {
+                    hasPacOrAuto = config.AutoDetect || config.AutoConfigUrl != IntPtr.Zero;
+                    if (config.Proxy != IntPtr.Zero)
+                    {
+                        string normalized = NormalizeProxyString(Marshal.PtrToStringUni(config.Proxy));
+                        if (!string.IsNullOrEmpty(normalized))
+                        {
+                            proxy = normalized;
+                            string rawBypass = config.ProxyBypass != IntPtr.Zero ? Marshal.PtrToStringUni(config.ProxyBypass) : "";
+                            bypass = EnsureLoopbackBypass(rawBypass);
+                            return true;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (config.AutoConfigUrl != IntPtr.Zero) GlobalFree(config.AutoConfigUrl);
+                    if (config.Proxy != IntPtr.Zero) GlobalFree(config.Proxy);
+                    if (config.ProxyBypass != IntPtr.Zero) GlobalFree(config.ProxyBypass);
+                }
+            }
+
+            if (hasPacOrAuto) return false;
+
+            string envProxy = Environment.GetEnvironmentVariable("HTTPS_PROXY");
+            if (string.IsNullOrWhiteSpace(envProxy)) envProxy = Environment.GetEnvironmentVariable("HTTP_PROXY");
+            string normalizedEnv = NormalizeProxyString(envProxy);
+            if (!string.IsNullOrEmpty(normalizedEnv))
+            {
+                proxy = normalizedEnv;
+                string noProxy = Environment.GetEnvironmentVariable("NO_PROXY") ?? "";
+                bypass = EnsureLoopbackBypass(noProxy.Replace(',', ';'));
                 return true;
             }
-            finally
+
+            return false;
+        }
+
+        /// <summary>
+        /// Normalizes WinINET / env proxy strings into a WinHTTP-compatible named-proxy value,
+        /// stripping unsupported socks= entries and URL scheme prefixes.
+        /// </summary>
+        public static string NormalizeProxyString(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith("socks", StringComparison.OrdinalIgnoreCase) && trimmed.IndexOf(';') < 0)
+                return "";
+
+            string[] parts = trimmed.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            var kept = new List<string>(parts.Length);
+            for (int i = 0; i < parts.Length; i++)
             {
-                if (config.AutoConfigUrl != IntPtr.Zero) GlobalFree(config.AutoConfigUrl);
-                if (config.Proxy != IntPtr.Zero) GlobalFree(config.Proxy);
-                if (config.ProxyBypass != IntPtr.Zero) GlobalFree(config.ProxyBypass);
+                string part = parts[i].Trim();
+                if (part.Length == 0) continue;
+
+                int eq = part.IndexOf('=');
+                if (eq > 0)
+                {
+                    string scheme = part.Substring(0, eq).Trim().ToLowerInvariant();
+                    string host = StripProxyScheme(part.Substring(eq + 1));
+                    if (host.Length == 0) continue;
+                    if (scheme == "http" || scheme == "https")
+                        kept.Add(scheme + "=" + host);
+                }
+                else
+                {
+                    string host = StripProxyScheme(part);
+                    if (host.Length > 0) kept.Add(host);
+                }
             }
+            return string.Join(";", kept.ToArray());
+        }
+
+        private static string StripProxyScheme(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string s = value.Trim();
+            if (s.StartsWith("socks", StringComparison.OrdinalIgnoreCase)) return "";
+            if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s.Substring(7);
+            else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s.Substring(8);
+            int slash = s.IndexOf('/');
+            if (slash > 0) s = s.Substring(0, slash);
+            return s.Trim();
         }
 
         private static string EnsureLoopbackBypass(string rawBypass)
@@ -414,9 +524,10 @@ namespace ScreenDict.Net
             return path;
         }
 
-        private IntPtr EnsureSession(Uri uri)
+        private IntPtr EnsureSession(Uri uri, bool forceDirect, out bool usedManualProxy)
         {
-            if (uri != null && uri.IsLoopback)
+            usedManualProxy = false;
+            if (forceDirect || (uri != null && uri.IsLoopback))
             {
                 lock (_sessionLock)
                 {
@@ -438,11 +549,17 @@ namespace ScreenDict.Net
             {
                 if (_disposed) throw new ObjectDisposedException("WinHttpTransport");
                 if (_session != IntPtr.Zero && string.Equals(_sessionProxyKey, key, StringComparison.Ordinal))
+                {
+                    usedManualProxy = hasManual;
                     return _session;
+                }
 
                 IntPtr next = IntPtr.Zero;
                 if (hasManual)
+                {
                     next = WinHttpOpen(BrowserUserAgent, AccessTypeNamedProxy, proxy, bypass, 0);
+                    if (next != IntPtr.Zero) usedManualProxy = true;
+                }
                 if (next == IntPtr.Zero)
                     next = WinHttpOpen(BrowserUserAgent, AccessTypeAutomaticProxy, null, null, 0);
                 if (next == IntPtr.Zero)
