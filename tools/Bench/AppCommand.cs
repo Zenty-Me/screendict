@@ -488,16 +488,15 @@ namespace ScreenDict.Bench
                     var ok = got && record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
                     var textOk = got && TextMatch.WordOk(truth, Str(record, "text"));
                     var placed = rect.HasValue && OverlayCovers(rect.Value, selection);
-                    var noActivate = WindowProbe.HasExStyle(overlay, WindowProbe.WsExNoActivate);
 
                     InputSim.Escape();
                     var closed = overlay == IntPtr.Zero || WindowProbe.WaitGone(driver.ProcessId, OverlayTitle, 1500);
                     result.Check(ok && kind == "sentence" && textOk && overlay != IntPtr.Zero && !popupVisible &&
-                                 placed && noActivate && focusKept && closed, id,
+                                 placed && focusKept && closed, id,
                         "Shift+Alt+Z on a single word forced the sentence route into '" + OverlayTitle +
-                        "' (kind=sentence, in place, no activation, focus kept, Esc closed)",
+                        "' (kind=sentence, in place, focus kept on show, Esc closed)",
                         "ok=" + ok + " kind=" + kind + " textOk=" + textOk + " overlay=" + (overlay != IntPtr.Zero) +
-                        " popupVisible=" + popupVisible + " placed=" + placed + " noActivate=" + noActivate +
+                        " popupVisible=" + popupVisible + " placed=" + placed +
                         " focusKept=" + focusKept + " escClosed=" + closed +
                         " windows=" + WindowProbe.TitlesText(driver.ProcessId));
                 }
@@ -585,16 +584,15 @@ namespace ScreenDict.Bench
                     var kind = got ? Str(record, "kind") : "";
                     var text = got ? Str(record, "text") : "";
                     var placed = rect.HasValue && OverlayCovers(rect.Value, selection);
-                    var noActivate = WindowProbe.HasExStyle(overlay, WindowProbe.WsExNoActivate);
 
                     InputSim.Escape();
                     var closed = overlay == IntPtr.Zero || WindowProbe.WaitGone(driver.ProcessId, OverlayTitle, 1500);
                     result.Check(!string.IsNullOrEmpty(text) && kind == "sentence" && overlay != IntPtr.Zero &&
-                                 !popupVisible && placed && noActivate && focusKept && closed, id,
+                                 !popupVisible && placed && focusKept && closed, id,
                         "a multi-word phrase opened the in-place overlay '" + OverlayTitle +
-                        "' (kind=sentence, in place, no activation, focus kept, Esc closed)",
+                        "' (kind=sentence, in place, focus kept on show, Esc closed)",
                         "kind=" + kind + " text='" + text + "' overlay=" + (overlay != IntPtr.Zero) +
-                        " popupVisible=" + popupVisible + " placed=" + placed + " noActivate=" + noActivate +
+                        " popupVisible=" + popupVisible + " placed=" + placed +
                         " focusKept=" + focusKept + " escClosed=" + closed +
                         " windows=" + WindowProbe.TitlesText(driver.ProcessId));
                 }
@@ -650,15 +648,14 @@ namespace ScreenDict.Bench
                     var ok = got && record.TryGetValue("ok", out okValue) && okValue is bool && (bool)okValue;
                     var textOk = got && TextMatch.SentenceOk(truth, Str(record, "text"));
                     var placed = rect.HasValue && OverlayCovers(rect.Value, selection);
-                    var noActivate = WindowProbe.HasExStyle(overlay, WindowProbe.WsExNoActivate);
                     var imageOffset = rect.HasValue ? OverlayImageOffset(rect.Value, selection) : Point.Empty;
 
                     result.Check(ok && kind == "sentence" && textOk && overlay != IntPtr.Zero && !popupVisible &&
-                                 placed && noActivate && focusKept, routeId,
+                                 placed && focusKept, routeId,
                         "multi-word capture opened the in-place overlay '" + OverlayTitle +
-                        "' over the selection (kind=sentence, no activation, focus kept)",
+                        "' over the selection (kind=sentence, focus kept on show)",
                         "ok=" + ok + " kind=" + kind + " textOk=" + textOk + " overlay=" + (overlay != IntPtr.Zero) +
-                        " popupVisible=" + popupVisible + " placed=" + placed + " noActivate=" + noActivate +
+                        " popupVisible=" + popupVisible + " placed=" + placed +
                         " focusKept=" + focusKept + " windows=" + WindowProbe.TitlesText(driver.ProcessId));
                     routeChecked = true;
                     if (overlay == IntPtr.Zero)
@@ -669,19 +666,20 @@ namespace ScreenDict.Bench
                         return;
                     }
 
-                    // Manual, non-modal: clicking and dragging the overlay must not activate it or hide it.
+                    // Manual, non-modal: clicking and dragging activates the overlay without hiding it,
+                    // and clicking outside returns focus to the source window while keeping it visible.
                     Thread.Sleep(200);
                     var current = WindowProbe.RectOf(overlay) ?? rect.Value;
                     var center = new Point(current.Left + current.Width / 2, current.Top + current.Height / 2);
                     InputSim.ClickAt(center.X, center.Y);
                     Thread.Sleep(150);
-                    var clickFocus = Native.GetForegroundWindow() == foreground;
+                    var clickFocus = Native.GetForegroundWindow() == overlay;
                     var clickVisible = WindowProbe.FindVisibleHandle(driver.ProcessId, OverlayTitle) == overlay;
 
                     var dragStart = WindowProbe.RectOf(overlay) ?? current;
                     InputSim.DragBy(center.X, center.Y, 60, 40);
                     Thread.Sleep(200);
-                    var dragFocus = Native.GetForegroundWindow() == foreground;
+                    var dragFocus = Native.GetForegroundWindow() == overlay;
                     var dragged = WindowProbe.RectOf(overlay);
                     var moved = dragged.HasValue &&
                                 (Math.Abs(dragged.Value.Left - dragStart.Left) >= 30 ||

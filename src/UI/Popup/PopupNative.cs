@@ -21,6 +21,7 @@ namespace ScreenDict.UI.Popup
         public const int WM_ERASEBKGND = 0x0014;
 
         public const int MA_NOACTIVATE = 3;
+        public const int GWL_EXSTYLE = -20;
 
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
@@ -31,6 +32,7 @@ namespace ScreenDict.UI.Popup
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_FRAMECHANGED = 0x0020;
         public const uint SWP_SHOWWINDOW = 0x0040;
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
@@ -138,6 +140,12 @@ namespace ScreenDict.UI.Popup
 
         [DllImport("user32.dll")]
         public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
         [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y,

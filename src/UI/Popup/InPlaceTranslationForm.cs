@@ -362,12 +362,6 @@ namespace ScreenDict.UI.Popup
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == PopupNative.WM_MOUSEACTIVATE)
-            {
-                m.Result = (IntPtr)PopupNative.MA_NOACTIVATE;
-                return;
-            }
-
             if (m.Msg == PopupNative.WM_DPICHANGED)
             {
                 // Swallow the suggested rectangle: this window is positioned in physical pixels.
@@ -572,6 +566,9 @@ namespace ScreenDict.UI.Popup
             bool showingNow = show && !Visible && IsHandleCreated && !IsDisposed;
             if (showingNow)
             {
+                // Keep WS_EX_NOACTIVATE during Show() so showing never steals focus,
+                // then clear it so an explicit click can activate the overlay.
+                SetNoActivateStyle(true);
                 // Mirror the physical rect into the form state so Show() cannot move it.
                 Bounds = new Rectangle(x, y, w, h);
                 UpdateWindowRegion();
@@ -580,7 +577,20 @@ namespace ScreenDict.UI.Popup
 
             uint flags = PopupNative.SWP_NOACTIVATE | (show ? PopupNative.SWP_SHOWWINDOW : 0u);
             PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, w, h, flags);
+            if (showingNow) SetNoActivateStyle(false);
             if (!showingNow) UpdateWindowRegion();
+        }
+
+        private void SetNoActivateStyle(bool enable)
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            int ex = PopupNative.GetWindowLong(Handle, PopupNative.GWL_EXSTYLE);
+            int next = enable ? (ex | WsExNoActivate) : (ex & ~WsExNoActivate);
+            if (next == ex) return;
+            PopupNative.SetWindowLong(Handle, PopupNative.GWL_EXSTYLE, next);
+            PopupNative.SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0,
+                PopupNative.SWP_NOMOVE | PopupNative.SWP_NOSIZE | PopupNative.SWP_NOZORDER |
+                PopupNative.SWP_NOACTIVATE | PopupNative.SWP_FRAMECHANGED);
         }
 
         /// <summary>
@@ -644,7 +654,7 @@ namespace ScreenDict.UI.Popup
             view.ActionRequested += OnToolbarAction;
             view.DragRequested += OnToolbarDrag;
 
-            System.Windows.Forms.Control host = WpfChrome.CreateHost(view, true);
+            System.Windows.Forms.Control host = WpfChrome.CreateHost(view, false);
             // CreateHost docks by default; the strip is placed at explicit physical bounds.
             host.Dock = DockStyle.None;
             host.BackColor = PopupTheme.FooterBackground;
@@ -1511,6 +1521,20 @@ namespace ScreenDict.UI.Popup
             catch (InvalidOperationException)
             {
             }
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (Visible && (keyData & Keys.Modifiers) == Keys.None)
+            {
+                int key = (int)(keyData & Keys.KeyCode);
+                if (ShouldHandleKey(key))
+                {
+                    HandleShortcut(key);
+                    return true;
+                }
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         private void HandleShortcut(int key)
