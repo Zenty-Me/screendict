@@ -20,6 +20,8 @@ namespace ScreenDict.App
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 
             AppOptions options = AppOptions.Parse(args);
+            if (options.ApplyUpdate)
+                return SelfUpdater.RunApplyUpdate(options);
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -105,6 +107,11 @@ namespace ScreenDict.App
         public string ReadyEventName { get; private set; }
         public string ExitEventName { get; private set; }
         public string ReviewEventName { get; private set; }
+        public bool ApplyUpdate { get; private set; }
+        public int ApplyUpdatePid { get; private set; }
+        public string ApplyUpdateTarget { get; private set; }
+        public bool CleanupUpdate { get; private set; }
+        public string UpdatedFromVersion { get; private set; }
 
         public static AppOptions Parse(string[] args)
         {
@@ -134,6 +141,23 @@ namespace ScreenDict.App
                         break;
                     case "--review-event":
                         options.ReviewEventName = NextValue(args, ref i);
+                        break;
+                    case "--apply-update":
+                        string pidText = NextValue(args, ref i);
+                        string targetPath = NextValue(args, ref i);
+                        int pid;
+                        if (int.TryParse(pidText, out pid) && pid > 0 && !string.IsNullOrEmpty(targetPath))
+                        {
+                            options.ApplyUpdate = true;
+                            options.ApplyUpdatePid = pid;
+                            options.ApplyUpdateTarget = targetPath;
+                        }
+                        break;
+                    case "--cleanup-update":
+                        options.CleanupUpdate = true;
+                        break;
+                    case "--updated-from":
+                        options.UpdatedFromVersion = NextValue(args, ref i);
                         break;
                 }
             }

@@ -64,6 +64,7 @@ namespace ScreenDict.Bench
             Suite(result, "offline/startup_policy", "startup policy", StartupPolicyChecks.Run);
             Suite(result, "offline/toolbar_sampling", "toolbar sampling", ToolbarSamplingChecks.Run);
             Suite(result, "offline/routed_lookup", "routed lookup", RoutedLookupChecks.Run);
+            Suite(result, "offline/update_policy", "update policy", UpdateChecks.Run);
         }
 
         private static void Suite(BenchResult result, string id, string label, Action<BenchResult> run)

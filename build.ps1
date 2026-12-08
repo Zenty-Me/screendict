@@ -7,6 +7,7 @@ param(
     [ValidateSet("Contracts", "Core", "Net", "Ocr", "Capture", "Selection", "Popup", "Bench", "App")]
     [string]$Target = "App",
     [string]$OutDir = (Join-Path $env:TEMP 'screendict-build'),
+    [string]$Version = '',
     [switch]$DebugBuild
 )
 
@@ -96,7 +97,7 @@ $explicit = @()
 switch ($Target) {
     'Contracts' { $explicit = @('src\Core\Contracts.cs');  $asmKind = 'library'; $asmName = 'ScreenDict.Contracts.dll'; $manifest = $false }
     'Core'      { $roots = @('src\Core');                   $asmKind = 'library'; $asmName = 'ScreenDict.Core.dll';      $manifest = $false }
-    'Net'       { $roots = @('src\Net');   $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Net.dll';   $manifest = $false }
+    'Net'       { $roots = @('src\Net');   $explicit = @('src\Core\Contracts.cs', 'src\Core\UpdatePolicy.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Net.dll';   $manifest = $false }
     'Ocr'       { $roots = @('src\Ocr');   $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Ocr.dll';   $manifest = $false }
     'Capture'   { $roots = @('src\Capture'); $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Capture.dll'; $manifest = $false }
     'Selection' { $roots = @('src\UI\Selection'); $explicit = @('src\Core\Contracts.cs'); $asmKind = 'library'; $asmName = 'ScreenDict.Selection.dll'; $manifest = $false }
@@ -126,6 +127,33 @@ $outFile = Join-Path $outFull $asmName
 # --- argument assembly ------------------------------------------------------
 $rspPath = Join-Path $env:TEMP ("screendict-{0}.rsp" -f [Guid]::NewGuid().ToString('N'))
 $pdbPath = Join-Path $env:TEMP ("screendict-{0}.pdb" -f [Guid]::NewGuid().ToString('N'))
+$asmInfoPath = $null
+
+if ($Target -eq 'App' -or $Target -eq 'Bench') {
+    $verText = $Version
+    if ([string]::IsNullOrWhiteSpace($verText)) {
+        $verFile = Join-Path $repoRoot 'VERSION'
+        if (Test-Path -LiteralPath $verFile) {
+            $verText = (Get-Content -LiteralPath $verFile -Raw).Trim()
+        }
+        else {
+            $verText = '0.0.0'
+        }
+    }
+    $verText = $verText.Trim().TrimStart('v', 'V')
+    if ($verText -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+        Fail "Invalid version '$verText'; expected major.minor.patch[.revision]."
+    }
+    $ver4 = if ($verText.Split('.').Count -eq 3) { "$verText.0" } else { $verText }
+    $asmInfoPath = Join-Path $env:TEMP ("screendict-ver-{0}.cs" -f [Guid]::NewGuid().ToString('N'))
+    $asmInfo = @"
+using System.Reflection;
+[assembly: AssemblyVersion("$ver4")]
+[assembly: AssemblyFileVersion("$ver4")]
+[assembly: AssemblyInformationalVersion("$verText")]
+"@
+    [System.IO.File]::WriteAllText($asmInfoPath, $asmInfo + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+}
 
 $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add('-nologo')
@@ -148,6 +176,7 @@ else {
 }
 foreach ($ref in $references) { $lines.Add(('"-reference:{0}"' -f $ref)) }
 foreach ($src in $sourceFiles) { $lines.Add(('"{0}"' -f $src)) }
+if ($asmInfoPath) { $lines.Add(('"{0}"' -f $asmInfoPath)) }
 
 try {
     [System.IO.File]::WriteAllText($rspPath, ($lines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
@@ -159,6 +188,7 @@ try {
 finally {
     Remove-Item -LiteralPath $rspPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $pdbPath -Force -ErrorAction SilentlyContinue
+    if ($asmInfoPath) { Remove-Item -LiteralPath $asmInfoPath -Force -ErrorAction SilentlyContinue }
 }
 
 $info = Get-Item -LiteralPath $outFile

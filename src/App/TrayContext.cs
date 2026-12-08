@@ -52,6 +52,7 @@ namespace ScreenDict.App
         private ToolStripMenuItem _staleItem;
         private ToolStripMenuItem _startupItem;
         private ToolStripMenuItem _usAudioItem;
+        private ToolStripMenuItem _updateItem;
 
         private SelectionForm _selection;
         private PopupForm _popup;
@@ -68,6 +69,8 @@ namespace ScreenDict.App
         private readonly List<CancellationTokenSource> _supersededCts = new List<CancellationTokenSource>();
         private readonly ManualResetEvent _shutdownSignal = new ManualResetEvent(false);
         private CancellationTokenSource _audioCts;
+        private CancellationTokenSource _updateCts;
+        private bool _updateInProgress;
         private PendingPaint _pending;
         private bool _menuBuilt;
         // Context per host: a launcher card and a capture card must never read each other's text.
@@ -197,6 +200,12 @@ namespace ScreenDict.App
 
             if (_vocabReadOnly) ShowBalloon("词库文件已损坏，原文件已保留；本次以只读模式运行。");
             if (_settingsReadOnly) ShowBalloon("设置文件已损坏，已改用默认设置；原文件已保留。");
+            if (_options.CleanupUpdate) SelfUpdater.CleanupArtifactsAsync(Application.ExecutablePath);
+            if (!string.IsNullOrEmpty(_options.UpdatedFromVersion))
+            {
+                string ver = UpdatePolicy.FormatVersion(UpdatePolicy.ReadAssemblyVersion(typeof(Program).Assembly));
+                ShowBalloon("已更新至 v" + ver + "。");
+            }
 
             // Building the tray menu costs ~45ms of GDI/menu work: keep it off the ready path.
             _hotkey.Post(BuildMenu);
@@ -289,6 +298,8 @@ namespace ScreenDict.App
             try { if (_coordinator != null) _coordinator.CancelAll(); }
             catch (Exception) { }
             try { if (_audioCts != null) _audioCts.Cancel(); }
+            catch (Exception) { }
+            try { if (_updateCts != null) _updateCts.Cancel(); }
             catch (Exception) { }
             try { if (_mci != null) _mci.Dispose(); }
             catch (Exception) { }
@@ -423,6 +434,10 @@ namespace ScreenDict.App
                 catch (Exception) { }
             };
             settingsItem.DropDownItems.Add(openDir);
+
+            _updateItem = new ToolStripMenuItem("检查更新…");
+            _updateItem.Click += delegate { CheckForUpdates(); };
+            menu.Items.Add(_updateItem);
 
             var quit = new ToolStripMenuItem("退出");
             quit.Click += delegate { Shutdown(); };
@@ -898,6 +913,213 @@ namespace ScreenDict.App
             if (_tray == null || !_tray.Visible) return;
             try { _tray.ShowBalloonTip(4000, "ScreenDict", message, ToolTipIcon.Info); }
             catch (Exception) { }
+        }
+
+        // ---------------------------------------------------------------- manual update
+
+        private void CheckForUpdates()
+        {
+            if (_shuttingDown || _updateInProgress) return;
+            _updateInProgress = true;
+            SetUpdateMenuState("正在检查更新…", false);
+
+            var cts = new CancellationTokenSource();
+            _updateCts = cts;
+
+            Task.Run(async delegate
+            {
+                UpdateCheckResult check = null;
+                bool canceled = false;
+                try
+                {
+                    var client = new GitHubReleaseClient(EnsureTransport());
+                    check = await client.FetchLatestAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    canceled = true;
+                }
+                catch (Exception ex)
+                {
+                    check = new UpdateCheckResult { Ok = false, ErrorMessage = "检查更新失败：" + ex.Message };
+                }
+
+                try
+                {
+                    _hotkey.Post(delegate
+                    {
+                        if (_shuttingDown || canceled)
+                        {
+                            ResetUpdateFlow(cts);
+                            return;
+                        }
+                        if (check == null || !check.Ok || check.Release == null)
+                        {
+                            ResetUpdateFlow(cts);
+                            ShowBalloon(check != null && !string.IsNullOrEmpty(check.ErrorMessage)
+                                ? check.ErrorMessage
+                                : "检查更新失败，请稍后重试。");
+                            return;
+                        }
+
+                        Version current = UpdatePolicy.ReadAssemblyVersion(typeof(Program).Assembly);
+                        string currentText = UpdatePolicy.FormatVersion(current);
+                        string latestText = UpdatePolicy.FormatVersion(check.Release.Version);
+
+                        if (!UpdatePolicy.IsNewer(current, check.Release.Version))
+                        {
+                            ResetUpdateFlow(cts);
+                            ShowBalloon("当前已是最新版本（v" + currentText + "）。");
+                            return;
+                        }
+
+                        if (!check.Release.CanAutoUpdate)
+                        {
+                            PromptManualUpdate(
+                                "发现新版本 v" + latestText + "（当前 v" + currentText + "）。\n\n" +
+                                "该版本未提供完整校验信息，无法自动替换。\n是否打开 GitHub 发布页手动下载？",
+                                check.Release.ReleaseUrl);
+                            ResetUpdateFlow(cts);
+                            return;
+                        }
+
+                        if (!SelfUpdater.CanWriteDirectory(Application.ExecutablePath))
+                        {
+                            PromptManualUpdate(
+                                "发现新版本 v" + latestText + "（当前 v" + currentText + "）。\n\n" +
+                                "当前程序目录不可写入，无法自动替换。\n是否打开 GitHub 发布页手动下载？",
+                                check.Release.ReleaseUrl);
+                            ResetUpdateFlow(cts);
+                            return;
+                        }
+
+                        DialogResult choice = MessageBox.Show(
+                            "发现新版本 v" + latestText + "（当前 v" + currentText + "）。\n\n" +
+                            "是否立即下载并更新？更新完成后将自动重启 ScreenDict。",
+                            "ScreenDict 更新",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Information);
+
+                        if (_shuttingDown || choice != DialogResult.Yes)
+                        {
+                            ResetUpdateFlow(cts);
+                            return;
+                        }
+
+                        StartUpdateDownload(cts, check.Release, currentText, latestText);
+                    });
+                }
+                catch (Exception) { }
+            });
+        }
+
+        private void StartUpdateDownload(CancellationTokenSource cts, ReleaseInfo release,
+            string currentText, string latestText)
+        {
+            SetUpdateMenuState("正在下载更新…", false);
+            ShowBalloon("正在下载 v" + latestText + "，完成后将自动重启…");
+            string targetExe = Application.ExecutablePath;
+
+            Task.Run(async delegate
+            {
+                string stagedPath = "";
+                string errorMessage = "";
+                bool canceled = false;
+                try
+                {
+                    var client = new GitHubReleaseClient(EnsureTransport());
+                    UpdateDownloadResult download = await client.DownloadAssetAsync(release, cts.Token).ConfigureAwait(false);
+                    if (!download.Ok)
+                    {
+                        errorMessage = download.ErrorMessage;
+                    }
+                    else
+                    {
+                        string stageError;
+                        if (!SelfUpdater.StageUpdate(targetExe, download.Bytes, out stagedPath, out stageError))
+                            errorMessage = stageError;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    canceled = true;
+                }
+                catch (Exception ex)
+                {
+                    errorMessage = "下载更新失败：" + ex.Message;
+                }
+
+                try
+                {
+                    _hotkey.Post(delegate
+                    {
+                        if (_shuttingDown || canceled)
+                        {
+                            SelfUpdater.DeleteQuietly(stagedPath);
+                            ResetUpdateFlow(cts);
+                            return;
+                        }
+
+                        if (!string.IsNullOrEmpty(errorMessage) || string.IsNullOrEmpty(stagedPath))
+                        {
+                            SelfUpdater.DeleteQuietly(stagedPath);
+                            ResetUpdateFlow(cts);
+                            ShowBalloon(string.IsNullOrEmpty(errorMessage) ? "下载更新失败，请稍后重试。" : errorMessage);
+                            return;
+                        }
+
+                        string launchError;
+                        if (!SelfUpdater.LaunchApplyUpdate(stagedPath, Process.GetCurrentProcess().Id,
+                            targetExe, _options.StartupDataDir, currentText, out launchError))
+                        {
+                            SelfUpdater.DeleteQuietly(stagedPath);
+                            ResetUpdateFlow(cts);
+                            PromptManualUpdate(launchError + "\n\n是否打开 GitHub 发布页手动下载？", release.ReleaseUrl);
+                            return;
+                        }
+
+                        Shutdown();
+                    });
+                }
+                catch (Exception)
+                {
+                    SelfUpdater.DeleteQuietly(stagedPath);
+                }
+            });
+        }
+
+        private void SetUpdateMenuState(string text, bool enabled)
+        {
+            if (_updateItem == null) return;
+            try
+            {
+                _updateItem.Text = text;
+                _updateItem.Enabled = enabled;
+            }
+            catch (Exception) { }
+        }
+
+        private void ResetUpdateFlow(CancellationTokenSource cts)
+        {
+            if (ReferenceEquals(_updateCts, cts)) _updateCts = null;
+            if (cts != null)
+            {
+                try { cts.Dispose(); }
+                catch (Exception) { }
+            }
+            _updateInProgress = false;
+            SetUpdateMenuState("检查更新…", true);
+        }
+
+        private static void PromptManualUpdate(string message, string releaseUrl)
+        {
+            DialogResult choice = MessageBox.Show(
+                message,
+                "ScreenDict 更新",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+            if (choice == DialogResult.Yes)
+                SelfUpdater.OpenReleasePage(releaseUrl);
         }
 
         // ---------------------------------------------------------------- capture + selection
