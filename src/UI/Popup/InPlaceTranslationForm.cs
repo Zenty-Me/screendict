@@ -68,6 +68,8 @@ namespace ScreenDict.UI.Popup
         private const string TextFamily = "Microsoft YaHei UI";
 
         private const int ToolbarHeightLogical = 34;
+        private const int ToolbarGapLogical = 6;
+        private const int ToolbarCornerLogical = 9;
         private const int StatusIntervalMs = 1800;
         private const int EscSwallowTimeoutMs = 2500;
         private const int MaxPaintedGenerations = 64;
@@ -122,6 +124,7 @@ namespace ScreenDict.UI.Popup
         private float _scale = 1f;
         private int _toolbarH;
         private int _toolbarW;
+        private int _toolbarGap;
         private Point _imageOffset;
         private Point _toolbarOffset;
         private int _imageW;
@@ -333,16 +336,6 @@ namespace ScreenDict.UI.Popup
                 }
             }
 
-            if (_toolbarH > 0 && _toolbarW > 0 && _placement != Placement.Inside)
-            {
-                // The WPF pill owns the chrome; the strip behind it keeps the bar continuous.
-                // Inside placement draws no backdrop so the crop stays untouched.
-                using (SolidBrush brush = new SolidBrush(PopupTheme.FooterBackground))
-                {
-                    g.FillRectangle(brush, 0, _toolbarOffset.Y, ClientSize.Width, _toolbarH);
-                }
-            }
-
             FireFirstResultPainted();
         }
 
@@ -517,8 +510,9 @@ namespace ScreenDict.UI.Popup
 
         private Placement ChoosePlacement(Rectangle work)
         {
-            if (_screenRect.Y - _toolbarH >= work.Top) return Placement.Above;
-            if (_screenRect.Bottom + _toolbarH <= work.Bottom) return Placement.Below;
+            int band = _toolbarH + _toolbarGap;
+            if (_screenRect.Y - band >= work.Top) return Placement.Above;
+            if (_screenRect.Bottom + band <= work.Bottom) return Placement.Below;
             return Placement.Inside;
         }
 
@@ -543,20 +537,21 @@ namespace ScreenDict.UI.Popup
             int winH;
             int imageY;
             int toolbarY;
+            int band = _toolbarH + _toolbarGap;
 
             switch (_placement)
             {
                 case Placement.Above:
-                    winY = _screenRect.Y - _toolbarH;
-                    winH = _toolbarH + _imageH;
-                    imageY = _toolbarH;
+                    winY = _screenRect.Y - band;
+                    winH = band + _imageH;
+                    imageY = band;
                     toolbarY = 0;
                     break;
                 case Placement.Below:
                     winY = _screenRect.Y;
-                    winH = _imageH + _toolbarH;
+                    winH = _imageH + band;
                     imageY = 0;
-                    toolbarY = _imageH;
+                    toolbarY = _imageH + _toolbarGap;
                     break;
                 default:
                     winY = _screenRect.Y;
@@ -574,20 +569,56 @@ namespace ScreenDict.UI.Popup
             int w = winW;
             int h = Math.Max(1, winH);
 
-            if (show && !Visible && IsHandleCreated && !IsDisposed)
+            bool showingNow = show && !Visible && IsHandleCreated && !IsDisposed;
+            if (showingNow)
             {
                 // Mirror the physical rect into the form state so Show() cannot move it.
                 Bounds = new Rectangle(x, y, w, h);
+                UpdateWindowRegion();
                 Show();
             }
 
             uint flags = PopupNative.SWP_NOACTIVATE | (show ? PopupNative.SWP_SHOWWINDOW : 0u);
             PopupNative.SetWindowPos(Handle, PopupNative.HWND_TOPMOST, x, y, w, h, flags);
+            if (!showingNow) UpdateWindowRegion();
+        }
+
+        /// <summary>
+        /// Clips the window to the union of the captured image and the floating toolbar pill so
+        /// empty margins around the toolbar stay transparent and click-through.
+        /// </summary>
+        private void UpdateWindowRegion()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+
+            if (_placement == Placement.Inside || _toolbarH <= 0 || _toolbarW <= 0)
+            {
+                SetWindowRegion(null);
+                return;
+            }
+
+            Rectangle imageRect = new Rectangle(_imageOffset.X, _imageOffset.Y, Math.Max(1, _imageW), Math.Max(1, _imageH));
+            Rectangle toolbarRect = new Rectangle(_toolbarOffset.X, _toolbarOffset.Y, Math.Max(1, _toolbarW), Math.Max(1, _toolbarH));
+
+            Region region = new Region(imageRect);
+            using (GraphicsPath pill = PopupTheme.RoundedPath(toolbarRect, S(ToolbarCornerLogical)))
+            {
+                region.Union(pill);
+            }
+            SetWindowRegion(region);
+        }
+
+        private void SetWindowRegion(Region next)
+        {
+            Region previous = Region;
+            Region = next;
+            if (previous != null) previous.Dispose();
         }
 
         private void LayoutToolbar()
         {
             _toolbarH = S(ToolbarHeightLogical);
+            _toolbarGap = S(ToolbarGapLogical);
             EnsureToolbar();
             if (_toolbar == null)
             {
@@ -674,7 +705,7 @@ namespace ScreenDict.UI.Popup
         /// <summary>Colour behind the pill's rounded corners.</summary>
         private Color ChromeBackColor()
         {
-            if (_placement != Placement.Inside || _crop == null) return PopupTheme.FooterBackground;
+            if (_placement != Placement.Inside || _crop == null) return _toolbarBorderColor;
 
             Rectangle local = Rectangle.Intersect(
                 new Rectangle(_toolbarOffset.X - _imageOffset.X, _toolbarOffset.Y - _imageOffset.Y, _toolbarW, _toolbarH),
