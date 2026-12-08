@@ -49,6 +49,7 @@ namespace ScreenDict.App
         private ToolStripMenuItem _quickItem;
         private ToolStripMenuItem _dueItem;
         private ToolStripMenuItem _hotkeyItem;
+        private ToolStripMenuItem _translationItem;
         private ToolStripMenuItem _staleItem;
         private ToolStripMenuItem _startupItem;
         private ToolStripMenuItem _usAudioItem;
@@ -425,6 +426,10 @@ namespace ScreenDict.App
             _hotkeyItem = new ToolStripMenuItem("快捷键设置…");
             _hotkeyItem.Click += delegate { EditHotkey(); };
             settingsItem.DropDownItems.Add(_hotkeyItem);
+
+            _translationItem = new ToolStripMenuItem("翻译源设置…");
+            _translationItem.Click += delegate { EditTranslationSettings(); };
+            settingsItem.DropDownItems.Add(_translationItem);
             settingsItem.DropDownItems.Add(new ToolStripSeparator());
 
             var openDir = new ToolStripMenuItem("打开数据目录");
@@ -842,6 +847,47 @@ namespace ScreenDict.App
                 try { dialog.ShowDialog(); }
                 catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
             }
+        }
+
+        private void EditTranslationSettings()
+        {
+            using (var dialog = new TranslationSettingsDialog(_settings, ApplyTranslationSettingsAsync))
+            {
+                try { dialog.ShowDialog(); }
+                catch (Exception ex) { CrashLog.Write(_dataDir, ex); }
+            }
+        }
+
+        private async Task<string> ApplyTranslationSettingsAsync(TranslationSettingsDialog.TranslationSettingsDraft draft)
+        {
+            if (_settingsReadOnly)
+                return "设置文件为只读，无法保存翻译源设置。";
+
+            string provider = SettingsFile.NormalizeProvider(draft.Provider);
+            string baseUrl = draft.BaseUrl ?? "";
+            string apiKey = draft.ApiKey ?? "";
+            string model = draft.Model ?? "";
+            int timeoutMs = OpenAiSentenceProvider.ClampTimeout(draft.TimeoutMs);
+
+            Exception saveError = await PostSettingsMutationAsync(delegate(AppSettings candidate)
+            {
+                candidate.TranslationProvider = provider;
+                candidate.OpenAiBaseUrl = baseUrl;
+                candidate.OpenAiApiKey = apiKey;
+                candidate.OpenAiModel = model;
+                candidate.OpenAiTimeoutMs = timeoutMs;
+            });
+
+            if (saveError != null)
+                return "翻译源设置保存失败：" + saveError.Message;
+
+            _settings.TranslationProvider = provider;
+            _settings.OpenAiBaseUrl = baseUrl;
+            _settings.OpenAiApiKey = apiKey;
+            _settings.OpenAiModel = model;
+            _settings.OpenAiTimeoutMs = timeoutMs;
+            ResetCoordinator();
+            return null;
         }
 
         /// <summary>
@@ -2553,7 +2599,12 @@ namespace ScreenDict.App
                 AllowStaleCache = source.AllowStaleCache,
                 RunAtStartup = source.RunAtStartup,
                 QuickLauncherX = source.QuickLauncherX,
-                QuickLauncherY = source.QuickLauncherY
+                QuickLauncherY = source.QuickLauncherY,
+                TranslationProvider = source.TranslationProvider,
+                OpenAiBaseUrl = source.OpenAiBaseUrl,
+                OpenAiApiKey = source.OpenAiApiKey,
+                OpenAiModel = source.OpenAiModel,
+                OpenAiTimeoutMs = source.OpenAiTimeoutMs
             };
         }
 
@@ -2725,15 +2776,53 @@ namespace ScreenDict.App
                     IHttpTransport transport = EnsureTransport();
                     _coordinator = new LookupCoordinator(
                         new YoudaoWordProvider(transport),
-                        new YoudaoSentenceProvider(transport,
-                            delegate { return _settings.OutfoxSearchUserId; },
-                            OnUserIdChanged),
+                        BuildSentenceProvider(transport),
                         EnsureLookupCache(),
                         cacheCapacity: 200);
                     _coordinator.AllowStaleCache = _settings.AllowStaleCache;
                 }
                 return _coordinator;
             }
+        }
+
+        private void ResetCoordinator()
+        {
+            LookupCoordinator previous;
+            lock (_lazyGate)
+            {
+                previous = _coordinator;
+                _coordinator = null;
+            }
+            if (previous != null)
+            {
+                try { previous.CancelAll(); }
+                catch (Exception) { }
+            }
+        }
+
+        private ICaptureSentenceProvider BuildSentenceProvider(IHttpTransport transport)
+        {
+            string provider = SettingsFile.NormalizeProvider(_settings.TranslationProvider);
+            if (provider == "openai")
+            {
+                return new OpenAiSentenceProvider(
+                    transport,
+                    _settings.OpenAiBaseUrl,
+                    _settings.OpenAiApiKey,
+                    _settings.OpenAiModel,
+                    _settings.OpenAiTimeoutMs);
+            }
+
+            var youdao = new YoudaoSentenceProvider(transport,
+                delegate { return _settings.OutfoxSearchUserId; },
+                OnUserIdChanged);
+            if (provider == "youdao")
+                return youdao;
+
+            return new FallbackSentenceProvider(
+                new GoogleTranslateProvider(transport),
+                youdao,
+                cacheId: "google");
         }
 
         /// <summary>Lazy on purpose: startup must not touch the cache file or start its writer.</summary>

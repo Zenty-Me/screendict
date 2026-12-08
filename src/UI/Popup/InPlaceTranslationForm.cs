@@ -743,9 +743,10 @@ namespace ScreenDict.UI.Popup
 
         // ----- translated layer -----
 
-        private const float LineHeightFactor = 1.38f;
+        private const float LineHeightFactor = 1.24f;
         private const float SourceFontScale = 0.85f;
-        private const float ClusterHeightRatio = 1.25f;
+        private const float ClusterHeightRatio = 1.12f;
+        private const float HeadingHeightRatio = 1.15f;
 
         private void BuildTranslatedLayer()
         {
@@ -762,13 +763,15 @@ namespace ScreenDict.UI.Popup
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
                     int count = Math.Min(_blocks.Length, _translations.Length);
-                    float[] targetSizes = ComputeBlockTargetSizes(count);
+                    bool[] boldBlocks;
+                    float[] targetSizes = ComputeBlockTargetSizes(count, out boldBlocks);
                     for (int i = 0; i < count; i++)
                     {
                         string translation = _translations[i];
                         if (string.IsNullOrWhiteSpace(translation)) continue;
                         if (_blocks[i] == null) continue;
-                        DrawBlock(g, i, translation, targetSizes[i]);
+                        FontStyle style = boldBlocks[i] ? FontStyle.Bold : FontStyle.Regular;
+                        DrawBlock(g, i, translation, targetSizes[i], style);
                     }
                 }
             }
@@ -783,14 +786,16 @@ namespace ScreenDict.UI.Popup
 
         /// <summary>
         /// Derives a consistent target font size per block from its source single-line height
-        /// rather than the multi-line paragraph height. Nearby line heights (within 25%) share
+        /// rather than the multi-line paragraph height. Nearby line heights (within 12%) share
         /// their cluster median so peer paragraphs render at the same font size instead of
-        /// jumping with OCR box jitter, while distinct headings keep their larger scale.
+        /// jumping with OCR box jitter, while distinct headings keep their larger scale and bold weight.
         /// </summary>
-        private float[] ComputeBlockTargetSizes(int count)
+        private float[] ComputeBlockTargetSizes(int count, out bool[] boldBlocks)
         {
             float[] targets = new float[count];
+            boldBlocks = new bool[count];
             int[] rawHeights = new int[count];
+            Rectangle[] rects = new Rectangle[count];
             List<int> valid = new List<int>(count);
             Rectangle cropRect = new Rectangle(0, 0, _crop.Width, _crop.Height);
 
@@ -802,12 +807,14 @@ namespace ScreenDict.UI.Popup
 
                 int lh = _blocks[i].LineHeight > 0 ? Math.Min(_blocks[i].LineHeight, r.Height) : r.Height;
                 rawHeights[i] = lh;
+                rects[i] = r;
                 valid.Add(i);
             }
 
             if (valid.Count == 0) return targets;
 
             valid.Sort((a, b) => rawHeights[a].CompareTo(rawHeights[b]));
+            int bodyBaseline = rawHeights[valid[valid.Count / 2]];
 
             int start = 0;
             while (start < valid.Count)
@@ -823,7 +830,13 @@ namespace ScreenDict.UI.Popup
                 float size = Math.Max(MinFontSize, medianHeight * SourceFontScale);
                 for (int k = start; k < end; k++)
                 {
-                    targets[valid[k]] = size;
+                    int idx = valid[k];
+                    targets[idx] = size;
+                    if (valid.Count >= 2 && medianHeight >= bodyBaseline * HeadingHeightRatio &&
+                        medianHeight - bodyBaseline >= 3 && rects[idx].Height <= medianHeight * 1.75)
+                    {
+                        boldBlocks[idx] = true;
+                    }
                 }
                 start = end;
             }
@@ -831,24 +844,25 @@ namespace ScreenDict.UI.Popup
             return targets;
         }
 
-        private void DrawBlock(Graphics g, int index, string text, float targetSize)
+        private void DrawBlock(Graphics g, int index, string text, float targetSize, FontStyle style)
         {
             Rectangle r = Rectangle.Intersect(_blocks[index].Bounds, new Rectangle(0, 0, _crop.Width, _crop.Height));
             if (r.Width < 3 || r.Height < 3) return;
 
             Color background = SampleBackground(_crop, r);
-            Color foreground = ContrastText(background);
+            Color foreground = SampleForeground(_crop, r, background);
 
             int pad = Math.Max(1, S(2));
-            int innerPad = Math.Max(2, S(4));
+            int innerPadX = Math.Max(2, S(3));
+            int innerPadY = Math.Max(1, S(2));
 
             int left = Math.Max(0, r.Left - pad);
             int top = Math.Max(0, r.Top - pad);
             int right = Math.Min(_crop.Width, r.Right + pad);
             int hardBottom = FindBottomLimit(index, r);
 
-            int maxW = right - left - 2 * innerPad;
-            int maxH = hardBottom - top - innerPad;
+            int maxW = right - left - 2 * innerPadX;
+            int maxH = hardBottom - top - 2 * innerPadY;
             if (maxW < 8 || maxH < 6) return;
 
             // Cap at the source-derived target size so short multi-line translations never blow up
@@ -859,7 +873,7 @@ namespace ScreenDict.UI.Popup
 
             float size;
             List<string> lines;
-            List<string> topLines = WrapLines(g, text, hi, maxW);
+            List<string> topLines = WrapLines(g, text, hi, style, maxW);
             if (FitsHeight(topLines, hi, maxH))
             {
                 size = hi;
@@ -874,7 +888,7 @@ namespace ScreenDict.UI.Popup
                 for (int i = 0; i < SizeSearchSteps && high - low > SizeSearchPrecision; i++)
                 {
                     float mid = (low + high) * 0.5f;
-                    List<string> candidate = WrapLines(g, text, mid, maxW);
+                    List<string> candidate = WrapLines(g, text, mid, style, maxW);
                     if (FitsHeight(candidate, mid, maxH))
                     {
                         low = mid;
@@ -891,20 +905,22 @@ namespace ScreenDict.UI.Popup
                 {
                     // P2-3: even the floor size overflows the box. Draw the lines that fit and
                     // mark the last one; CopyText() still returns the full translation.
-                    List<string> floorLines = WrapLines(g, text, MinFontSize, maxW);
+                    List<string> floorLines = WrapLines(g, text, MinFontSize, style, maxW);
                     size = MinFontSize;
                     lines = FitsHeight(floorLines, size, maxH)
                         ? floorLines
-                        : ClipToHeight(g, floorLines, size, maxW, maxH);
+                        : ClipToHeight(g, floorLines, size, style, maxW, maxH);
                 }
             }
 
-            Font font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
+            Font font = new Font(TextFamily, size, style, GraphicsUnit.Pixel);
             try
             {
                 float lineH = size * LineHeightFactor;
-                int textH = (int)Math.Ceiling(lines.Count * lineH) + 2 * innerPad;
-                int patchBottom = Math.Min(hardBottom, top + Math.Max(r.Height + 2 * pad, textH));
+                float contentH = lines.Count == 1 ? size * 1.12f : (lines.Count - 1) * lineH + size * 1.12f;
+                int textH = (int)Math.Ceiling(contentH) + 2 * innerPadY;
+                int baseH = r.Height + 2 * pad;
+                int patchBottom = Math.Min(hardBottom, top + Math.Max(baseH, textH));
                 if (patchBottom <= top + 2) return;
 
                 Rectangle patch = new Rectangle(left, top, right - left, patchBottom - top);
@@ -914,10 +930,10 @@ namespace ScreenDict.UI.Popup
                 g.SetClip(patch);
                 using (SolidBrush brush = new SolidBrush(foreground))
                 {
-                    float y = patch.Top + innerPad;
+                    float y = patch.Top + Math.Max(innerPadY, (patch.Height - contentH) * 0.5f);
                     for (int i = 0; i < lines.Count; i++)
                     {
-                        g.DrawString(lines[i], font, brush, new PointF(patch.Left + innerPad, y), PopupTheme.LineFormat);
+                        g.DrawString(lines[i], font, brush, new PointF(patch.Left + innerPadX, y), PopupTheme.LineFormat);
                         y += lineH;
                     }
                 }
@@ -941,9 +957,9 @@ namespace ScreenDict.UI.Popup
             return Math.Min(bound, areaBound);
         }
 
-        private static List<string> WrapLines(Graphics g, string text, float size, int maxW)
+        private static List<string> WrapLines(Graphics g, string text, float size, FontStyle style, int maxW)
         {
-            using (Font font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font font = new Font(TextFamily, size, style, GraphicsUnit.Pixel))
             {
                 List<string> lines = PopupTheme.Wrap(g, text, font, maxW, 0);
                 if (lines.Count == 0) lines.Add(text ?? "");
@@ -953,17 +969,19 @@ namespace ScreenDict.UI.Popup
 
         private static bool FitsHeight(List<string> lines, float size, int maxH)
         {
-            return lines.Count > 0 && lines.Count * size * LineHeightFactor <= maxH;
+            if (lines.Count == 0) return false;
+            float total = lines.Count == 1 ? size * 1.12f : (lines.Count - 1) * size * LineHeightFactor + size * 1.12f;
+            return total <= maxH;
         }
 
         /// <summary>Keeps the lines that fit <paramref name="maxH"/> and ellipsizes the last one.</summary>
-        private static List<string> ClipToHeight(Graphics g, List<string> lines, float size, int maxW, int maxH)
+        private static List<string> ClipToHeight(Graphics g, List<string> lines, float size, FontStyle style, int maxW, int maxH)
         {
             int visible = Math.Max(1, (int)(maxH / (size * LineHeightFactor)));
             if (lines.Count <= visible) return lines;
 
             List<string> clipped = lines.GetRange(0, visible);
-            using (Font font = new Font(TextFamily, size, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font font = new Font(TextFamily, size, style, GraphicsUnit.Pixel))
             {
                 clipped[visible - 1] = MarkTruncated(g, clipped[visible - 1], font, maxW);
             }
@@ -1070,6 +1088,53 @@ namespace ScreenDict.UI.Popup
         private static Color ContrastText(Color background)
         {
             return ToolbarSampling.RelativeLuminance(background) > 0.42 ? Color.FromArgb(20, 24, 28) : Color.White;
+        }
+
+        /// <summary>
+        /// Lightweight foreground sampling: preserves clearly chromatic text (e.g. colored headings
+        /// or links) when contrast against the sampled background is readable, and otherwise falls
+        /// back to high-contrast binary text.
+        /// </summary>
+        private static Color SampleForeground(Bitmap crop, Rectangle block, Color background)
+        {
+            Color fallback = ContrastText(background);
+            if (block.Width < 4 || block.Height < 4) return fallback;
+
+            double bgLum = ToolbarSampling.RelativeLuminance(background);
+            int stepX = Math.Max(1, block.Width / 24);
+            int stepY = Math.Max(1, block.Height / 16);
+
+            List<byte> reds = new List<byte>();
+            List<byte> greens = new List<byte>();
+            List<byte> blues = new List<byte>();
+
+            for (int y = block.Top; y < block.Bottom; y += stepY)
+            {
+                for (int x = block.Left; x < block.Right; x += stepX)
+                {
+                    Color c = crop.GetPixel(x, y);
+                    int dr = c.R - background.R;
+                    int dg = c.G - background.G;
+                    int db = c.B - background.B;
+                    // Ignore pixels close to the background color.
+                    if (dr * dr + dg * dg + db * db < 3600) continue;
+                    reds.Add(c.R);
+                    greens.Add(c.G);
+                    blues.Add(c.B);
+                }
+            }
+
+            if (reds.Count < 4) return fallback;
+
+            Color candidate = Color.FromArgb(Median(reds), Median(greens), Median(blues));
+            int maxC = Math.Max(candidate.R, Math.Max(candidate.G, candidate.B));
+            int minC = Math.Min(candidate.R, Math.Min(candidate.G, candidate.B));
+            // Only override binary text when the sampled foreground is noticeably colored.
+            if (maxC - minC < 45) return fallback;
+
+            double fgLum = ToolbarSampling.RelativeLuminance(candidate);
+            double contrast = (Math.Max(bgLum, fgLum) + 0.05) / (Math.Min(bgLum, fgLum) + 0.05);
+            return contrast >= 3.0 ? candidate : fallback;
         }
 
         // ----- actions -----

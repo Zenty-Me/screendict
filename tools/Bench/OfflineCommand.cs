@@ -243,11 +243,20 @@ namespace ScreenDict.Bench
                     defaults.DailyNewLimit = 37;
                     defaults.UsAudio = false;
                     defaults.OutfoxSearchUserId = "user-1";
+                    defaults.TranslationProvider = "openai";
+                    defaults.OpenAiBaseUrl = "https://api.example.com/v1";
+                    defaults.OpenAiApiKey = "sk-test-123";
+                    defaults.OpenAiModel = "deepseek-chat";
+                    defaults.OpenAiTimeoutMs = 20000;
                     file.Save(defaults);
 
                     var loaded = new SettingsFile(path).Load();
                     if (loaded.DailyNewLimit != 37 || loaded.UsAudio || loaded.OutfoxSearchUserId != "user-1")
                         return "settings roundtrip failed";
+                    if (loaded.TranslationProvider != "openai" || loaded.OpenAiBaseUrl != "https://api.example.com/v1" ||
+                        loaded.OpenAiApiKey != "sk-test-123" || loaded.OpenAiModel != "deepseek-chat" ||
+                        loaded.OpenAiTimeoutMs != 20000)
+                        return "translation settings roundtrip failed";
 
                     File.WriteAllText(path, "{ broken", new UTF8Encoding(false));
                     var threw = false;

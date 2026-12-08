@@ -275,6 +275,45 @@ namespace ScreenDict.Bench
                     return "mixed geometry did not fall back to the full crop: " + regions[0].Bounds;
                 return null;
             });
+
+            Case(result, prefix + "/layout_heading_and_bullet_list_split", delegate
+            {
+                var layout = new OcrLayout("Features\n\u2022 First item\ncontinued line\n\u2022 Second item\n- Third item\n1. Fourth item", new[]
+                {
+                    Line("Features", 0, 0, 140, 22),
+                    Line("\u2022 First item", 0, 28, 220, 20),
+                    Line("continued line", 14, 52, 200, 20),
+                    Line("\u2022 Second item", 0, 78, 220, 20),
+                    Line("- Third item", 0, 104, 220, 20),
+                    Line("1. Fourth item", 0, 130, 220, 20)
+                });
+                var regions = ParagraphLayout.Group(layout, new Size(400, 300));
+                if (regions.Length != 5) return "regions=" + regions.Length;
+                if (regions[0].Text != "Features") return "r0='" + regions[0].Text + "'";
+                if (regions[1].Text != "\u2022 First item continued line") return "r1='" + regions[1].Text + "'";
+                if (regions[2].Text != "\u2022 Second item") return "r2='" + regions[2].Text + "'";
+                if (regions[3].Text != "- Third item") return "r3='" + regions[3].Text + "'";
+                if (regions[4].Text != "1. Fourth item") return "r4='" + regions[4].Text + "'";
+                return null;
+            });
+
+            Case(result, prefix + "/layout_heading_colon_and_height_split", delegate
+            {
+                var layout = new OcrLayout("Overview\nBody text\nNotes:\nNext line\n3.14 ratio", new[]
+                {
+                    Line("Overview", 0, 0, 180, 30),
+                    Line("Body text", 0, 36, 220, 20),
+                    Line("Notes:", 0, 62, 120, 20),
+                    Line("Next line", 0, 88, 220, 20),
+                    Line("3.14 ratio", 0, 114, 220, 20)
+                });
+                var regions = ParagraphLayout.Group(layout, new Size(400, 300));
+                if (regions.Length != 3) return "regions=" + regions.Length;
+                if (regions[0].Text != "Overview") return "r0='" + regions[0].Text + "'";
+                if (regions[1].Text != "Body text Notes:") return "r1='" + regions[1].Text + "'";
+                if (regions[2].Text != "Next line 3.14 ratio") return "r2='" + regions[2].Text + "'";
+                return null;
+            });
         }
 
         // ---- 3. capture routing ----------------------------------------------------------------
@@ -971,6 +1010,59 @@ namespace ScreenDict.Bench
                 if (fake.Calls.Count != 0) return "empty input reached the provider";
                 return null;
             });
+
+            Case(result, prefix + "/blocks_provider_cache_isolation", delegate
+            {
+                using (var temp = new TempWorkspace())
+                using (var queue = new BenchSerialQueue("bench-provider-iso"))
+                {
+                    var cache = new FileLookupCache(Path.Combine(temp.Create("iso"), "cache.json"), queue.TryPost);
+                    var pA = new ProfiledCapture("google", 4000, "G:");
+                    var pB = new ProfiledCapture("youdao", 4000, "Y:");
+
+                    var cA = new LookupCoordinator(new NoWordProvider(), pA, cache, 8);
+                    var rA = FixtureSuite.Sync(cA.TranslateBlocksAsync(new[] { "Hello" }, CancellationToken.None));
+                    if (rA.Error != ErrorCode.None || rA.Value[0] != "G:Hello") return "cA failed";
+
+                    var cB = new LookupCoordinator(new NoWordProvider(), pB, cache, 8);
+                    var rB = FixtureSuite.Sync(cB.TranslateBlocksAsync(new[] { "Hello" }, CancellationToken.None));
+                    if (rB.Error != ErrorCode.None || rB.Source == "cache" || rB.Value[0] != "Y:Hello")
+                        return "provider B hit provider A cache: src=" + rB.Source + " val=" + (rB.Value != null && rB.Value.Length > 0 ? rB.Value[0] : "");
+                }
+                return null;
+            });
+        }
+
+        private sealed class ProfiledCapture : ICaptureSentenceProvider, IProviderProfile
+        {
+            private readonly string _cacheId;
+            private readonly int _budgetMs;
+            private readonly string _prefix;
+
+            public ProfiledCapture(string cacheId, int budgetMs, string prefix)
+            {
+                _cacheId = cacheId;
+                _budgetMs = budgetMs;
+                _prefix = prefix;
+            }
+
+            public string CacheId { get { return _cacheId; } }
+            public int TotalBudgetMs { get { return _budgetMs; } }
+
+            public Task<LookupResult<string>> TranslateAsync(string text, CancellationToken ct)
+            {
+                return Task.FromResult(new LookupResult<string> { Error = ErrorCode.None, Value = _prefix + text, Source = _cacheId });
+            }
+
+            public Task<LookupResult<TextPair[]>> TranslateToChineseParagraphsAsync(string text, CancellationToken ct)
+            {
+                return Task.FromResult(new LookupResult<TextPair[]>
+                {
+                    Error = ErrorCode.None,
+                    Value = new[] { new TextPair { Text = text, Meaning = _prefix + text } },
+                    Source = _cacheId
+                });
+            }
         }
 
         // ---- helpers ----------------------------------------------------------------------------

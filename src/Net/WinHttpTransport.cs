@@ -41,6 +41,8 @@ namespace ScreenDict.Net
         public const int DefaultTotalTimeoutMs = 4000;
 
         private const int AccessTypeAutomaticProxy = 4;
+        private const int AccessTypeNamedProxy = 3;
+        private const int AccessTypeNoProxy = 1;
         private const int AccessTypeDefaultProxy = 0;
 
         private const int OptionDecompression = 118;
@@ -86,6 +88,9 @@ namespace ScreenDict.Net
 
         private readonly object _sessionLock = new object();
         private IntPtr _session;
+        private IntPtr _directSession;
+        private string _sessionProxyKey;
+        private readonly List<IntPtr> _retiredSessions = new List<IntPtr>();
         private bool _disposed;
 
         public Task<HttpResponseData> SendAsync(string method, string url, byte[] body, string contentType,
@@ -124,7 +129,7 @@ namespace ScreenDict.Net
 
             try
             {
-                IntPtr hSession = EnsureSession();
+                IntPtr hSession = EnsureSession(uri);
 
                 using (var internalCts = new CancellationTokenSource())
                 using (ct.Register(delegate { abort.UserCanceled = true; CancelQuietly(internalCts); }))
@@ -300,6 +305,40 @@ namespace ScreenDict.Net
             WinHttpSetOption(hRequest, OptionDecompression, ref flags, sizeof(int));
         }
 
+        private static bool TryReadManualSystemProxy(out string proxy, out string bypass)
+        {
+            proxy = null;
+            bypass = null;
+            WinHttpCurrentUserIeProxyConfig config = new WinHttpCurrentUserIeProxyConfig();
+            if (!WinHttpGetIEProxyConfigForCurrentUser(ref config)) return false;
+            try
+            {
+                if (config.Proxy == IntPtr.Zero) return false;
+                string rawProxy = Marshal.PtrToStringUni(config.Proxy);
+                if (string.IsNullOrWhiteSpace(rawProxy)) return false;
+                proxy = rawProxy.Trim();
+                string rawBypass = config.ProxyBypass != IntPtr.Zero ? Marshal.PtrToStringUni(config.ProxyBypass) : "";
+                bypass = EnsureLoopbackBypass(rawBypass);
+                return true;
+            }
+            finally
+            {
+                if (config.AutoConfigUrl != IntPtr.Zero) GlobalFree(config.AutoConfigUrl);
+                if (config.Proxy != IntPtr.Zero) GlobalFree(config.Proxy);
+                if (config.ProxyBypass != IntPtr.Zero) GlobalFree(config.ProxyBypass);
+            }
+        }
+
+        private static string EnsureLoopbackBypass(string rawBypass)
+        {
+            string b = (rawBypass ?? "").Trim();
+            if (b.Length == 0) return "localhost;127.0.0.1;<local>";
+            if (b.IndexOf("127.", StringComparison.OrdinalIgnoreCase) < 0) b += ";127.0.0.1";
+            if (b.IndexOf("localhost", StringComparison.OrdinalIgnoreCase) < 0) b += ";localhost";
+            if (b.IndexOf("<local>", StringComparison.OrdinalIgnoreCase) < 0) b += ";<local>";
+            return b;
+        }
+
         private static string BuildHeaders(string contentType, byte[] body, IDictionary<string, string> headers)
         {
             var sb = new StringBuilder();
@@ -375,20 +414,45 @@ namespace ScreenDict.Net
             return path;
         }
 
-        private IntPtr EnsureSession()
+        private IntPtr EnsureSession(Uri uri)
         {
+            if (uri != null && uri.IsLoopback)
+            {
+                lock (_sessionLock)
+                {
+                    if (_disposed) throw new ObjectDisposedException("WinHttpTransport");
+                    if (_directSession != IntPtr.Zero) return _directSession;
+                    _directSession = WinHttpOpen(BrowserUserAgent, AccessTypeNoProxy, null, null, 0);
+                    if (_directSession == IntPtr.Zero)
+                        throw new InvalidOperationException("WinHttpOpen failed: " + LastError());
+                    return _directSession;
+                }
+            }
+
+            string proxy;
+            string bypass;
+            bool hasManual = TryReadManualSystemProxy(out proxy, out bypass);
+            string key = hasManual ? ("named:" + proxy + "|" + bypass) : "auto";
+
             lock (_sessionLock)
             {
                 if (_disposed) throw new ObjectDisposedException("WinHttpTransport");
-                if (_session != IntPtr.Zero) return _session;
+                if (_session != IntPtr.Zero && string.Equals(_sessionProxyKey, key, StringComparison.Ordinal))
+                    return _session;
 
-                // Automatic proxy picks up WinINET/WinHTTP configuration; fall back on old systems.
-                _session = WinHttpOpen(BrowserUserAgent, AccessTypeAutomaticProxy, null, null, 0);
-                if (_session == IntPtr.Zero)
-                    _session = WinHttpOpen(BrowserUserAgent, AccessTypeDefaultProxy, null, null, 0);
-                if (_session == IntPtr.Zero)
+                IntPtr next = IntPtr.Zero;
+                if (hasManual)
+                    next = WinHttpOpen(BrowserUserAgent, AccessTypeNamedProxy, proxy, bypass, 0);
+                if (next == IntPtr.Zero)
+                    next = WinHttpOpen(BrowserUserAgent, AccessTypeAutomaticProxy, null, null, 0);
+                if (next == IntPtr.Zero)
+                    next = WinHttpOpen(BrowserUserAgent, AccessTypeDefaultProxy, null, null, 0);
+                if (next == IntPtr.Zero)
                     throw new InvalidOperationException("WinHttpOpen failed: " + LastError());
 
+                if (_session != IntPtr.Zero) _retiredSessions.Add(_session);
+                _session = next;
+                _sessionProxyKey = key;
                 return _session;
             }
         }
@@ -404,6 +468,14 @@ namespace ScreenDict.Net
                     WinHttpCloseHandle(_session);
                     _session = IntPtr.Zero;
                 }
+                if (_directSession != IntPtr.Zero)
+                {
+                    WinHttpCloseHandle(_directSession);
+                    _directSession = IntPtr.Zero;
+                }
+                for (int i = 0; i < _retiredSessions.Count; i++)
+                    WinHttpCloseHandle(_retiredSessions[i]);
+                _retiredSessions.Clear();
             }
         }
 
@@ -472,6 +544,23 @@ namespace ScreenDict.Net
 
         [DllImport("winhttp.dll", SetLastError = true)]
         private static extern bool WinHttpSetOption(IntPtr handle, int option, ref int buffer, int bufferLength);
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpGetIEProxyConfigForCurrentUser(
+            ref WinHttpCurrentUserIeProxyConfig proxyConfig);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalFree(IntPtr hMem);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WinHttpCurrentUserIeProxyConfig
+        {
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool AutoDetect;
+            public IntPtr AutoConfigUrl;
+            public IntPtr Proxy;
+            public IntPtr ProxyBypass;
+        }
 
         [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern bool WinHttpAddRequestHeaders(IntPtr request, string headers, int headersLength,

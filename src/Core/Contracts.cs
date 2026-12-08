@@ -11,7 +11,9 @@ namespace ScreenDict.Core
         None, Network, Timeout, Parse, NotFound, RateLimited,
         OcrEmpty, OcrUnavailable, AudioUnavailable, KeyPoisoned,
         // Appended last so the numeric values of the codes above stay stable.
-        HttpRejected
+        HttpRejected,
+        AuthFailed,
+        ConfigInvalid
     }
 
     public sealed class LookupResult<T>
@@ -176,6 +178,13 @@ namespace ScreenDict.Core
         // Persisted top-left physical screen coordinates of the quick launcher after dragging.
         public int? QuickLauncherX { get; set; }
         public int? QuickLauncherY { get; set; }
+
+        // Sentence/in-place translation source: "google" (default, Youdao fallback), "youdao", or "openai".
+        public string TranslationProvider { get; set; } = "google";
+        public string OpenAiBaseUrl { get; set; } = "";
+        public string OpenAiApiKey { get; set; } = "";
+        public string OpenAiModel { get; set; } = "";
+        public int OpenAiTimeoutMs { get; set; } = 15000;
     }
 
     public sealed class TimingRecord
@@ -226,6 +235,16 @@ namespace ScreenDict.Core
     {
         // TextPair.Text = paragraph src, TextPair.Meaning = paragraph tgt, outer slots preserved.
         Task<LookupResult<TextPair[]>> TranslateToChineseParagraphsAsync(string text, CancellationToken ct);
+    }
+
+    /// <summary>
+    /// Optional metadata implemented by sentence providers to isolate cache entries per engine
+    /// and override the default coordinator flight timeout when needed (e.g. LLM providers).
+    /// </summary>
+    public interface IProviderProfile
+    {
+        string CacheId { get; }
+        int TotalBudgetMs { get; }
     }
 
     public interface IStore

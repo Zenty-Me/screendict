@@ -123,6 +123,9 @@ namespace ScreenDict.Core
             gap = 0;
             overlap = 0;
 
+            if (StartsWithListMarker(current.Text) || EndsWithHeadingColon(previous.Text))
+                return false;
+
             Rectangle prev = previous.Bounds;
             Rectangle cur = current.Bounds;
 
@@ -135,6 +138,8 @@ namespace ScreenDict.Core
 
             double heightRatio = (double)cur.Height / prev.Height;
             if (heightRatio < MinHeightRatio || heightRatio > MaxHeightRatio) return false;
+            if (Math.Abs(prev.Height - cur.Height) >= 6 && (heightRatio <= 0.74 || heightRatio >= 1.35))
+                return false;
 
             double maxHeight = Math.Max(cur.Height, prev.Height);
             gap = cur.Top - prev.Bottom;
@@ -143,6 +148,94 @@ namespace ScreenDict.Core
             double prevCenterY = prev.Top + prev.Height / 2.0;
             double curCenterY = cur.Top + cur.Height / 2.0;
             return curCenterY > prevCenterY;
+        }
+
+        private static bool StartsWithListMarker(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string s = text.TrimStart();
+            if (s.Length == 0) return false;
+
+            char first = s[0];
+            if (IsBulletSymbol(first)) return true;
+
+            if ((first == '-' || first == '*' || first == '+' || first == '–' || first == '—') &&
+                s.Length >= 2 && char.IsWhiteSpace(s[1]))
+                return true;
+
+            // Checkbox markers: [ ] / [x] / [X]
+            if (first == '[' && s.Length >= 4 && s[2] == ']' &&
+                (s[1] == ' ' || s[1] == 'x' || s[1] == 'X') && char.IsWhiteSpace(s[3]))
+                return true;
+
+            // Bracketed numeric markers: (1), [1], （1）
+            if (first == '(' || first == '[' || first == '（')
+            {
+                char close = first == '(' ? ')' : (first == '[' ? ']' : '）');
+                int i = 1;
+                while (i < s.Length && i <= 3 && s[i] >= '0' && s[i] <= '9') i++;
+                if (i > 1 && i < s.Length && s[i] == close) return true;
+            }
+
+            // Numbered list markers: 1. / 1) / 1、 / 1） (avoid decimals like 3.14)
+            if (first >= '0' && first <= '9')
+            {
+                int i = 0;
+                while (i < s.Length && i < 3 && s[i] >= '0' && s[i] <= '9') i++;
+                if (i < s.Length)
+                {
+                    char sep = s[i];
+                    if (sep == '、' || sep == '）') return true;
+                    if ((sep == '.' || sep == ')') && i + 1 < s.Length &&
+                        (char.IsWhiteSpace(s[i + 1]) || s[i + 1] > 0x7F))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsBulletSymbol(char c)
+        {
+            if (c >= '①' && c <= '⑳') return true; // ①-⑳
+            switch (c)
+            {
+                case '•': // •
+                case '·': // ·
+                case '▪': // ▪
+                case '▫': // ▫
+                case '◦': // ◦
+                case '●': // ●
+                case '○': // ○
+                case '‣': // ‣
+                case '⁃': // ⁃
+                case '■': // ■
+                case '□': // □
+                case '▸': // ▸
+                case '▹': // ▹
+                case '►': // ►
+                case '➢': // ➢
+                case '➤': // ➤
+                case '✓': // ✓
+                case '✔': // ✔
+                case '✕': // ✕
+                case '✗': // ✗
+                case '▍': // ▍
+                case '▎': // ▎
+                case '▏': // ▏
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool EndsWithHeadingColon(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string s = text.Trim();
+            if (s.Length == 0 || s.Length > 80) return false;
+            char last = s[s.Length - 1];
+            return last == ':' || last == '：';
         }
 
         private static OcrTextRegion BuildRegion(List<OcrTextRegion> members, Size cropSize)

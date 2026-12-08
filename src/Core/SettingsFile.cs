@@ -71,7 +71,12 @@ namespace ScreenDict.Core
                     // Missing or null means the startup entry was never requested.
                     RunAtStartup = JsonValues.GetBool(root, "runAtStartup", false),
                     QuickLauncherX = JsonValues.GetNullableInt(root, "quickLauncherX"),
-                    QuickLauncherY = JsonValues.GetNullableInt(root, "quickLauncherY")
+                    QuickLauncherY = JsonValues.GetNullableInt(root, "quickLauncherY"),
+                    TranslationProvider = NormalizeProvider(JsonValues.GetString(root, "translationProvider")),
+                    OpenAiBaseUrl = JsonValues.GetString(root, "openAiBaseUrl"),
+                    OpenAiApiKey = JsonValues.GetString(root, "openAiApiKey"),
+                    OpenAiModel = JsonValues.GetString(root, "openAiModel"),
+                    OpenAiTimeoutMs = JsonValues.GetInt(root, "openAiTimeoutMs", 15000)
                 };
 
                 if (!settings.QuickLauncherX.HasValue || !settings.QuickLauncherY.HasValue)
@@ -84,6 +89,8 @@ namespace ScreenDict.Core
                     throw new InvalidDataException("settings.json has a negative dailyNewLimit.");
                 if (settings.DailyReviewLimit < 0)
                     throw new InvalidDataException("settings.json has a negative dailyReviewLimit.");
+                if (settings.OpenAiTimeoutMs < 0)
+                    throw new InvalidDataException("settings.json has a negative openAiTimeoutMs.");
 
                 return settings;
             }
@@ -106,7 +113,12 @@ namespace ScreenDict.Core
                 { "usAudio", settings.UsAudio },
                 { "allowStaleCache", settings.AllowStaleCache },
                 { "outfoxSearchUserId", settings.OutfoxSearchUserId ?? "" },
-                { "runAtStartup", settings.RunAtStartup }
+                { "runAtStartup", settings.RunAtStartup },
+                { "translationProvider", NormalizeProvider(settings.TranslationProvider) },
+                { "openAiBaseUrl", settings.OpenAiBaseUrl ?? "" },
+                { "openAiApiKey", settings.OpenAiApiKey ?? "" },
+                { "openAiModel", settings.OpenAiModel ?? "" },
+                { "openAiTimeoutMs", settings.OpenAiTimeoutMs > 0 ? settings.OpenAiTimeoutMs : 15000 }
             };
 
             if (settings.QuickLauncherX.HasValue && settings.QuickLauncherY.HasValue)
@@ -119,6 +131,14 @@ namespace ScreenDict.Core
             {
                 AtomicTextFile.Write(FilePath, _json.Serialize(root));
             }
+        }
+
+        public static string NormalizeProvider(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "google";
+            string s = value.Trim().ToLowerInvariant();
+            if (s == "youdao" || s == "openai" || s == "google") return s;
+            return "google";
         }
     }
 }

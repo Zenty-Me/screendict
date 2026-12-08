@@ -526,6 +526,85 @@ namespace ScreenDict.Bench
                         listener.Stop();
                     }
                 });
+
+                Case(result, prefix + "/google_gtx_paragraphs", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        string payload = "[[[\"\\u4f60\\u597d\\n\",\"Hello\\n\",null,null,10],[\"\\u4e16\\u754c\",\"World\",null,null,10]],null,\"en\"]";
+                        FixtureServer.RespondJson(ctx, payload);
+                    };
+                    var provider = new GoogleTranslateProvider(transport, server.BaseUrl);
+                    var r = Sync(provider.TranslateToChineseParagraphsAsync("Hello\nWorld", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error=" + r.Error;
+                    if (r.Source != "google") return "source=" + r.Source;
+                    if (r.Value == null || r.Value.Length != 2) return "len=" + (r.Value == null ? "null" : r.Value.Length.ToString());
+                    if (r.Value[0].Text != "Hello" || r.Value[0].Meaning != "\u4f60\u597d") return "p0 wrong";
+                    if (r.Value[1].Text != "World" || r.Value[1].Meaning != "\u4e16\u754c") return "p1 wrong";
+                    return null;
+                });
+
+                Case(result, prefix + "/fallback_google_to_youdao", delegate
+                {
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        if (ctx.Request.Url.AbsolutePath.StartsWith("/translate_a/", StringComparison.Ordinal))
+                        {
+                            FixtureServer.Respond(ctx, 429, "text/plain", Encoding.UTF8.GetBytes("rate limited"));
+                            return;
+                        }
+                        if (ctx.Request.Url.AbsolutePath == "/webtranslate/key")
+                        {
+                            FixtureServer.RespondJson(ctx, FixturePayloads.KeyPayload(AesKeyText, AesIvText));
+                            return;
+                        }
+                        var input = FormInput(FixtureServer.ReadBody(ctx));
+                        var json = FixturePayloads.TranslationSlotsJson(new[] { Pair(input, "\u515c\u5e95:" + input) });
+                        FixtureServer.Respond(ctx, 200, "text/html",
+                            FixturePayloads.EncryptTranslation(json, AesKeyText, AesIvText));
+                    };
+                    var google = new GoogleTranslateProvider(transport, server.BaseUrl);
+                    var youdao = new YoudaoSentenceProvider(transport, null, null, server.BaseUrl);
+                    var fallback = new FallbackSentenceProvider(google, youdao);
+                    var r = Sync(fallback.TranslateAsync("Hello", CancellationToken.None));
+                    if (r.Error != ErrorCode.None) return "error=" + r.Error;
+                    if (r.Source != "webtranslate") return "source=" + r.Source;
+                    if (r.Value != "\u515c\u5e95:Hello") return "value=" + r.Value;
+                    return null;
+                });
+
+                Case(result, prefix + "/openai_batch_and_auth", delegate
+                {
+                    string seenAuth = null;
+                    server.Handler = delegate(System.Net.HttpListenerContext ctx)
+                    {
+                        seenAuth = ctx.Request.Headers["Authorization"];
+                        if (seenAuth == "Bearer bad-key")
+                        {
+                            FixtureServer.Respond(ctx, 401, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"unauthorized\"}"));
+                            return;
+                        }
+                        string resp = "{\"choices\":[{\"message\":{\"content\":\"```json\\n[\\\"\\u7b2c\\u4e00\\u6761\\\", \\\"\\u7b2c\\u4e8c\\u6761\\\"]\\n```\"}}]}";
+                        FixtureServer.RespondJson(ctx, resp);
+                    };
+
+                    var unconfigured = new OpenAiSentenceProvider(transport, "", "", "");
+                    var cfgErr = Sync(unconfigured.TranslateAsync("Hi", CancellationToken.None));
+                    if (cfgErr.Error != ErrorCode.ConfigInvalid) return "unconfigured=" + cfgErr.Error;
+
+                    var badAuth = new OpenAiSentenceProvider(transport, server.BaseUrl + "/v1", "bad-key", "gpt-test");
+                    var authErr = Sync(badAuth.TranslateAsync("Hi", CancellationToken.None));
+                    if (authErr.Error != ErrorCode.AuthFailed) return "authErr=" + authErr.Error;
+
+                    var ok = new OpenAiSentenceProvider(transport, server.BaseUrl + "/v1", "sk-secret", "gpt-test", 12000);
+                    var batch = Sync(ok.TranslateToChineseParagraphsAsync("First\nSecond", CancellationToken.None));
+                    if (batch.Error != ErrorCode.None) return "batch=" + batch.Error;
+                    if (seenAuth != "Bearer sk-secret") return "auth header missing";
+                    if (batch.Value == null || batch.Value.Length != 2) return "batch len wrong";
+                    if (batch.Value[0].Text != "First" || batch.Value[0].Meaning != "\u7b2c\u4e00\u6761") return "b0 wrong";
+                    if (batch.Value[1].Text != "Second" || batch.Value[1].Meaning != "\u7b2c\u4e8c\u6761") return "b1 wrong";
+                    return null;
+                });
             }
         }
 

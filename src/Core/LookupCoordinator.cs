@@ -71,11 +71,12 @@ namespace ScreenDict.Core
         public Task<LookupResult<string>> TranslateSentenceAsync(string rawText, CancellationToken ct, bool useCache = true)
         {
             var text = rawText ?? "";
-            var key = TextRules.MakeCacheKey(true, TextRules.NormalizeSentenceKey(text));
+            var key = SentenceCachePrefix() + TextRules.MakeCacheKey(true, TextRules.NormalizeSentenceKey(text));
 
             return LookupAsync<string>(
                 key, useCache, ct,
-                token => _sentenceProvider.TranslateAsync(text, token));
+                token => _sentenceProvider.TranslateAsync(text, token),
+                SentenceBudgetMs());
         }
 
         /// <summary>
@@ -98,8 +99,22 @@ namespace ScreenDict.Core
             var blocks = NormalizeBlocks(blockTexts);
             if (blocks == null) return Failure<string[]>(ErrorCode.Parse, 0, 0);
 
-            var key = "B:zh-CHS:v1:" + string.Join("\n", blocks);
+            var key = SentenceCachePrefix() + "B:zh-CHS:v1:" + string.Join("\n", blocks);
             return await TranslateBlocksCoreAsync(key, capture, blocks, ct, useCache).ConfigureAwait(false);
+        }
+
+        private string SentenceCachePrefix()
+        {
+            var profile = _sentenceProvider as IProviderProfile;
+            if (profile == null || string.IsNullOrEmpty(profile.CacheId)) return "";
+            return profile.CacheId + ":";
+        }
+
+        private int SentenceBudgetMs()
+        {
+            var profile = _sentenceProvider as IProviderProfile;
+            if (profile != null && profile.TotalBudgetMs > TotalBudgetMs) return profile.TotalBudgetMs;
+            return TotalBudgetMs;
         }
 
         private async Task<LookupResult<string[]>> TranslateBlocksCoreAsync(
@@ -107,7 +122,8 @@ namespace ScreenDict.Core
         {
             var shared = await LookupAsync<string>(
                 key, useCache, ct,
-                token => TranslateBlocksFetchAsync(capture, blocks, token)).ConfigureAwait(false);
+                token => TranslateBlocksFetchAsync(capture, blocks, token),
+                SentenceBudgetMs()).ConfigureAwait(false);
 
             var result = new LookupResult<string[]>
             {
@@ -258,6 +274,8 @@ namespace ScreenDict.Core
                 case ErrorCode.RateLimited:
                 case ErrorCode.KeyPoisoned:
                 case ErrorCode.HttpRejected:
+                case ErrorCode.AuthFailed:
+                case ErrorCode.ConfigInvalid:
                     return true;
                 default:
                     return false;
@@ -350,7 +368,8 @@ namespace ScreenDict.Core
             string key,
             bool useCache,
             CancellationToken ct,
-            Func<CancellationToken, Task<LookupResult<T>>> start) where T : class
+            Func<CancellationToken, Task<LookupResult<T>>> start,
+            int budgetMs = TotalBudgetMs) where T : class
         {
             ct.ThrowIfCancellationRequested();
 
@@ -392,7 +411,7 @@ namespace ScreenDict.Core
 
                         flight = new Flight<T> { Key = key, Cts = new CancellationTokenSource(), Subscribers = 1 };
                         _current = flight;
-                        flight.Pending = ExecuteAsync(flight, start);
+                        flight.Pending = ExecuteAsync(flight, start, budgetMs);
                     }
                 }
 
@@ -472,19 +491,21 @@ namespace ScreenDict.Core
 
         private async Task<LookupResult<T>> ExecuteAsync<T>(
             Flight<T> flight,
-            Func<CancellationToken, Task<LookupResult<T>>> start) where T : class
+            Func<CancellationToken, Task<LookupResult<T>>> start,
+            int budgetMs) where T : class
         {
+            var totalBudgetMs = budgetMs > 0 ? budgetMs : TotalBudgetMs;
             var stopwatch = Stopwatch.StartNew();
             var netMs = 0.0;
             var decodeMs = 0.0;
             var deadlineTimestamp = Stopwatch.GetTimestamp() +
-                (long)(TotalBudgetMs * (Stopwatch.Frequency / 1000.0));
+                (long)(totalBudgetMs * (Stopwatch.Frequency / 1000.0));
 
             try
             {
                 for (var attempt = 0; attempt < 2; attempt++)
                 {
-                    var remaining = TotalBudgetMs - (int)stopwatch.ElapsedMilliseconds;
+                    var remaining = totalBudgetMs - (int)stopwatch.ElapsedMilliseconds;
                     if (remaining <= 0) return Failure<T>(ErrorCode.Timeout, netMs, decodeMs);
 
                     var result = await RunAttemptAsync(flight, start, remaining, deadlineTimestamp).ConfigureAwait(false);
@@ -496,12 +517,12 @@ namespace ScreenDict.Core
                     if (attempt == 0)
                     {
                         var retryable = result.Error == ErrorCode.Network || result.Error == ErrorCode.RateLimited;
-                        var left = TotalBudgetMs - (int)stopwatch.ElapsedMilliseconds;
+                        var left = totalBudgetMs - (int)stopwatch.ElapsedMilliseconds;
                         if (retryable && left > RetryMinRemainingMs)
                         {
                             await Task.Delay(RetryBackoffMs, flight.Cts.Token).ConfigureAwait(false);
 
-                            if (TotalBudgetMs - (int)stopwatch.ElapsedMilliseconds <= 0)
+                            if (totalBudgetMs - (int)stopwatch.ElapsedMilliseconds <= 0)
                                 return Failure<T>(ErrorCode.Timeout, netMs, decodeMs);
                             continue;
                         }

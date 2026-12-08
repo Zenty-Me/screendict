@@ -615,6 +615,10 @@ namespace ScreenDict.UI.Popup
                     return "翻译服务密钥异常，请稍后重试";
                 case ErrorCode.HttpRejected:
                     return "翻译服务拒绝了请求";
+                case ErrorCode.AuthFailed:
+                    return "API 密钥无效或无权限，请检查翻译设置";
+                case ErrorCode.ConfigInvalid:
+                    return "自定义翻译源配置不完整，请填写接口地址和模型";
                 default:
                     return "服务暂时不可用，请重试";
             }

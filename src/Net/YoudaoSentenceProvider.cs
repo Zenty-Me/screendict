@@ -15,7 +15,7 @@ namespace ScreenDict.Net
     /// fanyi.youdao.com/webtranslate client: signed key exchange, AES-128-CBC payloads,
     /// and a single cache-refresh retry when the cached key stops working.
     /// </summary>
-    public sealed class YoudaoSentenceProvider : ICaptureSentenceProvider
+    public sealed class YoudaoSentenceProvider : ICaptureSentenceProvider, IProviderProfile
     {
         private const string ClientName = "fanyideskweb";
         private const string ProductName = "webfanyi";
@@ -52,6 +52,9 @@ namespace ScreenDict.Net
             _connectTimeoutMs = connectTimeoutMs > 0 ? connectTimeoutMs : WinHttpTransport.DefaultConnectTimeoutMs;
             _totalTimeoutMs = totalTimeoutMs > 0 ? totalTimeoutMs : WinHttpTransport.DefaultTotalTimeoutMs;
         }
+
+        public string CacheId { get { return "youdao"; } }
+        public int TotalBudgetMs { get { return _totalTimeoutMs; } }
 
         /// <summary>Auto-detect source and translate to the account default target.</summary>
         public async Task<LookupResult<string>> TranslateAsync(string text, CancellationToken ct)
