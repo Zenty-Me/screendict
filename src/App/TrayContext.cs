@@ -103,6 +103,7 @@ namespace ScreenDict.App
         private int _lookupGen;
 
         private FileLookupCache _lookupCache;
+        private CancellationTokenSource _audioPrefetchCts;
         private Icon _extractedIcon;
         // Generation whose loading placeholder is on screen; -1 when none is.
         private int _loadingGeneration = -1;
@@ -254,6 +255,10 @@ namespace ScreenDict.App
             {
                 try { EnsureOcr(); }
                 catch (Exception) { }
+                try { EnsureLookupCache().Preload(); }
+                catch (Exception) { }
+                try { WarmUpTransport(); }
+                catch (Exception) { }
             });
         }
 
@@ -300,6 +305,7 @@ namespace ScreenDict.App
             catch (Exception) { }
             try { if (_audioCts != null) _audioCts.Cancel(); }
             catch (Exception) { }
+            CancelAudioPrefetch();
             try { if (_updateCts != null) _updateCts.Cancel(); }
             catch (Exception) { }
             try { if (_mci != null) _mci.Dispose(); }
@@ -1274,8 +1280,12 @@ namespace ScreenDict.App
             QuickLauncherForm launcher = EnsureQuickLauncher();
             LookupCardRenderer card = launcher.Card;
             card.Reset(generation);
-            card.SetLoading("正在查询…");
-            launcher.RefreshCard(generation, false);
+            bool instantHit = _coordinator != null && _coordinator.IsCached(query, forceSentence);
+            if (!instantHit)
+            {
+                card.SetLoading("正在查询…");
+                launcher.RefreshCard(generation, false);
+            }
 
             var cts = new CancellationTokenSource();
             _activeCts = cts;
@@ -1366,7 +1376,7 @@ namespace ScreenDict.App
             }
 
             ScreenFrame frame;
-            try { frame = VirtualScreenCapture.CaptureVirtualScreen(); }
+            try { frame = VirtualScreenCapture.CaptureScreenAtPoint(Cursor.Position); }
             catch (Exception ex)
             {
                 CancelSupersededLookups(true);
@@ -2035,6 +2045,7 @@ namespace ScreenDict.App
                 else
                 {
                     popup.ShowWord(entry, rawText ?? "", anchor, IsWordSaved(entry), record.Source, sourceWindow);
+                    if (popup.Visible && entry != null) PrefetchAudio(entry.Word);
                 }
 
                 // The popup drops the result when the user moved to another window meanwhile.
@@ -2066,6 +2077,7 @@ namespace ScreenDict.App
             else
             {
                 card.SetWord(entry, rawText ?? "", IsWordSaved(entry), source ?? "", false);
+                if (entry != null) PrefetchAudio(entry.Word);
             }
             launcher.RefreshCard(generation, true);
         }
@@ -2377,6 +2389,46 @@ namespace ScreenDict.App
             if (cts == null) return;
             try { cts.Cancel(); }
             catch (Exception) { }
+        }
+
+        private void PrefetchAudio(string word)
+        {
+            if (_shuttingDown || string.IsNullOrEmpty(word)) return;
+            CancelAudioPrefetch();
+            var cts = new CancellationTokenSource();
+            _audioPrefetchCts = cts;
+            YoudaoAudioProvider provider = EnsureAudioProvider();
+            bool us = _settings.UsAudio;
+            CancellationToken ct = cts.Token;
+            Task.Run(async delegate
+            {
+                try { await provider.FetchAsync(word, us, ct).ConfigureAwait(false); }
+                catch (Exception) { }
+            });
+        }
+
+        private void CancelAudioPrefetch()
+        {
+            CancellationTokenSource cts = _audioPrefetchCts;
+            _audioPrefetchCts = null;
+            if (cts == null) return;
+            try { cts.Cancel(); }
+            catch (Exception) { }
+        }
+
+        private void WarmUpTransport()
+        {
+            if (_shuttingDown) return;
+            IHttpTransport transport = EnsureTransport();
+            using (var cts = new CancellationTokenSource(2000))
+            {
+                try
+                {
+                    transport.SendAsync("HEAD", "https://dict.youdao.com/", null, null, null, 1500, 2000, cts.Token)
+                        .GetAwaiter().GetResult();
+                }
+                catch (Exception) { }
+            }
         }
 
         private void OnMciNotify(int status, int deviceId)
@@ -2717,6 +2769,7 @@ namespace ScreenDict.App
                     }
                     created.InputInvalidated += OnQuickInputInvalidated;
                     created.LookupRequested += OnQuickLookupRequested;
+                    created.IsCachedQuery = delegate(string q) { return _coordinator != null && _coordinator.IsCached(q, false); };
                     created.Cancelled += OnQuickCancelled;
                     created.LocationCommitted += OnQuickLocationCommitted;
                     created.SaveRequested += delegate { OnCardSaveRequested(ResultHost.QuickLauncher); };

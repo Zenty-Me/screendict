@@ -31,6 +31,9 @@ namespace ScreenDict.Core
             new Dictionary<string, Node>(StringComparer.Ordinal);
 
         private bool _loaded;
+        private bool _dirty;
+        private int _pendingWrites;
+        private int _saveScheduled;
 
         public FileLookupCache(string filePath, Func<Action, bool> tryPost)
         {
@@ -42,6 +45,22 @@ namespace ScreenDict.Core
 
         public string FilePath { get { return _filePath; } }
 
+        /// <summary>Warms the in-memory cache on the writer thread so later reads return in 0ms.</summary>
+        public void Preload()
+        {
+            lock (_gate)
+            {
+                if (_loaded) return;
+            }
+            Post(delegate
+            {
+                lock (_gate)
+                {
+                    EnsureLoaded();
+                }
+            });
+        }
+
         public void Remember<T>(string key, T value, DateTime storedUtc) where T : class
         {
             if (string.IsNullOrEmpty(key) || value == null) return;
@@ -50,20 +69,64 @@ namespace ScreenDict.Core
             if (text != null && text.Length == 0) return;
 
             var stored = ToUtc(storedUtc);
-            Post(delegate
+            lock (_gate) { _pendingWrites++; }
+            if (!TryPostRaw(delegate
             {
                 lock (_gate)
                 {
-                    EnsureLoaded();
-                    _entries[key] = new Node { StoredUtc = stored, Value = value };
+                    try
+                    {
+                        EnsureLoaded();
+                        _entries[key] = new Node { StoredUtc = stored, Value = value };
+                        _dirty = true;
+                    }
+                    finally
+                    {
+                        _pendingWrites--;
+                    }
+                }
+                ScheduleCoalescedSave();
+            }))
+            {
+                lock (_gate) { _pendingWrites--; }
+            }
+        }
+
+        private void ScheduleCoalescedSave()
+        {
+            if (Interlocked.CompareExchange(ref _saveScheduled, 1, 0) != 0) return;
+            if (!TryPostRaw(delegate
+            {
+                lock (_gate)
+                {
+                    Interlocked.Exchange(ref _saveScheduled, 0);
+                    if (!_dirty) return;
+                    _dirty = false;
                     SaveLocked();
                 }
-            });
+            }))
+            {
+                Interlocked.Exchange(ref _saveScheduled, 0);
+            }
+        }
+
+        private bool TryPostRaw(Action action)
+        {
+            try { return _tryPost(action); }
+            catch (Exception) { return false; }
         }
 
         public Task<T> ReadAsync<T>(string key, DateTime utcNow, CancellationToken ct) where T : class
         {
             if (ct.IsCancellationRequested) return Canceled<T>();
+
+            lock (_gate)
+            {
+                if (_loaded && _pendingWrites == 0)
+                {
+                    return Task.FromResult(ReadLocked<T>(key, utcNow));
+                }
+            }
 
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
             CancellationTokenRegistration registration = default(CancellationTokenRegistration);

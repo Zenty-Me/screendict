@@ -13,9 +13,9 @@ namespace ScreenDict.UI.Popup
     /// </summary>
     internal static class WpfMotion
     {
-        private const double EnterMilliseconds = 150d;
-        private const double TintMilliseconds = 150d;
-        private const double ScrollMilliseconds = 150d;
+        private const double EnterMilliseconds = 90d;
+        private const double TintMilliseconds = 90d;
+        private const double ScrollMilliseconds = 100d;
         private const double SpinSeconds = 0.9d;
         private const double EnterOffsetPx = 4d;
 

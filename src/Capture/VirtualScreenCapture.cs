@@ -225,10 +225,35 @@ namespace ScreenDict.Capture
             return GetSystemMetrics(SM_CMONITORS);
         }
 
+        /// <summary>Physical bounds of the monitor containing the given physical point.</summary>
+        public static Rectangle GetMonitorBoundsAtPoint(Point physicalPoint)
+        {
+            IntPtr monitor = MonitorFromPoint(new POINT(physicalPoint.X, physicalPoint.Y), MONITOR_DEFAULTTONEAREST);
+            if (monitor == IntPtr.Zero) return GetVirtualScreenBounds();
+
+            MONITORINFO info = new MONITORINFO();
+            info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfo(monitor, ref info)) return GetVirtualScreenBounds();
+
+            RECT r = info.rcMonitor;
+            Rectangle bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+            return bounds.Width > 0 && bounds.Height > 0 ? bounds : GetVirtualScreenBounds();
+        }
+
+        /// <summary>Single BitBlt of the monitor containing <paramref name="physicalPoint"/>.</summary>
+        public static ScreenFrame CaptureScreenAtPoint(Point physicalPoint)
+        {
+            return CaptureRegion(GetMonitorBoundsAtPoint(physicalPoint));
+        }
+
         /// <summary>Single BitBlt of the whole virtual desktop into a top-down 32bpp DIB, frozen into one bitmap.</summary>
         public static ScreenFrame CaptureVirtualScreen()
         {
-            Rectangle bounds = GetVirtualScreenBounds();
+            return CaptureRegion(GetVirtualScreenBounds());
+        }
+
+        private static ScreenFrame CaptureRegion(Rectangle bounds)
+        {
             Stopwatch sw = Stopwatch.StartNew();
 
             IntPtr screenDc = IntPtr.Zero;
@@ -316,19 +341,31 @@ namespace ScreenDict.Capture
                     ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
                 try
                 {
-                    byte[] row = new byte[rowBytes];
                     if (frame.DibBits != IntPtr.Zero && frame.DibStride >= rowBytes)
                     {
                         IntPtr src = IntPtr.Add(frame.DibBits, local.Y * frame.DibStride + local.X * 4);
-                        for (int y = 0; y < local.Height; y++)
+                        if (frame.DibStride == rowBytes && dst.Stride == rowBytes)
                         {
-                            Marshal.Copy(IntPtr.Add(src, y * frame.DibStride), row, 0, rowBytes);
-                            for (int i = 3; i < rowBytes; i += 4) row[i] = 0xFF; // pixel | 0xFF000000
-                            Marshal.Copy(row, 0, IntPtr.Add(dst.Scan0, y * dst.Stride), rowBytes);
+                            int total = local.Width * local.Height;
+                            int[] pixels = new int[total];
+                            Marshal.Copy(src, pixels, 0, total);
+                            for (int i = 0; i < pixels.Length; i++) pixels[i] |= unchecked((int)0xFF000000);
+                            Marshal.Copy(pixels, 0, dst.Scan0, total);
+                        }
+                        else
+                        {
+                            int[] row = new int[local.Width];
+                            for (int y = 0; y < local.Height; y++)
+                            {
+                                Marshal.Copy(IntPtr.Add(src, y * frame.DibStride), row, 0, local.Width);
+                                for (int i = 0; i < row.Length; i++) row[i] |= unchecked((int)0xFF000000);
+                                Marshal.Copy(row, 0, IntPtr.Add(dst.Scan0, y * dst.Stride), local.Width);
+                            }
                         }
                     }
                     else
                     {
+                        byte[] row = new byte[rowBytes];
                         // Compat fallback for frames without DIB bits: GDI+ copy, then force alpha opaque.
                         using (Bitmap copy = frame.Bitmap.Clone(local, PixelFormat.Format32bppArgb))
                         {
@@ -381,45 +418,39 @@ namespace ScreenDict.Capture
         {
             Rectangle virtualBounds = GetVirtualScreenBounds();
             uint ownPid = (uint)Process.GetCurrentProcess().Id;
-            List<IntPtr> handles = new List<IntPtr>();
+            Rectangle matched = Rectangle.Empty;
 
             EnumWindowsProc callback = delegate(IntPtr hWnd, IntPtr lParam)
             {
-                handles.Add(hWnd);
-                return true;
-            };
-            EnumWindows(callback, IntPtr.Zero);
-
-            foreach (IntPtr hWnd in handles)
-            {
-                if (hWnd == excludeWindowHandle) continue;
-                if (!IsWindowVisible(hWnd)) continue;
-                if (IsIconic(hWnd)) continue;
+                if (hWnd == excludeWindowHandle) return true;
+                if (!IsWindowVisible(hWnd)) return true;
+                if (IsIconic(hWnd)) return true;
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                if (pid == ownPid) continue;
+                if (pid == ownPid) return true;
 
                 int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
-                if ((exStyle & WS_EX_TOOLWINDOW) != 0) continue;
+                if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
 
                 int cloaked;
                 if (DwmGetWindowAttributeInt(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0)
                 {
-                    continue;
+                    return true;
                 }
 
                 Rectangle rect;
-                if (!TryGetVisibleWindowRect(hWnd, out rect)) continue;
-                if (rect.Width <= 0 || rect.Height <= 0) continue;
-                if (!rect.Contains(physicalPoint)) continue;
+                if (!TryGetVisibleWindowRect(hWnd, out rect)) return true;
+                if (rect.Width <= 0 || rect.Height <= 0) return true;
+                if (!rect.Contains(physicalPoint)) return true;
 
                 Rectangle clipped = Rectangle.Intersect(rect, virtualBounds);
-                if (clipped.Width <= 0 || clipped.Height <= 0) continue;
-                return clipped;
-            }
-
-            return Rectangle.Empty;
+                if (clipped.Width <= 0 || clipped.Height <= 0) return true;
+                matched = clipped;
+                return false;
+            };
+            EnumWindows(callback, IntPtr.Zero);
+            return matched;
         }
 
         private static bool TryGetVisibleWindowRect(IntPtr hWnd, out Rectangle rect)

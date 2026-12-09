@@ -91,6 +91,10 @@ namespace ScreenDict.UI.Selection
         private Font _hintFont;
         private int _pillDpi;
         private IntPtr _hintMonitor;
+        private IntPtr _cachedMonitorHandle;
+        private MonitorMetrics _cachedMonitor;
+        private Rectangle _lastCapsuleBounds;
+        private Rectangle _lastHintBounds;
 
         private readonly Timer _clickTimer;
 
@@ -173,6 +177,9 @@ namespace ScreenDict.UI.Selection
             _swallowNextButtonUp = false;
             _escapeDown = false;
             _active = true;
+            _cachedMonitorHandle = IntPtr.Zero;
+            _lastCapsuleBounds = Rectangle.Empty;
+            _lastHintBounds = Rectangle.Empty;
             _hintMonitor = MonitorFromCursor();
 
             Bounds = virtualBounds;
@@ -252,13 +259,14 @@ namespace ScreenDict.UI.Selection
             Rectangle client = ClientRectangle;
             int width = Math.Min(frame.Width, client.Width);
             int height = Math.Min(frame.Height, client.Height);
-            if (width > 0 && height > 0)
+            Rectangle clip = Rectangle.Intersect(e.ClipRectangle, new Rectangle(0, 0, width, height));
+            if (clip.Width > 0 && clip.Height > 0)
             {
                 // 1:1 physical pixels; DrawImageUnscaled would rescale on 168 DPI monitors.
-                g.DrawImage(frame, new Rectangle(0, 0, width, height), 0, 0, width, height, GraphicsUnit.Pixel);
+                g.DrawImage(frame, clip, clip.X, clip.Y, clip.Width, clip.Height, GraphicsUnit.Pixel);
             }
 
-            g.FillRectangle(_dimBrush, client);
+            g.FillRectangle(_dimBrush, e.ClipRectangle);
 
             if (!_active) return;
 
@@ -275,8 +283,8 @@ namespace ScreenDict.UI.Selection
             Rectangle local = LocalSelection();
             if (local.Width <= 0 || local.Height <= 0) return;
 
-            // Re-blit the selected pixels so the inside keeps its original brightness.
-            Rectangle visible = Rectangle.Intersect(local, new Rectangle(0, 0, width, height));
+            // Re-blit only the invalidated part of the selected pixels so the inside keeps its original brightness.
+            Rectangle visible = Rectangle.Intersect(local, clip);
             if (visible.Width > 0 && visible.Height > 0)
             {
                 g.DrawImage(frame, visible, visible.X, visible.Y, visible.Width, visible.Height, GraphicsUnit.Pixel);
@@ -376,7 +384,16 @@ namespace ScreenDict.UI.Selection
             _dragCurrent = point;
             _dragging = true;
             Capture = true;
-            Invalidate();
+            if (!_lastHintBounds.IsEmpty)
+            {
+                Rectangle hint = _lastHintBounds;
+                _lastHintBounds = Rectangle.Empty;
+                Invalidate(hint);
+            }
+            else
+            {
+                Invalidate();
+            }
         }
 
         private void UpdateDrag()
@@ -385,8 +402,23 @@ namespace ScreenDict.UI.Selection
             if (!GetCursorPosition(out point)) return;
             if (point == _dragCurrent) return;
 
+            Rectangle prevLocal = LocalSelection();
             _dragCurrent = point;
-            Invalidate();
+            Rectangle nextLocal = LocalSelection();
+
+            Rectangle dirty = SelectionVisualBounds(prevLocal);
+            dirty = Rectangle.Union(dirty, SelectionVisualBounds(nextLocal));
+            if (!_lastCapsuleBounds.IsEmpty) dirty = Rectangle.Union(dirty, _lastCapsuleBounds);
+            dirty = Rectangle.Intersect(dirty, ClientRectangle);
+            if (dirty.Width > 0 && dirty.Height > 0) Invalidate(dirty);
+        }
+
+        private static Rectangle SelectionVisualBounds(Rectangle local)
+        {
+            // Covers the selection border plus any adjacent dimension capsule above or below.
+            int pad = 24;
+            int capW = Math.Max(local.Width + pad * 2, 320);
+            return new Rectangle(local.X - pad, local.Y - 64, capW, local.Height + 128);
         }
 
         private void EndDrag()
@@ -602,8 +634,9 @@ namespace ScreenDict.UI.Selection
             int y = local.Y - size.Height - gap;
             if (y < limits.Top + margin) y = local.Bottom + gap;
 
-            DrawPill(g, ClampPill(new Rectangle(x, y, size.Width, size.Height), limits, margin), text,
-                _capsuleFont);
+            Rectangle pillRect = ClampPill(new Rectangle(x, y, size.Width, size.Height), limits, margin);
+            _lastCapsuleBounds = Rectangle.Inflate(pillRect, 3, 3);
+            DrawPill(g, pillRect, text, _capsuleFont);
         }
 
         private void DrawHintPill(Graphics g, MonitorMetrics monitor)
@@ -620,8 +653,9 @@ namespace ScreenDict.UI.Selection
             int x = limits.Left + (limits.Width - size.Width) / 2;
             int y = limits.Top + Px(24, dpi);
 
-            DrawPill(g, ClampPill(new Rectangle(x, y, size.Width, size.Height), limits, margin), text,
-                _hintFont);
+            Rectangle pillRect = ClampPill(new Rectangle(x, y, size.Width, size.Height), limits, margin);
+            _lastHintBounds = Rectangle.Inflate(pillRect, 3, 3);
+            DrawPill(g, pillRect, text, _hintFont);
         }
 
         private Size MeasurePill(Graphics g, string text, Font font, int dpi)
@@ -708,16 +742,16 @@ namespace ScreenDict.UI.Selection
 
         private MonitorMetrics QueryMonitor(Point physical)
         {
-            MonitorMetrics metrics = FallbackMonitor();
-
             try
             {
                 POINT point;
                 point.X = physical.X;
                 point.Y = physical.Y;
                 IntPtr monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-                if (monitor == IntPtr.Zero) return metrics;
+                if (monitor == IntPtr.Zero) return FallbackMonitor();
+                if (monitor == _cachedMonitorHandle && _cachedMonitor.Handle == monitor) return _cachedMonitor;
 
+                MonitorMetrics metrics = FallbackMonitor();
                 metrics.Handle = monitor;
                 MONITORINFO info = new MONITORINFO();
                 info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
@@ -737,13 +771,16 @@ namespace ScreenDict.UI.Selection
                 {
                     metrics.Dpi = (int)dpiX;
                 }
+
+                _cachedMonitorHandle = monitor;
+                _cachedMonitor = metrics;
+                return metrics;
             }
             catch (Exception)
             {
                 // Any missing monitor API must never break the overlay; keep the fallback metrics.
+                return FallbackMonitor();
             }
-
-            return metrics;
         }
 
         private void UpdateHintMonitor()

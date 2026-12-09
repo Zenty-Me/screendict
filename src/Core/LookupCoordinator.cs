@@ -364,6 +364,21 @@ namespace ScreenDict.Core
             }
         }
 
+        /// <summary>True when the normalized key for the query is already in the in-memory LRU.</summary>
+        public bool IsCached(string rawText, bool forceSentence)
+        {
+            var intent = TextRules.Classify(rawText, forceSentence);
+            if (intent == LookupIntent.Empty) return false;
+            var text = rawText ?? "";
+            var key = intent == LookupIntent.Word
+                ? TextRules.MakeCacheKey(false, TextRules.NormalizeWordKey(text))
+                : SentenceCachePrefix() + TextRules.MakeCacheKey(true, TextRules.NormalizeSentenceKey(text));
+            lock (_gate)
+            {
+                return _cacheCapacity > 0 && _cacheIndex.ContainsKey(key);
+            }
+        }
+
         private async Task<LookupResult<T>> LookupAsync<T>(
             string key,
             bool useCache,

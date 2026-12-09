@@ -89,10 +89,16 @@ namespace ScreenDict.Net
             }
         }
 
+        private const long ProxyCacheTtlTicks = TimeSpan.TicksPerSecond * 5;
+
         private readonly object _sessionLock = new object();
         private IntPtr _session;
         private IntPtr _directSession;
         private string _sessionProxyKey;
+        private long _proxyCheckedTick;
+        private bool _cachedHasManualProxy;
+        private string _cachedProxy;
+        private string _cachedBypass;
         private readonly List<IntPtr> _retiredSessions = new List<IntPtr>();
         private bool _disposed;
 
@@ -579,6 +585,7 @@ namespace ScreenDict.Net
         {
             lock (_sessionLock)
             {
+                _proxyCheckedTick = 0;
                 if (_disposed || _session == IntPtr.Zero) return;
                 _retiredSessions.Add(_session);
                 _session = IntPtr.Zero;
@@ -604,12 +611,39 @@ namespace ScreenDict.Net
 
             string proxy;
             string bypass;
-            bool hasManual = TryReadManualSystemProxy(out proxy, out bypass);
+            bool hasManual;
+            bool needRefresh;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            lock (_sessionLock)
+            {
+                if (_disposed) throw new ObjectDisposedException("WinHttpTransport");
+                needRefresh = _proxyCheckedTick == 0 || (nowTicks - _proxyCheckedTick) >= ProxyCacheTtlTicks;
+                hasManual = _cachedHasManualProxy;
+                proxy = _cachedProxy;
+                bypass = _cachedBypass;
+                if (!needRefresh && _session != IntPtr.Zero)
+                {
+                    usedManualProxy = hasManual;
+                    return _session;
+                }
+            }
+
+            if (needRefresh)
+            {
+                hasManual = TryReadManualSystemProxy(out proxy, out bypass);
+            }
             string key = hasManual ? ("named:" + proxy + "|" + bypass) : "auto";
 
             lock (_sessionLock)
             {
                 if (_disposed) throw new ObjectDisposedException("WinHttpTransport");
+                if (needRefresh)
+                {
+                    _cachedHasManualProxy = hasManual;
+                    _cachedProxy = proxy;
+                    _cachedBypass = bypass;
+                    _proxyCheckedTick = nowTicks;
+                }
                 if (_session != IntPtr.Zero && string.Equals(_sessionProxyKey, key, StringComparison.Ordinal))
                 {
                     usedManualProxy = hasManual;

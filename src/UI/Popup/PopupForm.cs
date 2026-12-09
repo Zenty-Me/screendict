@@ -22,6 +22,7 @@ namespace ScreenDict.UI.Popup
         private Rectangle _anchor;
         private Rectangle _workArea;
         private int _dpi = 96;
+        private int _lastMeasuredDpi;
         private float _scale = 1f;
         private int _clientWidth = 400;
         private int _totalHeight;
@@ -346,10 +347,10 @@ namespace ScreenDict.UI.Popup
             bool wasVisible = Visible;
             if (!wasVisible) Show();
             PlaceWindow(true);
-            if (!wasVisible)
+            if (!wasVisible && (_view == null || MeasureDpi() != _lastMeasuredDpi))
             {
-                // The island only knows its composition scale once the window is up, so the frame
-                // measured above may still use the window DPI. Re-measure on the next message turn.
+                // The island only knows its composition scale once the window is up, so re-measure
+                // on the next message turn only when the real scale differs from the probed DPI.
                 BeginInvoke((Action)RelayoutAfterShow);
             }
             InstallHooks(boundSource);
@@ -410,6 +411,7 @@ namespace ScreenDict.UI.Popup
         private void RelayoutAfterShow()
         {
             if (IsDisposed || !Visible) return;
+            if (_view != null && MeasureDpi() == _lastMeasuredDpi) return;
             Reflow();
             PlaceWindow(true);
         }
@@ -483,6 +485,7 @@ namespace ScreenDict.UI.Popup
         /// </summary>
         private void Reflow(Point center, int dpi)
         {
+            _lastMeasuredDpi = dpi;
             _scale = Math.Max(0.5f, _dpi / 96f);
 
             Rectangle work = PopupNative.GetWorkArea(center);

@@ -27,7 +27,7 @@ namespace ScreenDict.UI.Popup
         private const int LogicalMargin = 12;
         private const int LogicalHintHeight = 20;
 
-        private const int DebounceMs = 350;
+        private const int DebounceMs = 180;
         private const int StatusMs = 1800;
         private const int WM_CANCELMODE = 0x001F;
 
@@ -312,6 +312,9 @@ namespace ScreenDict.UI.Popup
 
         public event EventHandler<long> FirstResultPainted;
 
+        /// <summary>Optional predicate: true when the query is already in memory cache and needs no debounce.</summary>
+        public Func<string, bool> IsCachedQuery;
+
         /// <summary>Raised once a drag settles on a new physical top-left screen coordinate.</summary>
         public event Action<Point> LocationCommitted;
 
@@ -368,9 +371,11 @@ namespace ScreenDict.UI.Popup
             Show();
             Activate();
             _input.Focus();
-            // The island is only connected once the window is up, so the first frame used the
-            // fallback scale; re-measure on the next message loop turn with the real one.
-            BeginInvoke((Action)Reflow);
+            // Re-measure only if the island's real render scale differs from the probed guess.
+            if (_view == null || Math.Abs(_view.RenderScale - _scale) > 0.001)
+            {
+                BeginInvoke((Action)Reflow);
+            }
         }
 
         /// <summary>Hides without raising <see cref="Cancelled"/> and without touching the foreground window.</summary>
@@ -731,12 +736,18 @@ namespace ScreenDict.UI.Popup
             if (wasVisible) Relayout();
         }
 
-        /// <summary>Schedules the 350ms auto-lookup; callers must not run it while composing.</summary>
+        /// <summary>Schedules the 180ms auto-lookup, or fires immediately on an in-memory cache hit.</summary>
         private bool ScheduleLookup()
         {
             string text = TrimmedText();
             if (_closing || !Visible || _input.Composing || !TextRules.CanAutoLookup(text)) return false;
             _debounce.Stop();
+            Func<string, bool> isCached = IsCachedQuery;
+            if (isCached != null && isCached(text))
+            {
+                RaiseLookupRequested(text, false);
+                return true;
+            }
             _debounce.Start();
             return true;
         }
