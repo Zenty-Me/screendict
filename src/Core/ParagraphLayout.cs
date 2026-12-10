@@ -16,6 +16,11 @@ namespace ScreenDict.Core
         private const double MaxHeightRatio = 1.7;
         private const double MinGapFactor = -0.25;
         private const double MaxGapFactor = 1.0;
+        private const double MinSameRowVerticalOverlap = 0.5;
+        private const double MinSameRowHeightRatio = 0.45;
+        private const double MaxSameRowHeightRatio = 2.2;
+        private const double MinHorizontalGapFactor = -0.5;
+        private const double MaxHorizontalGapFactor = 2.5;
 
         public static OcrTextRegion[] Group(OcrLayout layout, Size cropSize)
         {
@@ -34,20 +39,25 @@ namespace ScreenDict.Core
                 };
             }
 
+            lines = MergeSameRowLines(lines, cropSize);
+
             List<List<OcrTextRegion>> blocks = new List<List<OcrTextRegion>>();
+            List<Rectangle> blockBounds = new List<Rectangle>();
             for (int i = 0; i < lines.Count; i++)
             {
                 OcrTextRegion line = lines[i];
-                int best = FindBestBlock(blocks, line);
+                int best = FindBestBlock(blocks, blockBounds, lines, i);
                 if (best < 0)
                 {
                     List<OcrTextRegion> block = new List<OcrTextRegion>();
                     block.Add(line);
                     blocks.Add(block);
+                    blockBounds.Add(line.Bounds);
                 }
                 else
                 {
                     blocks[best].Add(line);
+                    blockBounds[best] = Rectangle.Union(blockBounds[best], line.Bounds);
                 }
             }
 
@@ -87,11 +97,113 @@ namespace ScreenDict.Core
         }
 
         /// <summary>
-        /// Picks the closest preceding block whose last line reads as the same column
-        /// directly above; returns -1 when no block continues into this line.
+        /// Rejoins OCR fragments that belong to the same visual row (for example inline code or
+        /// color spans split by WinRT OCR) before vertical paragraph grouping runs.
         /// </summary>
-        private static int FindBestBlock(List<List<OcrTextRegion>> blocks, OcrTextRegion line)
+        private static List<OcrTextRegion> MergeSameRowLines(List<OcrTextRegion> lines, Size cropSize)
         {
+            if (lines.Count <= 1) return lines;
+
+            List<OcrTextRegion> byLeft = new List<OcrTextRegion>(lines);
+            byLeft.Sort(CompareRegionLeftToRight);
+
+            List<List<OcrTextRegion>> chains = new List<List<OcrTextRegion>>();
+            for (int i = 0; i < byLeft.Count; i++)
+            {
+                OcrTextRegion segment = byLeft[i];
+                int best = -1;
+                double bestGap = 0;
+                double bestOverlapY = 0;
+
+                for (int c = 0; c < chains.Count; c++)
+                {
+                    List<OcrTextRegion> chain = chains[c];
+                    OcrTextRegion prev = chain[chain.Count - 1];
+
+                    double gapX;
+                    double overlapY;
+                    if (!CanMergeHorizontally(prev, segment, out gapX, out overlapY)) continue;
+
+                    if (best < 0 ||
+                        gapX < bestGap - 1e-9 ||
+                        (Math.Abs(gapX - bestGap) <= 1e-9 && overlapY > bestOverlapY))
+                    {
+                        best = c;
+                        bestGap = gapX;
+                        bestOverlapY = overlapY;
+                    }
+                }
+
+                if (best < 0)
+                {
+                    List<OcrTextRegion> chain = new List<OcrTextRegion>();
+                    chain.Add(segment);
+                    chains.Add(chain);
+                }
+                else
+                {
+                    chains[best].Add(segment);
+                }
+            }
+
+            List<OcrTextRegion> merged = new List<OcrTextRegion>(chains.Count);
+            for (int i = 0; i < chains.Count; i++)
+            {
+                List<OcrTextRegion> chain = chains[i];
+                if (chain.Count == 1)
+                {
+                    merged.Add(chain[0]);
+                    continue;
+                }
+
+                StringBuilder text = new StringBuilder();
+                Rectangle bounds = Rectangle.Empty;
+                for (int k = 0; k < chain.Count; k++)
+                {
+                    if (text.Length > 0) text.Append(' ');
+                    text.Append(chain[k].Text.Trim());
+                    bounds = k == 0 ? chain[k].Bounds : Rectangle.Union(bounds, chain[k].Bounds);
+                }
+                Rectangle clamped = ClampBounds(bounds, cropSize);
+                merged.Add(new OcrTextRegion(text.ToString(), clamped, clamped.Height));
+            }
+
+            merged.Sort(CompareRegionReadingOrder);
+            return merged;
+        }
+
+        private static bool CanMergeHorizontally(OcrTextRegion left, OcrTextRegion right, out double gapX, out double overlapY)
+        {
+            gapX = 0;
+            overlapY = 0;
+
+            Rectangle a = left.Bounds;
+            Rectangle b = right.Bounds;
+
+            int overlapPixels = Math.Min(a.Bottom, b.Bottom) - Math.Max(a.Top, b.Top);
+            if (overlapPixels <= 0) return false;
+
+            int shorterHeight = Math.Min(a.Height, b.Height);
+            if (shorterHeight <= 0) return false;
+            overlapY = (double)overlapPixels / shorterHeight;
+            if (overlapY < MinSameRowVerticalOverlap) return false;
+
+            double heightRatio = (double)b.Height / a.Height;
+            if (heightRatio < MinSameRowHeightRatio || heightRatio > MaxSameRowHeightRatio) return false;
+
+            double maxHeight = Math.Max(a.Height, b.Height);
+            gapX = b.Left - a.Right;
+            return gapX >= MinHorizontalGapFactor * maxHeight && gapX <= MaxHorizontalGapFactor * maxHeight;
+        }
+
+        /// <summary>
+        /// Picks the closest preceding block whose last line reads as the same column
+        /// directly above without swallowing any unrelated peer block; returns -1 otherwise.
+        /// </summary>
+        private static int FindBestBlock(List<List<OcrTextRegion>> blocks, List<Rectangle> blockBounds,
+            List<OcrTextRegion> lines, int lineIndex)
+        {
+            OcrTextRegion line = lines[lineIndex];
             int best = -1;
             double bestGap = 0;
             double bestOverlap = 0;
@@ -105,6 +217,9 @@ namespace ScreenDict.Core
                 double overlap;
                 if (!CanJoin(previous, line, out gap, out overlap)) continue;
 
+                Rectangle candidateBounds = Rectangle.Union(blockBounds[i], line.Bounds);
+                if (SwallowsPeer(candidateBounds, i, blockBounds, lines, lineIndex)) continue;
+
                 if (best < 0 ||
                     gap < bestGap - 1e-9 ||
                     (Math.Abs(gap - bestGap) <= 1e-9 && overlap > bestOverlap))
@@ -116,6 +231,32 @@ namespace ScreenDict.Core
             }
 
             return best;
+        }
+
+        private static bool SwallowsPeer(Rectangle candidateBounds, int selfIndex, List<Rectangle> blockBounds,
+            List<OcrTextRegion> lines, int lineIndex)
+        {
+            for (int j = 0; j < blockBounds.Count; j++)
+            {
+                if (j == selfIndex) continue;
+                if (OverlapsSubstantially(candidateBounds, blockBounds[j])) return true;
+            }
+
+            for (int k = lineIndex + 1; k < lines.Count; k++)
+            {
+                if (lines[k].Bounds.Top >= candidateBounds.Bottom) break;
+                if (OverlapsSubstantially(candidateBounds, lines[k].Bounds)) return true;
+            }
+
+            return false;
+        }
+
+        private static bool OverlapsSubstantially(Rectangle a, Rectangle b)
+        {
+            Rectangle inter = Rectangle.Intersect(a, b);
+            if (inter.Width <= 0 || inter.Height <= 0) return false;
+            int minH = Math.Min(a.Height, b.Height);
+            return inter.Height > minH * 0.25;
         }
 
         private static bool CanJoin(OcrTextRegion previous, OcrTextRegion current, out double gap, out double overlap)
@@ -269,6 +410,19 @@ namespace ScreenDict.Core
             int bottom = Math.Max(0, Math.Min(bounds.Bottom, cropSize.Height));
             if (right <= left || bottom <= top) return Rectangle.Empty;
             return Rectangle.FromLTRB(left, top, right, bottom);
+        }
+
+        private static int CompareRegionLeftToRight(OcrTextRegion left, OcrTextRegion right)
+        {
+            int cmp = left.Bounds.Left.CompareTo(right.Bounds.Left);
+            if (cmp != 0) return cmp;
+            cmp = left.Bounds.Top.CompareTo(right.Bounds.Top);
+            if (cmp != 0) return cmp;
+            cmp = left.Bounds.Right.CompareTo(right.Bounds.Right);
+            if (cmp != 0) return cmp;
+            cmp = left.Bounds.Bottom.CompareTo(right.Bounds.Bottom);
+            if (cmp != 0) return cmp;
+            return string.CompareOrdinal(left.Text, right.Text);
         }
 
         private static int CompareRegionReadingOrder(OcrTextRegion left, OcrTextRegion right)

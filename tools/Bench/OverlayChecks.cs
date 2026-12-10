@@ -314,6 +314,49 @@ namespace ScreenDict.Bench
                 if (regions[2].Text != "Next line 3.14 ratio") return "r2='" + regions[2].Text + "'";
                 return null;
             });
+
+            Case(result, prefix + "/layout_same_row_fragments_merge", delegate
+            {
+                // WinRT OCR often splits inline code/colored spans on the same row with slight Y/height jitter.
+                var layout = new OcrLayout("Codemode api() lookup in codemode", new[]
+                {
+                    Line("api()", 168, 188, 59, 22),
+                    Line("lookup in", 241, 188, 120, 23),
+                    Line("Codemode", 57, 189, 98, 17),
+                    Line("codemode", 375, 190, 97, 15),
+                    Line("section.", 486, 188, 110, 23)
+                });
+                var regions = ParagraphLayout.Group(layout, new Size(800, 300));
+                if (regions.Length != 1) return "regions=" + regions.Length;
+                if (regions[0].Text != "Codemode api() lookup in codemode section.")
+                    return "text='" + regions[0].Text + "'";
+                if (regions[0].Bounds != new Rectangle(57, 188, 539, 23))
+                    return "bounds=" + regions[0].Bounds;
+                return null;
+            });
+
+            Case(result, prefix + "/layout_gap_row_no_block_swallow", delegate
+            {
+                // Wide gap on row 1 leaves two side-by-side fragments; full-width row 2 must not merge
+                // into either fragment and swallow the other.
+                var layout = new OcrLayout("Left part Right part\nFull width second row", new[]
+                {
+                    Line("Left part", 50, 100, 200, 22),
+                    Line("Right part", 450, 100, 300, 22),
+                    Line("Full width second row", 50, 124, 700, 22)
+                });
+                var regions = ParagraphLayout.Group(layout, new Size(900, 300));
+                if (regions.Length != 3) return "regions=" + regions.Length;
+                for (int i = 0; i < regions.Length; i++)
+                {
+                    for (int j = i + 1; j < regions.Length; j++)
+                    {
+                        if (!Rectangle.Intersect(regions[i].Bounds, regions[j].Bounds).IsEmpty)
+                            return "overlap between " + i + " and " + j + ": " + regions[i].Bounds + " vs " + regions[j].Bounds;
+                    }
+                }
+                return null;
+            });
         }
 
         // ---- 3. capture routing ----------------------------------------------------------------
