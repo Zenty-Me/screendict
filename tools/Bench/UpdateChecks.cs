@@ -208,6 +208,25 @@ namespace ScreenDict.Bench
                             FixtureServer.Respond(ctx, 200, "application/octet-stream", badExe);
                             return;
                         }
+                        if (path == "/web-latest")
+                        {
+                            FixtureServer.Respond(ctx, 200, "application/json",
+                                Encoding.UTF8.GetBytes("{\"id\":1,\"tag_name\":\"v9.9.9\"}"));
+                            return;
+                        }
+                        if (path == "/expanded/v9.9.9")
+                        {
+                            string html = "<ul><li class=\"Box-row\">"
+                                + "<a href=\"" + server.BaseUrl + "/releases/download/v9.9.9/ScreenDict.exe\">ScreenDict.exe</a>"
+                                + "<span>sha256:" + goodSha + "</span></li></ul>";
+                            FixtureServer.Respond(ctx, 200, "text/html", Encoding.UTF8.GetBytes(html));
+                            return;
+                        }
+                        if (path == "/releases/download/v9.9.9/ScreenDict.exe")
+                        {
+                            FixtureServer.Respond(ctx, 200, "application/octet-stream", goodExe);
+                            return;
+                        }
                         FixtureServer.Respond(ctx, 404, "text/plain", new byte[0]);
                     };
 
@@ -233,6 +252,21 @@ namespace ScreenDict.Bench
                     if (!check2.Ok) return "check2 failed: " + check2.ErrorMessage;
                     UpdateDownloadResult tampered = client.DownloadAssetAsync(check2.Release, CancellationToken.None).GetAwaiter().GetResult();
                     if (tampered.Ok) return "tampered binary was accepted";
+
+                    // 4. 403 rate limit falls back to github.com web endpoints and downloads cleanly.
+                    mode = 1;
+                    var fallbackClient = new GitHubReleaseClient(
+                        transport,
+                        server.BaseUrl + "/latest",
+                        true,
+                        server.BaseUrl + "/web-latest",
+                        tag => server.BaseUrl + "/expanded/" + Uri.EscapeDataString(tag));
+                    UpdateCheckResult fbCheck = fallbackClient.FetchLatestAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    if (!fbCheck.Ok || fbCheck.Release == null || !fbCheck.Release.CanAutoUpdate || fbCheck.Release.TagName != "v9.9.9")
+                        return "web fallback check failed: " + fbCheck.ErrorMessage;
+                    UpdateDownloadResult fbDl = fallbackClient.DownloadAssetAsync(fbCheck.Release, CancellationToken.None).GetAwaiter().GetResult();
+                    if (!fbDl.Ok || fbDl.Bytes == null || fbDl.Bytes.Length != goodExe.Length)
+                        return "web fallback download failed: " + fbDl.ErrorMessage;
                 }
                 return null;
             });

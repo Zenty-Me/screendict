@@ -35,13 +35,23 @@ namespace ScreenDict.Net
 
         private readonly IHttpTransport _transport;
         private readonly string _latestUrl;
+        private readonly string _webLatestUrl;
+        private readonly Func<string, string> _expandedAssetsUrlFactory;
         private readonly bool _allowLoopbackForTest;
 
-        public GitHubReleaseClient(IHttpTransport transport, string latestUrl = null, bool allowLoopbackForTest = false)
+        public GitHubReleaseClient(IHttpTransport transport, string latestUrl = null,
+            bool allowLoopbackForTest = false, string webLatestUrl = null,
+            Func<string, string> expandedAssetsUrlFactory = null)
         {
             if (transport == null) throw new ArgumentNullException("transport");
             _transport = transport;
-            _latestUrl = string.IsNullOrWhiteSpace(latestUrl) ? UpdatePolicy.LatestReleaseApiUrl : latestUrl;
+            bool useDefaults = string.IsNullOrWhiteSpace(latestUrl);
+            _latestUrl = useDefaults ? UpdatePolicy.LatestReleaseApiUrl : latestUrl;
+            _webLatestUrl = !string.IsNullOrWhiteSpace(webLatestUrl)
+                ? webLatestUrl
+                : (useDefaults ? UpdatePolicy.ReleasesPageUrl : null);
+            _expandedAssetsUrlFactory = expandedAssetsUrlFactory
+                ?? (useDefaults ? (Func<string, string>)UpdatePolicy.GetExpandedAssetsUrl : null);
             _allowLoopbackForTest = allowLoopbackForTest;
         }
 
@@ -59,6 +69,12 @@ namespace ScreenDict.Net
 
             if (IsRateLimited(response))
             {
+                if (!string.IsNullOrEmpty(_webLatestUrl) && _expandedAssetsUrlFactory != null)
+                {
+                    UpdateCheckResult webResult = await FetchLatestFromWebAsync(ct).ConfigureAwait(false);
+                    if (webResult.Ok) return webResult;
+                }
+
                 return new UpdateCheckResult
                 {
                     Ok = false,
@@ -179,6 +195,67 @@ namespace ScreenDict.Net
             {
                 Ok = true,
                 Bytes = response.Body
+            };
+        }
+
+        private async Task<UpdateCheckResult> FetchLatestFromWebAsync(CancellationToken ct)
+        {
+            var jsonHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Accept", "application/json" }
+            };
+
+            HttpResponseData tagResponse = await _transport.SendAsync(
+                "GET", _webLatestUrl, null, null, jsonHeaders,
+                CheckConnectTimeoutMs, CheckTotalTimeoutMs, ct).ConfigureAwait(false);
+
+            if (tagResponse.Error != ErrorCode.None ||
+                tagResponse.StatusCode < 200 || tagResponse.StatusCode >= 300)
+            {
+                return new UpdateCheckResult { Ok = false };
+            }
+
+            string tagJson = tagResponse.Body == null || tagResponse.Body.Length == 0
+                ? ""
+                : Encoding.UTF8.GetString(tagResponse.Body);
+
+            string tagName;
+            string tagError;
+            if (!UpdatePolicy.TryParseWebLatestTag(tagJson, out tagName, out tagError))
+                return new UpdateCheckResult { Ok = false, ErrorMessage = tagError };
+
+            string assetsUrl = _expandedAssetsUrlFactory(tagName);
+            if (string.IsNullOrWhiteSpace(assetsUrl))
+                return new UpdateCheckResult { Ok = false };
+
+            var htmlHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Accept", "text/html" }
+            };
+
+            HttpResponseData assetsResponse = await _transport.SendAsync(
+                "GET", assetsUrl, null, null, htmlHeaders,
+                CheckConnectTimeoutMs, CheckTotalTimeoutMs, ct).ConfigureAwait(false);
+
+            if (assetsResponse.Error != ErrorCode.None ||
+                assetsResponse.StatusCode < 200 || assetsResponse.StatusCode >= 300)
+            {
+                return new UpdateCheckResult { Ok = false };
+            }
+
+            string assetsHtml = assetsResponse.Body == null || assetsResponse.Body.Length == 0
+                ? ""
+                : Encoding.UTF8.GetString(assetsResponse.Body);
+
+            ReleaseInfo release;
+            string parseError;
+            if (!UpdatePolicy.TryParseWebExpandedAssets(tagName, assetsHtml, out release, out parseError, _allowLoopbackForTest))
+                return new UpdateCheckResult { Ok = false, ErrorMessage = parseError };
+
+            return new UpdateCheckResult
+            {
+                Ok = true,
+                Release = release
             };
         }
 

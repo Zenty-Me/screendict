@@ -48,6 +48,28 @@ namespace ScreenDict.Core
             get { return "https://github.com/" + DefaultOwner + "/" + DefaultRepo + "/releases/latest"; }
         }
 
+        public static string GetReleaseTagPageUrl(string tagName)
+        {
+            string tag = (tagName ?? "").Trim();
+            return "https://github.com/" + DefaultOwner + "/" + DefaultRepo +
+                   "/releases/tag/" + Uri.EscapeDataString(tag);
+        }
+
+        public static string GetExpandedAssetsUrl(string tagName)
+        {
+            string tag = (tagName ?? "").Trim();
+            return "https://github.com/" + DefaultOwner + "/" + DefaultRepo +
+                   "/releases/expanded_assets/" + Uri.EscapeDataString(tag);
+        }
+
+        private static readonly Regex WebAssetHrefPattern = new Regex(
+            @"(?i)href\s*=\s*""([^""]*/releases/download/[^""]*/ScreenDict\.exe)""",
+            RegexOptions.Compiled);
+
+        private static readonly Regex WebAssetSha256Pattern = new Regex(
+            @"(?i)\bsha256:([0-9a-f]{64})\b",
+            RegexOptions.Compiled);
+
         private static readonly Regex Sha256LabeledPattern = new Regex(
             @"(?i)sha-?256[^\r\n0-9a-f]{0,24}([0-9a-f]{64})\b",
             RegexOptions.Compiled);
@@ -293,6 +315,99 @@ namespace ScreenDict.Core
                         info.AssetSize = size;
                         info.ExpectedSha256 = sha256;
                         break;
+                    }
+                }
+            }
+
+            release = info;
+            return true;
+        }
+
+        public static bool TryParseWebLatestTag(string json, out string tagName, out string error)
+        {
+            tagName = "";
+            error = "";
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                error = "发布信息为空。";
+                return false;
+            }
+
+            Dictionary<string, object> root;
+            try
+            {
+                var serializer = new JavaScriptSerializer { MaxJsonLength = 1024 * 1024 };
+                root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+            }
+            catch (Exception)
+            {
+                error = "无法解析 GitHub 发布页信息。";
+                return false;
+            }
+
+            if (root == null)
+            {
+                error = "发布页信息格式无效。";
+                return false;
+            }
+
+            string rawTag = ReadString(root, "tag_name");
+            Version parsedVersion;
+            if (!TryParseVersion(rawTag, out parsedVersion))
+            {
+                error = "发布版本号格式无效：" + (rawTag ?? "");
+                return false;
+            }
+
+            tagName = rawTag.Trim();
+            return true;
+        }
+
+        public static bool TryParseWebExpandedAssets(string tagName, string expandedHtml,
+            out ReleaseInfo release, out string error, bool allowLoopbackForTest = false)
+        {
+            release = null;
+            error = "";
+
+            Version parsedVersion;
+            if (!TryParseVersion(tagName, out parsedVersion))
+            {
+                error = "发布版本号格式无效：" + (tagName ?? "");
+                return false;
+            }
+
+            string tag = tagName.Trim();
+            var info = new ReleaseInfo
+            {
+                TagName = tag,
+                Version = parsedVersion,
+                ReleaseUrl = GetReleaseTagPageUrl(tag)
+            };
+
+            if (!string.IsNullOrWhiteSpace(expandedHtml))
+            {
+                Match hrefMatch = WebAssetHrefPattern.Match(expandedHtml);
+                if (hrefMatch.Success)
+                {
+                    string rawHref = hrefMatch.Groups[1].Value.Trim();
+                    string downloadUrl = rawHref.StartsWith("/", StringComparison.Ordinal)
+                        ? "https://github.com" + rawHref
+                        : rawHref;
+
+                    if (IsAllowedDownloadUrl(downloadUrl, allowLoopbackForTest))
+                    {
+                        info.AssetName = ExpectedAssetName;
+                        info.DownloadUrl = downloadUrl;
+
+                        // Scope SHA-256 search to the same <li> row so sibling assets cannot match.
+                        int rowEnd = expandedHtml.IndexOf("</li>", hrefMatch.Index, StringComparison.OrdinalIgnoreCase);
+                        string rowSlice = rowEnd > hrefMatch.Index
+                            ? expandedHtml.Substring(hrefMatch.Index, rowEnd - hrefMatch.Index)
+                            : expandedHtml.Substring(hrefMatch.Index);
+
+                        Match shaMatch = WebAssetSha256Pattern.Match(rowSlice);
+                        if (shaMatch.Success)
+                            info.ExpectedSha256 = shaMatch.Groups[1].Value.ToLowerInvariant();
                     }
                 }
             }
