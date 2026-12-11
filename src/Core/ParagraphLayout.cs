@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace ScreenDict.Core
@@ -24,6 +26,11 @@ namespace ScreenDict.Core
 
         public static OcrTextRegion[] Group(OcrLayout layout, Size cropSize)
         {
+            return Group(layout, cropSize, null);
+        }
+
+        public static OcrTextRegion[] Group(OcrLayout layout, Size cropSize, Bitmap crop)
+        {
             if (layout == null || string.IsNullOrWhiteSpace(layout.Text))
                 return new OcrTextRegion[0];
 
@@ -40,13 +47,14 @@ namespace ScreenDict.Core
             }
 
             lines = MergeSameRowLines(lines, cropSize);
+            bool[] visualMarkers = DetectVisualMarkers(lines, crop);
 
             List<List<OcrTextRegion>> blocks = new List<List<OcrTextRegion>>();
             List<Rectangle> blockBounds = new List<Rectangle>();
             for (int i = 0; i < lines.Count; i++)
             {
                 OcrTextRegion line = lines[i];
-                int best = FindBestBlock(blocks, blockBounds, lines, i);
+                int best = FindBestBlock(blocks, blockBounds, lines, visualMarkers, i);
                 if (best < 0)
                 {
                     List<OcrTextRegion> block = new List<OcrTextRegion>();
@@ -197,13 +205,183 @@ namespace ScreenDict.Core
         }
 
         /// <summary>
+        /// Scans the narrow left margin of each OCR line on the captured bitmap for compact,
+        /// high-contrast visual list markers (such as graphical bullets or checkboxes) that
+        /// WinRT OCR drops from its text output. Continuous vertical borders are ignored.
+        /// </summary>
+        private static bool[] DetectVisualMarkers(List<OcrTextRegion> lines, Bitmap crop)
+        {
+            bool[] markers = new bool[lines.Count];
+            if (crop == null || crop.Width <= 0 || crop.Height <= 0 || lines.Count <= 1)
+                return markers;
+
+            int width = crop.Width;
+            int height = crop.Height;
+            int rowBytes = width * 4;
+            byte[] pixels = new byte[rowBytes * height];
+            BitmapData data = null;
+            try
+            {
+                data = crop.LockBits(new Rectangle(0, 0, width, height),
+                    ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                int stride = data.Stride;
+                for (int y = 0; y < height; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), pixels, y * rowBytes, rowBytes);
+                }
+            }
+            catch (Exception)
+            {
+                return markers;
+            }
+            finally
+            {
+                if (data != null) crop.UnlockBits(data);
+            }
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (StartsWithListMarker(lines[i].Text)) continue;
+                markers[i] = HasLeftMarginMarker(lines, i, pixels, width, height);
+            }
+            return markers;
+        }
+
+        private static bool HasLeftMarginMarker(List<OcrTextRegion> lines, int index, byte[] pixels, int width, int height)
+        {
+            Rectangle r = lines[index].Bounds;
+            int h = r.Height;
+            if (h < 6 || r.Left < 4) return false;
+
+            int maxSearchW = Math.Max(14, (int)Math.Ceiling(h * 2.2));
+            int minGap = Math.Max(2, h / 10);
+            int leftLimit = Math.Max(0, r.Left - maxSearchW);
+            int rightLimit = Math.Min(width - 1, r.Left - minGap);
+
+            for (int j = 0; j < lines.Count; j++)
+            {
+                if (j == index) continue;
+                Rectangle other = lines[j].Bounds;
+                if (other.Bottom <= r.Top || other.Top >= r.Bottom) continue;
+                if (other.Right <= r.Left && other.Right + 2 > leftLimit)
+                    leftLimit = other.Right + 2;
+            }
+
+            int top = Math.Max(0, r.Top);
+            int bottom = Math.Min(height, r.Bottom);
+            if (rightLimit - leftLimit < 3 || bottom - top < 4) return false;
+
+            byte bgB, bgG, bgR;
+            SampleStripBackground(pixels, width, height, leftLimit, rightLimit, top, bottom, out bgB, out bgG, out bgR);
+
+            int inkCount = 0;
+            int minX = width, maxX = -1, minY = height, maxY = -1;
+            for (int y = top; y < bottom; y++)
+            {
+                int rowOffset = y * width * 4;
+                for (int x = leftLimit; x < rightLimit; x++)
+                {
+                    int p = rowOffset + x * 4;
+                    if (!IsInk(pixels[p], pixels[p + 1], pixels[p + 2], bgB, bgG, bgR)) continue;
+                    inkCount++;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+
+            if (inkCount < 4) return false;
+            int inkW = maxX - minX + 1;
+            int inkH = maxY - minY + 1;
+            if (inkW < 2 || inkH < 2) return false;
+            if (inkW > Math.Max(24.0, h * 1.4)) return false;
+            if (inkH > h * 0.92) return false;
+
+            // Reject overhang connected directly to the text box.
+            if (maxX >= rightLimit - 1 && HasInkInColumn(pixels, width, rightLimit, minY, maxY, bgB, bgG, bgR))
+                return false;
+
+            // Reject continuous vertical borders that extend past both edges of the line.
+            if (minY <= top + 1 && maxY >= bottom - 2 &&
+                HasInkInRow(pixels, width, height, minX, maxX, top - 2, bgB, bgG, bgR) &&
+                HasInkInRow(pixels, width, height, minX, maxX, bottom + 1, bgB, bgG, bgR))
+                return false;
+
+            return true;
+        }
+
+        private static void SampleStripBackground(byte[] pixels, int width, int height,
+            int left, int right, int top, int bottom, out byte bgB, out byte bgG, out byte bgR)
+        {
+            List<byte> bs = new List<byte>();
+            List<byte> gs = new List<byte>();
+            List<byte> rs = new List<byte>();
+            int rowTop = top > 0 ? top - 1 : top;
+            int rowBottom = bottom < height ? bottom : bottom - 1;
+            int colRight = right < width ? right : width - 1;
+
+            for (int x = left; x < right; x++)
+            {
+                int p1 = (rowTop * width + x) * 4;
+                bs.Add(pixels[p1]); gs.Add(pixels[p1 + 1]); rs.Add(pixels[p1 + 2]);
+                int p2 = (rowBottom * width + x) * 4;
+                bs.Add(pixels[p2]); gs.Add(pixels[p2 + 1]); rs.Add(pixels[p2 + 2]);
+            }
+            for (int y = top; y < bottom; y++)
+            {
+                int p = (y * width + colRight) * 4;
+                bs.Add(pixels[p]); gs.Add(pixels[p + 1]); rs.Add(pixels[p + 2]);
+            }
+
+            bs.Sort(); gs.Sort(); rs.Sort();
+            int mid = bs.Count / 2;
+            bgB = bs[mid];
+            bgG = gs[mid];
+            bgR = rs[mid];
+        }
+
+        private static bool IsInk(byte b, byte g, byte r, byte bgB, byte bgG, byte bgR)
+        {
+            int db = b - bgB;
+            int dg = g - bgG;
+            int dr = r - bgR;
+            return db * db + dg * dg + dr * dr > 2500;
+        }
+
+        private static bool HasInkInColumn(byte[] pixels, int width, int x, int minY, int maxY, byte bgB, byte bgG, byte bgR)
+        {
+            if (x < 0 || x >= width) return false;
+            for (int y = minY; y <= maxY; y++)
+            {
+                int p = (y * width + x) * 4;
+                if (IsInk(pixels[p], pixels[p + 1], pixels[p + 2], bgB, bgG, bgR)) return true;
+            }
+            return false;
+        }
+
+        private static bool HasInkInRow(byte[] pixels, int width, int height, int minX, int maxX, int y, byte bgB, byte bgG, byte bgR)
+        {
+            if (y < 0 || y >= height) return false;
+            int rowOffset = y * width * 4;
+            for (int x = minX; x <= maxX; x++)
+            {
+                int p = rowOffset + x * 4;
+                if (IsInk(pixels[p], pixels[p + 1], pixels[p + 2], bgB, bgG, bgR)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Picks the closest preceding block whose last line reads as the same column
         /// directly above without swallowing any unrelated peer block; returns -1 otherwise.
         /// </summary>
         private static int FindBestBlock(List<List<OcrTextRegion>> blocks, List<Rectangle> blockBounds,
-            List<OcrTextRegion> lines, int lineIndex)
+            List<OcrTextRegion> lines, bool[] visualMarkers, int lineIndex)
         {
             OcrTextRegion line = lines[lineIndex];
+            if (visualMarkers[lineIndex]) return -1;
+
             int best = -1;
             double bestGap = 0;
             double bestOverlap = 0;
@@ -215,7 +393,7 @@ namespace ScreenDict.Core
 
                 double gap;
                 double overlap;
-                if (!CanJoin(previous, line, out gap, out overlap)) continue;
+                if (!CanJoin(previous, line, lines, out gap, out overlap)) continue;
 
                 Rectangle candidateBounds = Rectangle.Union(blockBounds[i], line.Bounds);
                 if (SwallowsPeer(candidateBounds, i, blockBounds, lines, lineIndex)) continue;
@@ -259,7 +437,7 @@ namespace ScreenDict.Core
             return inter.Height > minH * 0.25;
         }
 
-        private static bool CanJoin(OcrTextRegion previous, OcrTextRegion current, out double gap, out double overlap)
+        private static bool CanJoin(OcrTextRegion previous, OcrTextRegion current, List<OcrTextRegion> lines, out double gap, out double overlap)
         {
             gap = 0;
             overlap = 0;
@@ -288,7 +466,76 @@ namespace ScreenDict.Core
 
             double prevCenterY = prev.Top + prev.Height / 2.0;
             double curCenterY = cur.Top + cur.Height / 2.0;
-            return curCenterY > prevCenterY;
+            if (curCenterY <= prevCenterY) return false;
+
+            if (IsShortSentenceEnd(previous, current, lines, maxHeight))
+                return false;
+
+            return true;
+        }
+
+        /// <summary>
+        /// Splits paragraphs when a line ends with sentence-ending punctuation well before
+        /// the column's right edge, leaving enough space that the next line's first token would
+        /// have fit if it were a soft wrap.
+        /// </summary>
+        private static bool IsShortSentenceEnd(OcrTextRegion previous, OcrTextRegion current, List<OcrTextRegion> lines, double maxHeight)
+        {
+            if (!EndsWithSentencePunctuation(previous.Text)) return false;
+
+            int colRight = EstimateColumnRight(lines, previous, current);
+            int trailingSpace = colRight - previous.Bounds.Right;
+            if (trailingSpace <= 0) return false;
+
+            double minMargin = Math.Max(EstimateFirstTokenWidth(current), maxHeight * 1.5);
+            return trailingSpace >= minMargin;
+        }
+
+        private static bool EndsWithSentencePunctuation(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            int i = text.Length - 1;
+            while (i >= 0 && char.IsWhiteSpace(text[i])) i--;
+            while (i >= 0 && IsClosingQuoteOrBracket(text[i])) i--;
+            if (i < 0) return false;
+            char c = text[i];
+            return c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？';
+        }
+
+        private static bool IsClosingQuoteOrBracket(char c)
+        {
+            return c == '"' || c == '\'' || c == '”' || c == '’' ||
+                   c == ')' || c == ']' || c == '）' || c == '」' || c == '》';
+        }
+
+        private static int EstimateColumnRight(List<OcrTextRegion> lines, OcrTextRegion previous, OcrTextRegion current)
+        {
+            int colLeft = Math.Min(previous.Bounds.Left, current.Bounds.Left);
+            int maxH = Math.Max(previous.Bounds.Height, current.Bounds.Height);
+            int leftTolerance = Math.Max(20, maxH * 2);
+            int colRight = Math.Max(previous.Bounds.Right, current.Bounds.Right);
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Rectangle b = lines[i].Bounds;
+                if (Math.Abs(b.Left - colLeft) <= leftTolerance && b.Right > colRight)
+                    colRight = b.Right;
+            }
+            return colRight;
+        }
+
+        private static double EstimateFirstTokenWidth(OcrTextRegion line)
+        {
+            string s = (line.Text ?? "").TrimStart();
+            if (s.Length == 0) return 0;
+
+            double avgCharWidth = line.Bounds.Width / (double)Math.Max(1, s.Length);
+            if (s[0] > 0x7F)
+                return Math.Max(line.Bounds.Height * 1.5, avgCharWidth * 2.0);
+
+            int len = 0;
+            while (len < s.Length && !char.IsWhiteSpace(s[len])) len++;
+            return (len + 1) * avgCharWidth * 1.25;
         }
 
         private static bool StartsWithListMarker(string text)

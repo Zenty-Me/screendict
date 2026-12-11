@@ -357,6 +357,80 @@ namespace ScreenDict.Bench
                 }
                 return null;
             });
+
+            Case(result, prefix + "/layout_visual_bullet_markers_split", delegate
+            {
+                // WinRT OCR drops graphical bullets; left-margin pixel detection must split items
+                // while keeping wrapped continuation lines attached and ignoring vertical borders.
+                using (var bmp = new Bitmap(500, 220))
+                {
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.FromArgb(48, 48, 48));
+                        using (var dot = new SolidBrush(Color.White))
+                        {
+                            // Bullets on rows 1, 2 (wrapped), and 4.
+                            g.FillEllipse(dot, 30, 28, 8, 8);
+                            g.FillEllipse(dot, 30, 68, 8, 8);
+                            g.FillEllipse(dot, 30, 148, 8, 8);
+                        }
+                    }
+
+                    var layout = new OcrLayout("item1\nitem2\ncont\nitem3", new[]
+                    {
+                        Line("First item without bullet text", 54, 20, 320, 24),
+                        Line("Second item wraps onto the next", 54, 60, 410, 24),
+                        Line("continuation line", 54, 100, 180, 24),
+                        Line("Third item after wrapped item", 54, 140, 310, 24)
+                    });
+                    var regions = ParagraphLayout.Group(layout, bmp.Size, bmp);
+                    if (regions.Length != 3) return "regions=" + regions.Length;
+                    if (regions[0].Text != "First item without bullet text") return "r0='" + regions[0].Text + "'";
+                    if (regions[1].Text != "Second item wraps onto the next continuation line") return "r1='" + regions[1].Text + "'";
+                    if (regions[2].Text != "Third item after wrapped item") return "r2='" + regions[2].Text + "'";
+                }
+
+                // A continuous vertical blockquote border must not trigger false bullet splits.
+                using (var bmp = new Bitmap(500, 140))
+                {
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.White);
+                        using (var bar = new SolidBrush(Color.FromArgb(120, 120, 120)))
+                        {
+                            g.FillRectangle(bar, 24, 0, 4, 140);
+                        }
+                    }
+                    var layout = new OcrLayout("quote1\nquote2", new[]
+                    {
+                        Line("Quoted paragraph first line wraps", 46, 20, 380, 24),
+                        Line("smoothly onto the second line", 46, 52, 320, 24)
+                    });
+                    var regions = ParagraphLayout.Group(layout, bmp.Size, bmp);
+                    if (regions.Length != 1) return "vertical bar caused split: regions=" + regions.Length;
+                }
+                return null;
+            });
+
+            Case(result, prefix + "/layout_short_sentence_end_split", delegate
+            {
+                // Short sentence-ending line with ample trailing space starts a new paragraph,
+                // whereas a full-width sentence-ending line whose next word would not fit stays joined.
+                var layout = new OcrLayout("p1\np2\np3", new[]
+                {
+                    Line("Short ending sentence.", 50, 20, 220, 24),
+                    Line("Next paragraph starts here and fills the full column width easily.", 50, 52, 620, 24),
+                    Line("Another wrapped sentence ends right at edge.", 50, 84, 590, 24),
+                    Line("Implementation details continue on this line.", 50, 116, 480, 24)
+                });
+                var regions = ParagraphLayout.Group(layout, new Size(720, 200));
+                if (regions.Length != 2) return "regions=" + regions.Length;
+                if (regions[0].Text != "Short ending sentence.") return "r0='" + regions[0].Text + "'";
+                if (!regions[1].Text.StartsWith("Next paragraph starts here") ||
+                    !regions[1].Text.EndsWith("continue on this line."))
+                    return "r1='" + regions[1].Text + "'";
+                return null;
+            });
         }
 
         // ---- 3. capture routing ----------------------------------------------------------------

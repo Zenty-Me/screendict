@@ -1578,7 +1578,7 @@ namespace ScreenDict.App
                     return;
                 }
 
-                OcrTextRegion[] blocks = ParagraphLayout.Group(layout, owned.Size);
+                OcrTextRegion[] blocks = ParagraphLayout.Group(layout, owned.Size, owned);
                 if (blocks == null || blocks.Length == 0)
                 {
                     ShowOcrError(generation, ErrorCode.OcrEmpty, captureMs, ocrMs, rawText, anchor, confirmTimestamp,

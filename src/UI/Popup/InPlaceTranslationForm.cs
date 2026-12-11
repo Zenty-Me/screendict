@@ -971,7 +971,22 @@ namespace ScreenDict.UI.Popup
                 g.SetClip(patch);
                 using (SolidBrush brush = new SolidBrush(foreground))
                 {
-                    float y = patch.Top + Math.Max(innerPadY, (patch.Height - contentH) * 0.5f);
+                    int sourceLineH = _blocks[index].LineHeight;
+                    bool isMultiLineSource = sourceLineH > 0 && r.Height > sourceLineH * 1.45;
+                    float y;
+                    if (isMultiLineSource)
+                    {
+                        // Align the first translated line with the original first line so shorter
+                        // translations stay level with left-margin bullets instead of sinking.
+                        float firstLineOffset = (r.Top - patch.Top) + Math.Max(0f, (sourceLineH - size * 1.12f) * 0.5f);
+                        y = patch.Top + Math.Max(innerPadY, firstLineOffset);
+                        float maxY = patch.Bottom - innerPadY - contentH;
+                        if (y > maxY) y = Math.Max(patch.Top + innerPadY, maxY);
+                    }
+                    else
+                    {
+                        y = patch.Top + Math.Max(innerPadY, (patch.Height - contentH) * 0.5f);
+                    }
                     for (int i = 0; i < lines.Count; i++)
                     {
                         g.DrawString(lines[i], font, brush, new PointF(patch.Left + innerPadX, y), PopupTheme.LineFormat);
