@@ -74,6 +74,15 @@ namespace ScreenDict.UI.Popup
         private const int EscSwallowTimeoutMs = 2500;
         private const int MaxPaintedGenerations = 64;
 
+        private const double MinZoom = 0.2;
+        private const double MaxZoom = 5.0;
+        private const double ZoomStepPerNotch = 1.15;
+        private const int WheelDelta = 120;
+        private const int MinZoomedWidth = 40;
+        private const int MinZoomedHeight = 24;
+        private const int MaxZoomedWidth = 7680;
+        private const int MaxZoomedHeight = 4320;
+
         // P1-3: size search bounds for DrawBlock.
         private const float MinFontSize = 6f;
         private const float SizeSearchPrecision = 0.5f;
@@ -127,6 +136,9 @@ namespace ScreenDict.UI.Popup
         private int _toolbarGap;
         private Point _imageOffset;
         private Point _toolbarOffset;
+        private int _baseW;
+        private int _baseH;
+        private double _zoom = 1.0;
         private int _imageW;
         private int _imageH;
 
@@ -144,6 +156,8 @@ namespace ScreenDict.UI.Popup
 
         private IntPtr _kbHook;
         private PopupNative.LowLevelProc _kbProc;
+        private IntPtr _mouseHook;
+        private PopupNative.LowLevelProc _mouseProc;
 
         private bool _swallowingEsc;
         private Timer _escTimer;
@@ -228,8 +242,11 @@ namespace ScreenDict.UI.Popup
                 _envLuminance = luminance;
                 _hasEnvLuminance = true;
 
-                _imageW = Math.Max(1, screenRect.Width);
-                _imageH = Math.Max(1, screenRect.Height);
+                _baseW = Math.Max(1, screenRect.Width);
+                _baseH = Math.Max(1, screenRect.Height);
+                _zoom = 1.0;
+                _imageW = _baseW;
+                _imageH = _baseH;
 
                 EnsureHandle();
                 // Never compare against our own handle: the overlay borrows the hook from the
@@ -243,6 +260,7 @@ namespace ScreenDict.UI.Popup
                 // Clear the swallow state only: the hook is shared and stays up for this overlay.
                 if (_swallowingEsc && !IsDown(PopupNative.VK_ESCAPE)) ClearEscSwallow();
                 InstallKeyboardHook();
+                InstallMouseHook();
                 Invalidate();
             }
             catch
@@ -326,8 +344,9 @@ namespace ScreenDict.UI.Popup
 
             if (_crop != null && _imageW > 0 && _imageH > 0)
             {
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.None;
+                bool scaled = _imageW != _crop.Width || _imageH != _crop.Height;
+                g.InterpolationMode = scaled ? InterpolationMode.HighQualityBicubic : InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = scaled ? PixelOffsetMode.HighQuality : PixelOffsetMode.None;
                 Rectangle imageRect = new Rectangle(_imageOffset.X, _imageOffset.Y, _imageW, _imageH);
                 g.DrawImage(_crop, imageRect);
                 if (_mode == Mode.Translated && _showTranslated && _translatedLayer != null)
@@ -346,6 +365,7 @@ namespace ScreenDict.UI.Popup
         protected override void OnHandleDestroyed(EventArgs e)
         {
             UninstallKeyboardHook();
+            UninstallMouseHook();
             base.OnHandleDestroyed(e);
         }
 
@@ -374,6 +394,17 @@ namespace ScreenDict.UI.Popup
             {
                 m.Result = (IntPtr)1;
                 return;
+            }
+
+            if (m.Msg == PopupNative.WM_MOUSEWHEEL && Visible && !_dragging && _mouseHook == IntPtr.Zero)
+            {
+                int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                PopupNative.POINT cursor;
+                if (delta != 0 && PopupNative.GetCursorPos(out cursor))
+                {
+                    ApplyZoom(delta, new Point(cursor.X, cursor.Y));
+                    return;
+                }
             }
 
             base.WndProc(ref m);
@@ -414,6 +445,7 @@ namespace ScreenDict.UI.Popup
                 EndEscSwallow();
                 // EndEscSwallow keeps a visible overlay's hook, so dispose always drops it.
                 UninstallKeyboardHook();
+                UninstallMouseHook();
                 if (_escTimer != null)
                 {
                     _escTimer.Tick -= OnEscSwallowTimeout;
@@ -1280,6 +1312,7 @@ namespace ScreenDict.UI.Popup
             // A closing Esc keeps the hook in swallow-only mode until its release arrives;
             // every other close disarms immediately.
             if (!_swallowingEsc) UninstallKeyboardHook();
+            UninstallMouseHook();
             StopStatusTimer();
             _status = "";
             _retrySubmitted = false;
@@ -1385,6 +1418,106 @@ namespace ScreenDict.UI.Popup
             }
             _kbProc = null;
             _consumedKeys.Clear();
+        }
+
+        // ----- wheel zoom -----
+
+        private void InstallMouseHook()
+        {
+            if (_mouseHook != IntPtr.Zero) return;
+            if (!IsHandleCreated || IsDisposed) return;
+
+            _mouseProc = MouseHookProc;
+            _mouseHook = PopupNative.SetWindowsHookEx(PopupNative.WH_MOUSE_LL, _mouseProc, PopupNative.GetModuleHandle(null), 0);
+        }
+
+        private void UninstallMouseHook()
+        {
+            if (_mouseHook != IntPtr.Zero)
+            {
+                try
+                {
+                    PopupNative.UnhookWindowsHookEx(_mouseHook);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                }
+                _mouseHook = IntPtr.Zero;
+            }
+            _mouseProc = null;
+        }
+
+        private IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && Visible && !_dragging && wParam.ToInt32() == PopupNative.WM_MOUSEWHEEL)
+            {
+                PopupNative.MSLLHOOKSTRUCT info = (PopupNative.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(PopupNative.MSLLHOOKSTRUCT));
+                Point pt = new Point(info.pt.X, info.pt.Y);
+                if (IsOverOverlay(pt))
+                {
+                    int delta = (short)((info.mouseData >> 16) & 0xFFFF);
+                    if (delta != 0)
+                    {
+                        PostZoom(delta, pt);
+                        return (IntPtr)1;
+                    }
+                }
+            }
+            return PopupNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private bool IsOverOverlay(Point screenPoint)
+        {
+            Rectangle imageScreen = new Rectangle(Left + _imageOffset.X, Top + _imageOffset.Y, _imageW, _imageH);
+            if (imageScreen.Contains(screenPoint)) return true;
+            Rectangle toolbarScreen = new Rectangle(Left + _toolbarOffset.X, Top + _toolbarOffset.Y, _toolbarW, _toolbarH);
+            return toolbarScreen.Contains(screenPoint);
+        }
+
+        private void PostZoom(int delta, Point cursor)
+        {
+            int generation = _generation;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (generation != _generation) return;
+                    ApplyZoom(delta, cursor);
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private void ApplyZoom(int delta, Point cursor)
+        {
+            if (!Visible || IsDisposed || _crop == null || delta == 0) return;
+            if (_baseW <= 0 || _baseH <= 0) return;
+
+            double minZoom = Math.Max(MinZoom, Math.Min(1.0, Math.Max((double)MinZoomedWidth / _baseW, (double)MinZoomedHeight / _baseH)));
+            double maxZoom = Math.Min(MaxZoom, Math.Max(1.0, Math.Min((double)MaxZoomedWidth / _baseW, (double)MaxZoomedHeight / _baseH)));
+            double target = _zoom * Math.Pow(ZoomStepPerNotch, (double)delta / WheelDelta);
+            target = Math.Max(minZoom, Math.Min(maxZoom, target));
+
+            int newW = Math.Max(1, (int)Math.Round(_baseW * target));
+            int newH = Math.Max(1, (int)Math.Round(_baseH * target));
+            if (newW == _imageW && newH == _imageH) return;
+
+            int oldX = Left + _imageOffset.X;
+            int oldY = Top + _imageOffset.Y;
+            double relX = _imageW > 0 ? Math.Max(0.0, Math.Min(1.0, (cursor.X - oldX) / (double)_imageW)) : 0.5;
+            double relY = _imageH > 0 ? Math.Max(0.0, Math.Min(1.0, (cursor.Y - oldY) / (double)_imageH)) : 0.5;
+            int newX = (int)Math.Round(cursor.X - relX * newW);
+            int newY = (int)Math.Round(cursor.Y - relY * newH);
+
+            _zoom = target;
+            _imageW = newW;
+            _imageH = newH;
+            _screenRect = new Rectangle(newX, newY, newW, newH);
+            _hasEnvLuminance = false;
+            _envLuminance = default(ToolbarLuminance);
+            Relayout(Visible, true);
         }
 
         private IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)

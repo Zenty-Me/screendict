@@ -100,7 +100,7 @@ Open **设置 › 快捷键设置…** (Hotkey Settings) from the tray menu to c
 ### Overlay & Window Shortcuts
 
 - **Selection Overlay**: drag to select, scroll the wheel to zoom around the cursor, `Esc` to cancel.
-- **In-Place Overlay** (active only when the overlay or source window is foreground): `Tab` toggle original/translated, `C` copy all translations, drag blank area to move without activation, `Esc` or `×` to close.
+- **In-Place Overlay** (active only when the overlay or source window is foreground): `Tab` toggle original/translated, `C` copy all translations, scroll wheel over the overlay to zoom around the cursor (`0.2×`–`5×`), drag blank area to move without activation, `Esc` or `×` to close.
 - **Dictionary Card** (active only when the card or source window is foreground): `C` copy, `S` save word, `P` pronounce, `→` / `Enter` expand, `←` collapse, `↑` / `↓` or wheel scroll, drag blank area to move without activation, `Esc` or `×` to close.
 - **Quick Launcher** (single overlay with inline card): `Enter` lookup, `Shift+Enter` force sentence, `Esc` close and restore the previous window, click outside to dismiss without stealing focus back, `Ctrl+S` save word, `Ctrl+P` pronounce, `Ctrl+C` copy (native copy while the input has a selection), `↑` / `↓` expand/collapse or scroll the card.
 - **Review & Vocabulary Window** (tray menu **今日复习 / 词库**): `Space` / `Enter` reveal answer, `1` Again / `2` Hard / `3` Good, `P` pronounce, `Ctrl+Z` undo, `Esc` close; arrow keys + `Enter` in the Vocabulary tab.
