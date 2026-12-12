@@ -49,6 +49,7 @@ namespace ScreenDict.UI.Selection
         private const int WM_LBUTTONDBLCLK = 0x0203;
         private const int WM_RBUTTONDOWN = 0x0204;
         private const int WM_RBUTTONUP = 0x0205;
+        private const int WM_MOUSEWHEEL = 0x020A;
         private const int WM_KEYDOWN = 0x0100;
         private const int WM_KEYUP = 0x0101;
         private const int WM_SYSKEYDOWN = 0x0104;
@@ -67,6 +68,7 @@ namespace ScreenDict.UI.Selection
         private const int MDT_EFFECTIVE_DPI = 0;
 
         private const int WH_KEYBOARD_LL = 13;
+        private const int WH_MOUSE_LL = 14;
         private const int VK_SHIFT = 0x10;
         private const int VK_LSHIFT = 0xA0;
         private const int VK_RSHIFT = 0xA1;
@@ -75,7 +77,13 @@ namespace ScreenDict.UI.Selection
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
         // Chinese UI copy kept escaped so the source stays ASCII regardless of the compiler code page.
-        private const string HintText = "\u62D6\u52A8\u6846\u9009\u533A\u57DF \u00B7 Esc \u53D6\u6D88";
+        private const string HintText =
+            "\u62D6\u52A8\u6846\u9009\u533A\u57DF \u00B7 \u6EDA\u8F6E\u7F29\u653E \u00B7 Esc \u53D6\u6D88";
+
+        private const double MinZoom = 0.1;
+        private const double MaxZoom = 8.0;
+        private const double ZoomStepPerNotch = 1.15;
+        private const int WheelDelta = 120;
 
         // Frame and pill palette: Apple blue accent, near-black translucent pill, white type.
         private readonly SolidBrush _dimBrush = new SolidBrush(Color.FromArgb(102, 0, 0, 0));
@@ -105,8 +113,12 @@ namespace ScreenDict.UI.Selection
 
         private bool _active;
         private bool _dragging;
+        // Drag endpoints live in frozen-frame pixels; the zoom transform maps them onto the screen.
         private Point _dragStart;
         private Point _dragCurrent;
+        private double _zoom = 1.0;
+        private double _zoomOffsetX;
+        private double _zoomOffsetY;
 
         private Point _lastClickPoint;
         private long _lastClickTimestamp;
@@ -114,6 +126,8 @@ namespace ScreenDict.UI.Selection
 
         private IntPtr _keyboardHook;
         private LowLevelKeyboardProc _keyboardProc; // Held so the GC cannot collect the callback.
+        private IntPtr _mouseHook;
+        private LowLevelMouseProc _mouseProc;
         private bool _escapeDown;
 
         public SelectionForm()
@@ -173,6 +187,9 @@ namespace ScreenDict.UI.Selection
             _dragging = false;
             _dragStart = Point.Empty;
             _dragCurrent = Point.Empty;
+            _zoom = 1.0;
+            _zoomOffsetX = 0;
+            _zoomOffsetY = 0;
             _lastClickTimestamp = 0;
             _swallowNextButtonUp = false;
             _escapeDown = false;
@@ -249,24 +266,17 @@ namespace ScreenDict.UI.Selection
             g.SmoothingMode = SmoothingMode.None;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-            Bitmap frame = _frozenFrame;
-            if (frame == null)
+            if (_frozenFrame == null)
             {
                 g.Clear(Color.Black);
                 return;
             }
 
-            Rectangle client = ClientRectangle;
-            int width = Math.Min(frame.Width, client.Width);
-            int height = Math.Min(frame.Height, client.Height);
-            Rectangle clip = Rectangle.Intersect(e.ClipRectangle, new Rectangle(0, 0, width, height));
-            if (clip.Width > 0 && clip.Height > 0)
-            {
-                // 1:1 physical pixels; DrawImageUnscaled would rescale on 168 DPI monitors.
-                g.DrawImage(frame, clip, clip.X, clip.Y, clip.Width, clip.Height, GraphicsUnit.Pixel);
-            }
-
-            g.FillRectangle(_dimBrush, e.ClipRectangle);
+            Rectangle clip = e.ClipRectangle;
+            // A zoomed-out frame leaves margins beside the image; paint them black like the empty overlay.
+            if (_zoom != 1.0) g.FillRectangle(Brushes.Black, clip);
+            BlitFrame(g, clip);
+            g.FillRectangle(_dimBrush, clip);
 
             if (!_active) return;
 
@@ -284,11 +294,7 @@ namespace ScreenDict.UI.Selection
             if (local.Width <= 0 || local.Height <= 0) return;
 
             // Re-blit only the invalidated part of the selected pixels so the inside keeps its original brightness.
-            Rectangle visible = Rectangle.Intersect(local, clip);
-            if (visible.Width > 0 && visible.Height > 0)
-            {
-                g.DrawImage(frame, visible, visible.X, visible.Y, visible.Width, visible.Height, GraphicsUnit.Pixel);
-            }
+            BlitFrame(g, Rectangle.Intersect(local, clip));
 
             DrawSelectionFrame(g, local, monitor.Dpi);
             DrawDimensionCapsule(g, local, monitor);
@@ -318,6 +324,11 @@ namespace ScreenDict.UI.Selection
                     // The window class has CS_DBLCLKS, so a fast second press arrives as this message
                     // instead of WM_LBUTTONDOWN and WM_LBUTTONUP then follows without a matching down.
                     if (_active) HandleNativeDoubleClick();
+                    return;
+
+                case WM_MOUSEWHEEL:
+                    // Fallback for a failed mouse hook; the hook normally swallows the wheel first.
+                    if (_active) ApplyZoom(HighWord(m.WParam));
                     return;
 
                 case WM_MOUSEMOVE:
@@ -380,8 +391,9 @@ namespace ScreenDict.UI.Selection
             if (!GetCursorPosition(out point)) return;
 
             _clickTimer.Stop();
-            _dragStart = point;
-            _dragCurrent = point;
+            // Endpoints live in frozen-frame pixels, so zooming mid-drag keeps the anchor valid.
+            _dragStart = ToFramePoint(ToClientPoint(point));
+            _dragCurrent = _dragStart;
             _dragging = true;
             Capture = true;
             if (!_lastHintBounds.IsEmpty)
@@ -400,10 +412,11 @@ namespace ScreenDict.UI.Selection
         {
             Point point;
             if (!GetCursorPosition(out point)) return;
-            if (point == _dragCurrent) return;
+            Point framePoint = ToFramePoint(ToClientPoint(point));
+            if (framePoint == _dragCurrent) return;
 
             Rectangle prevLocal = LocalSelection();
-            _dragCurrent = point;
+            _dragCurrent = framePoint;
             Rectangle nextLocal = LocalSelection();
 
             Rectangle dirty = SelectionVisualBounds(prevLocal);
@@ -426,14 +439,16 @@ namespace ScreenDict.UI.Selection
             Point point;
             if (!GetCursorPosition(out point)) return;
 
-            _dragCurrent = point;
+            _dragCurrent = ToFramePoint(ToClientPoint(point));
             _dragging = false;
             Capture = false;
 
             long timestamp = Stopwatch.GetTimestamp();
-            Rectangle physical = NormalizePhysical();
-            if (physical.Width >= 4 && physical.Height >= 4)
+            Rectangle frameRect = NormalizeFrameSelection();
+            if (frameRect.Width >= 4 && frameRect.Height >= 4)
             {
+                // Frame pixels map back to the same physical rect at any zoom level.
+                Rectangle physical = ToPhysical(frameRect);
                 Rectangle clipped = Rectangle.Intersect(physical, _virtualBounds);
                 if (clipped.Width <= 0 || clipped.Height <= 0)
                 {
@@ -497,9 +512,12 @@ namespace ScreenDict.UI.Selection
             Func<Point, Rectangle> hitTest = _doubleClickWindowHitTest;
             if (hitTest != null)
             {
+                // While zoomed the cursor sits over a magnified frame pixel, not over the window below it.
+                Point framePoint = ToFramePoint(ToClientPoint(point));
+                Point onScreen = new Point(framePoint.X + _virtualBounds.X, framePoint.Y + _virtualBounds.Y);
                 try
                 {
-                    windowRect = hitTest(point);
+                    windowRect = hitTest(onScreen);
                 }
                 catch
                 {
@@ -551,7 +569,7 @@ namespace ScreenDict.UI.Selection
             Hide();
         }
 
-        private Rectangle NormalizePhysical()
+        private Rectangle NormalizeFrameSelection()
         {
             return Rectangle.FromLTRB(
                 Math.Min(_dragStart.X, _dragCurrent.X),
@@ -562,13 +580,109 @@ namespace ScreenDict.UI.Selection
 
         private Rectangle LocalSelection()
         {
-            Rectangle physical = NormalizePhysical();
-            Rectangle local = new Rectangle(
-                physical.X - _virtualBounds.X,
-                physical.Y - _virtualBounds.Y,
-                physical.Width,
-                physical.Height);
+            Rectangle frameRect = NormalizeFrameSelection();
+            if (frameRect.Width <= 0 || frameRect.Height <= 0) return Rectangle.Empty;
+
+            // Corners are mapped one by one, so the zoomed outline matches the zoomed pixels exactly.
+            Point topLeft = ToClient(new Point(frameRect.Left, frameRect.Top));
+            Point bottomRight = ToClient(new Point(frameRect.Right, frameRect.Bottom));
+            Rectangle local = Rectangle.FromLTRB(topLeft.X, topLeft.Y, bottomRight.X, bottomRight.Y);
             return Rectangle.Intersect(local, ClientRectangle);
+        }
+
+        private Rectangle ToPhysical(Rectangle local)
+        {
+            return new Rectangle(local.X + _virtualBounds.X, local.Y + _virtualBounds.Y,
+                local.Width, local.Height);
+        }
+
+        private void ApplyZoom(int delta)
+        {
+            if (delta == 0) return;
+
+            // Delta is a multiple of 120 for a mouse notch and smaller for precision touchpads.
+            double target = _zoom * Math.Pow(ZoomStepPerNotch, (double)delta / WheelDelta);
+            target = Math.Max(MinZoom, Math.Min(MaxZoom, target));
+            if (Math.Abs(target - _zoom) < 0.0001) return;
+
+            Point cursor;
+            if (!GetCursorPosition(out cursor)) return;
+            Point anchor = ToFramePoint(ToClientPoint(cursor));
+
+            // Keep the frame pixel under the cursor pinned to the same screen pixel.
+            _zoom = target;
+            _zoomOffsetX = cursor.X - _virtualBounds.X - anchor.X * target;
+            _zoomOffsetY = cursor.Y - _virtualBounds.Y - anchor.Y * target;
+            Invalidate();
+        }
+
+        private void BlitFrame(Graphics g, Rectangle clip)
+        {
+            Rectangle area = Rectangle.Intersect(clip, ClientRectangle);
+            if (area.Width <= 0 || area.Height <= 0) return;
+
+            Bitmap frame = _frozenFrame;
+            if (frame == null) return;
+
+            Rectangle whole = new Rectangle(0, 0, frame.Width, frame.Height);
+
+            if (_zoom == 1.0 && _zoomOffsetX == 0 && _zoomOffsetY == 0)
+            {
+                // 1:1 physical pixels; DrawImageUnscaled would rescale on 168 DPI monitors.
+                Rectangle unit = Rectangle.Intersect(area, whole);
+                if (unit.Width <= 0 || unit.Height <= 0) return;
+                g.DrawImage(frame, unit, unit.X, unit.Y, unit.Width, unit.Height, GraphicsUnit.Pixel);
+                return;
+            }
+
+            RectangleF source = new RectangleF(
+                (float)((area.X - _zoomOffsetX) / _zoom),
+                (float)((area.Y - _zoomOffsetY) / _zoom),
+                (float)(area.Width / _zoom),
+                (float)(area.Height / _zoom));
+
+            if (((RectangleF)whole).Contains(source))
+            {
+                g.DrawImage(frame, area, source, GraphicsUnit.Pixel);
+                return;
+            }
+
+            // Zoomed past the frame edge: clip in source space, or GDI+ stretches the partial rect.
+            Rectangle inside = Rectangle.Intersect(whole, Rectangle.Round(source));
+            if (inside.Width <= 0 || inside.Height <= 0) return;
+            g.DrawImage(frame,
+                new Rectangle(
+                    (int)Math.Floor(inside.X * _zoom + _zoomOffsetX),
+                    (int)Math.Floor(inside.Y * _zoom + _zoomOffsetY),
+                    (int)Math.Ceiling(inside.Width * _zoom),
+                    (int)Math.Ceiling(inside.Height * _zoom)),
+                inside.X, inside.Y, inside.Width, inside.Height, GraphicsUnit.Pixel);
+        }
+
+        private Point ToClientPoint(Point screenPoint)
+        {
+            // Cursor queries are screen-space; the zoom transform works in client pixels.
+            return new Point(screenPoint.X - _virtualBounds.X, screenPoint.Y - _virtualBounds.Y);
+        }
+
+        private Point ToClient(Point framePoint)
+        {
+            return new Point(
+                (int)Math.Round(framePoint.X * _zoom + _zoomOffsetX),
+                (int)Math.Round(framePoint.Y * _zoom + _zoomOffsetY));
+        }
+
+        private Point ToFramePoint(Point clientPoint)
+        {
+            return new Point(
+                (int)Math.Round((clientPoint.X - _zoomOffsetX) / _zoom),
+                (int)Math.Round((clientPoint.Y - _zoomOffsetY) / _zoom));
+        }
+
+        private static int HighWord(IntPtr value)
+        {
+            // Wheel delta is a signed 16-bit value in the high word: one notch is normally 120.
+            return (short)((value.ToInt64() >> 16) & 0xFFFF);
         }
 
         private bool IsShiftDown()
@@ -620,7 +734,11 @@ namespace ScreenDict.UI.Selection
         private void DrawDimensionCapsule(Graphics g, Rectangle local, MonitorMetrics monitor)
         {
             int dpi = monitor.Dpi;
-            string text = local.Width.ToString() + " \u00D7 " + local.Height.ToString();
+            // The pill reports the captured pixels, which zoom does not change.
+            Rectangle frameRect = Rectangle.Intersect(NormalizeFrameSelection(),
+                new Rectangle(0, 0, _frozenFrame.Width, _frozenFrame.Height));
+            if (frameRect.Width <= 0 || frameRect.Height <= 0) frameRect = local;
+            string text = frameRect.Width.ToString() + " \u00D7 " + frameRect.Height.ToString();
             if (_initialForceSentence || IsShiftDown()) text += "  \u00B7  \u53E5\u8BD1";
 
             Size size = MeasurePill(g, text, _capsuleFont, dpi);
@@ -845,6 +963,10 @@ namespace ScreenDict.UI.Selection
 
             // The delegate field keeps the callback alive for as long as the hook is installed.
             _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, GetModuleHandle(null), 0);
+
+            // The overlay never takes focus, so the wheel can go to the window below unless the mouse is hooked.
+            if (_mouseProc == null) _mouseProc = OnLowLevelMouse;
+            _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, GetModuleHandle(null), 0);
         }
 
         private void UninstallKeyboardHook()
@@ -862,6 +984,35 @@ namespace ScreenDict.UI.Selection
             {
                 // Unhooking is best effort on shutdown.
             }
+
+            IntPtr mouse = _mouseHook;
+            _mouseHook = IntPtr.Zero;
+            if (mouse == IntPtr.Zero) return;
+
+            try
+            {
+                UnhookWindowsHookEx(mouse);
+            }
+            catch
+            {
+                // Unhooking is best effort on shutdown.
+            }
+        }
+
+        private IntPtr OnLowLevelMouse(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _active && wParam.ToInt32() == WM_MOUSEWHEEL)
+            {
+                MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                int delta = (short)((info.mouseData >> 16) & 0xFFFF);
+                if (delta != 0)
+                {
+                    PostToUiThread(delegate { ApplyZoom(delta); });
+                    return (IntPtr)1; // Swallow the wheel so the window below does not scroll.
+                }
+            }
+
+            return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
         private IntPtr OnLowLevelKeyboard(int nCode, IntPtr wParam, IntPtr lParam)
@@ -955,7 +1106,18 @@ namespace ScreenDict.UI.Selection
             public UIntPtr dwExtraInfo;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public int mouseData;
+            public int flags;
+            public int time;
+            public UIntPtr dwExtraInfo;
+        }
+
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+        private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy,
@@ -969,6 +1131,10 @@ namespace ScreenDict.UI.Selection
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc callback, IntPtr hMod,
+            uint threadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc callback, IntPtr hMod,
             uint threadId);
 
         [DllImport("user32.dll", SetLastError = true)]

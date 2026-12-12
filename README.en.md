@@ -36,6 +36,7 @@ ScreenDict is a lightweight screenshot translator and screen dictionary for Wind
 - **Automatic Dictionary Card for Single Words**: Capturing a single English word with `Alt+Z` opens a compact screen dictionary card with phonetics, definitions, examples, US/UK audio (`P`), and `S` to save to your local vocabulary.
 - **Single-Window Quick Launcher (`Alt+Q`)**: One overlay holds both the input box and the inline result card. A 350ms idle pause triggers auto-lookup (paused during IME composition; fires at ≥2 visible ASCII characters or ≥1 CJK character, while a single ASCII character waits for explicit `Enter`). The input takes focus; `Enter` renders results inside the same launcher without releasing focus, while `Esc` or the close button (`×`) hands focus back to your previous window (an outside click dismisses the launcher without taking focus back).
 - **Automatic Routing & Fallback**: A single plain-English ASCII word opens the dictionary card; Chinese text, multi-word phrases, punctuation, or forced `Shift+Enter` go to sentence translation. When the dictionary has no entry, the lookup falls back to sentence translation automatically and the card shows a `已回退翻译` badge.
+- **Wheel Zoom While Selecting**: Scroll the wheel during selection to zoom the frozen screenshot around the cursor (up to 8x, down to 0.1x) so you can hit small text precisely or see the whole layout. The size pill still reports the physical pixels actually captured; zoom never changes what gets cropped.
 - **Non-Interrupting No-Focus Result Overlays**: Both the in-place translation overlay and dictionary card use `WS_EX_NOACTIVATE` so they never steal focus from your active editor or browser. Outside clicks do not dismiss them (close explicitly via `Esc` or `×`), and both support no-activate dragging and Per-Monitor V2 high-DPI scaling.
 - **Built-In SM-2 Spaced Repetition & Vocabulary Manager**: Atomically persisted in local `vocab.json`, featuring in-session relearning steps for "Again" cards, answer-button interval previews, multi-step `Ctrl+Z` undo, auto-pronunciation toggle, and vocabulary search/deletion.
 
@@ -98,6 +99,7 @@ Open **设置 › 快捷键设置…** (Hotkey Settings) from the tray menu to c
 
 ### Overlay & Window Shortcuts
 
+- **Selection Overlay**: drag to select, scroll the wheel to zoom around the cursor, `Esc` to cancel.
 - **In-Place Overlay** (active only when the overlay or source window is foreground): `Tab` toggle original/translated, `C` copy all translations, drag blank area to move without activation, `Esc` or `×` to close.
 - **Dictionary Card** (active only when the card or source window is foreground): `C` copy, `S` save word, `P` pronounce, `→` / `Enter` expand, `←` collapse, `↑` / `↓` or wheel scroll, drag blank area to move without activation, `Esc` or `×` to close.
 - **Quick Launcher** (single overlay with inline card): `Enter` lookup, `Shift+Enter` force sentence, `Esc` close and restore the previous window, click outside to dismiss without stealing focus back, `Ctrl+S` save word, `Ctrl+P` pronounce, `Ctrl+C` copy (native copy while the input has a selection), `↑` / `↓` expand/collapse or scroll the card.
