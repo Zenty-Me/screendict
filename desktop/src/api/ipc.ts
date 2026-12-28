@@ -180,11 +180,14 @@ export function onSettingsTab(handler: (payload: SettingsTabEvent) => void): Pro
 }
 
 let currentAudio: HTMLAudioElement | null = null;
+let audioRequestSeq = 0;
 
 /** Stops the current pronunciation and plays the requested word's audio. */
 export async function playWordAudio(word: string, us?: boolean): Promise<boolean> {
   stopWordAudio();
+  const mySeq = ++audioRequestSeq;
   const result = await audioGetUrl(word, us);
+  if (mySeq !== audioRequestSeq) return false;
   if (!result.url) return false;
   const audio = new Audio(result.url);
   currentAudio = audio;
@@ -201,6 +204,7 @@ export async function playWordAudio(word: string, us?: boolean): Promise<boolean
 }
 
 export function stopWordAudio(): void {
+  audioRequestSeq++;
   if (!currentAudio) return;
   currentAudio.pause();
   currentAudio.removeAttribute("src");

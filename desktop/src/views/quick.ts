@@ -14,11 +14,53 @@ const ICON_SEARCH =
   '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>';
 const ICON_CLOSE = '<path d="M18 6L6 18"/><path d="M6 6l12 12"/>';
 
+const CJK_RANGES: Array<[number, number]> = [
+  [0x4e00, 0x9fff],
+  [0x3400, 0x4dbf],
+  [0xf900, 0xfaff],
+  [0x20000, 0x2a6df],
+  [0x2a700, 0x2b73f],
+  [0x2b740, 0x2b81f],
+  [0x2b820, 0x2ceaf],
+  [0x2ceb0, 0x2ebef],
+  [0x2ebf0, 0x2ee5f],
+  [0x2f800, 0x2fa1f],
+  [0x30000, 0x3134f],
+  [0x31350, 0x323af],
+  [0x3041, 0x3096],
+  [0x309d, 0x309f],
+  [0x30a1, 0x30fa],
+  [0x30fc, 0x30ff],
+  [0x31f0, 0x31ff],
+  [0xff66, 0xff9f],
+  [0x1b000, 0x1b0ff],
+  [0x1b100, 0x1b12f],
+  [0x1b130, 0x1b16f],
+  [0xac00, 0xd7af],
+  [0x1100, 0x11ff],
+  [0x3130, 0x318f],
+  [0xa960, 0xa97f],
+  [0xd7b0, 0xd7ff],
+  [0xffa0, 0xffdc],
+];
+
+function isCjkScalar(cp: number): boolean {
+  return CJK_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi);
+}
+
 function meetsThreshold(text: string): boolean {
-  const cjk = text.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g);
-  if (cjk && cjk.length >= 1) return true;
-  const ascii = text.match(/[\x21-\x7e]/g);
-  return !!ascii && ascii.length >= 2;
+  let ascii = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (cp > 0x20 && cp <= 0x7e) {
+      ascii++;
+      if (ascii >= 2) return true;
+      continue;
+    }
+    if (isCjkScalar(cp)) return true;
+  }
+  return false;
 }
 
 export function mountQuick(root: HTMLElement): void {
@@ -61,7 +103,8 @@ export function mountQuick(root: HTMLElement): void {
 
   let composing = false;
   let debounceTimer: number | null = null;
-  let requestSeq = 0;
+  let querySeq = 0;
+  let lookupActive = false;
   let lastQuery = "";
   let lastForceSentence = false;
   let lastUsAudio = true;
@@ -86,9 +129,15 @@ export function mountQuick(root: HTMLElement): void {
     }
   }
 
-  function cancelLookup(): void {
-    requestSeq++;
+  function cancelActiveLookup(): void {
+    if (!lookupActive) return;
+    lookupActive = false;
     void lookupCancel().catch((err) => console.warn("lookup_cancel failed", err));
+  }
+
+  function invalidateLookup(): void {
+    querySeq++;
+    cancelActiveLookup();
   }
 
   function updateClearVisibility(): void {
@@ -97,15 +146,17 @@ export function mountQuick(root: HTMLElement): void {
 
   function resetResult(): void {
     clearDebounce();
-    cancelLookup();
+    invalidateLookup();
     hideResult();
     lastQuery = "";
   }
 
   async function runLookup(text: string, forceSentence: boolean): Promise<void> {
-    const seq = ++requestSeq;
+    const seq = ++querySeq;
     lastQuery = text;
     lastForceSentence = forceSentence;
+    const wasActive = lookupActive;
+    lookupActive = true;
     showResult();
     card.update({
       requestId: -seq,
@@ -121,18 +172,22 @@ export function mountQuick(root: HTMLElement): void {
       usAudio: lastUsAudio,
     });
     try {
-      await lookupCancel().catch((err) => console.warn("lookup_cancel failed", err));
-      if (seq !== requestSeq) return;
+      if (wasActive) {
+        await lookupCancel().catch((err) => console.warn("lookup_cancel failed", err));
+        if (seq !== querySeq) return;
+      }
       const result = await lookupText({
         text,
         forceSentence,
         targetWindow: "quick",
       });
-      if (seq !== requestSeq) return;
+      if (seq !== querySeq) return;
+      lookupActive = false;
       lastUsAudio = result.usAudio;
       card.update(result);
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (seq !== querySeq) return;
+      lookupActive = false;
       card.update({
         requestId: -seq,
         query: text,
@@ -151,15 +206,20 @@ export function mountQuick(root: HTMLElement): void {
 
   function handleInput(): void {
     updateClearVisibility();
-    if (composing) return;
-    const text = input.value.trim();
     clearDebounce();
+    querySeq++;
+    cancelActiveLookup();
+    const text = input.value.trim();
+    if (text !== lastQuery) {
+      hideResult();
+      lastQuery = "";
+    }
+    if (composing) return;
     if (!text) {
       resetResult();
       return;
     }
     if (!meetsThreshold(text)) {
-      cancelLookup();
       hideResult();
       lastQuery = "";
       return;
@@ -178,9 +238,24 @@ export function mountQuick(root: HTMLElement): void {
     input.focus();
   }
 
+  function handleEscape(): void {
+    if (input.value.length > 0) {
+      clearInput();
+    } else {
+      resetResult();
+      hide();
+    }
+  }
+
   input.addEventListener("compositionstart", () => {
     composing = true;
     clearDebounce();
+    querySeq++;
+    cancelActiveLookup();
+    if (input.value.trim() !== lastQuery) {
+      hideResult();
+      lastQuery = "";
+    }
   });
   input.addEventListener("compositionend", () => {
     composing = false;
@@ -198,25 +273,19 @@ export function mountQuick(root: HTMLElement): void {
       void runLookup(text, e.shiftKey);
     } else if (e.key === "Escape") {
       e.preventDefault();
-      if (input.value.length > 0) {
-        clearInput();
-      } else {
-        resetResult();
-        hide();
-      }
+      handleEscape();
     }
   });
 
-  clearBtn.addEventListener("click", clearInput);
+  clearBtn.addEventListener("click", () => {
+    resetResult();
+    hide();
+  });
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && document.activeElement !== input) {
       e.preventDefault();
-      if (input.value.length > 0) clearInput();
-      else {
-        resetResult();
-        hide();
-      }
+      handleEscape();
     }
   });
 

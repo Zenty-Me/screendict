@@ -111,6 +111,10 @@ export class LookupCard {
     const msg = h("div", "error-message");
     msg.append(iconSvg(ICON_ALERT, 18), h("span", "", errorText(p.error, p.errorMessage)));
     wrap.appendChild(msg);
+    if (!p.query.trim()) {
+      wrap.appendChild(h("div", "lookup-inline-empty", "请重新框选"));
+      return wrap;
+    }
     if (this.options.retry) {
       const retry = h("button", "btn btn-secondary btn-sm lookup-retry-btn");
       retry.type = "button";

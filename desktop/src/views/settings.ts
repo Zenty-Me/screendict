@@ -89,6 +89,7 @@ export function mountSettings(root: HTMLElement): void {
   let testingOpenAi = false;
   let testResult: OpenAiTestResult | null = null;
   let checkingUpdate = false;
+  let pendingAutoCheckUpdate = false;
   let updateResult: UpdateCheckResult | null = null;
   let updateError: string | null = null;
 
@@ -160,16 +161,18 @@ export function mountSettings(root: HTMLElement): void {
     min: number,
     step: number,
     onChange: (value: number) => void,
+    max?: number,
   ): HTMLInputElement {
     const input = h("input", "text-input number-input");
     input.type = "number";
     input.min = String(min);
+    if (max !== undefined) input.max = String(max);
     input.step = String(step);
     let current = value;
     input.value = String(current);
     input.addEventListener("change", () => {
       const n = Number(input.value);
-      if (Number.isFinite(n) && n >= min) {
+      if (Number.isFinite(n) && n >= min && (max === undefined || n <= max)) {
         current = Math.floor(n);
         input.value = String(current);
         onChange(current);
@@ -426,10 +429,10 @@ export function mountSettings(root: HTMLElement): void {
         ),
         settingRow(
           "请求超时",
-          "单位毫秒，范围 1000–60000",
-          numberInput(s.openAiTimeoutMs, 1000, 500, (v) => {
-            s.openAiTimeoutMs = Math.min(60000, v);
-          }),
+          "单位毫秒，范围 4000–120000",
+          numberInput(s.openAiTimeoutMs, 4000, 500, (v) => {
+            s.openAiTimeoutMs = Math.min(120000, v);
+          }, 120000),
         ),
       );
 
@@ -521,6 +524,13 @@ export function mountSettings(root: HTMLElement): void {
       loadError = errorDetail(err);
     }
     renderBody();
+    maybeAutoCheckUpdate();
+  }
+
+  function maybeAutoCheckUpdate(): void {
+    if (!pendingAutoCheckUpdate || loading || !draft) return;
+    pendingAutoCheckUpdate = false;
+    void checkUpdate();
   }
 
   async function save(): Promise<void> {
@@ -532,23 +542,23 @@ export function mountSettings(root: HTMLElement): void {
     }
     if (
       draft.translationProvider === "openai" &&
-      (draft.openAiTimeoutMs < 1000 || draft.openAiTimeoutMs > 60000)
+      (draft.openAiTimeoutMs < 4000 || draft.openAiTimeoutMs > 120000)
     ) {
       setTab("translation");
-      toast("OpenAI 请求超时需在 1000–60000 毫秒之间", "error");
+      toast("OpenAI 请求超时需在 4000–120000 毫秒之间", "error");
       return;
     }
     saving = true;
     updateSaveButton();
     try {
       const saved = await settingsSave({ ...draft });
-      draft = saved;
+      Object.assign(draft, saved);
       toast("设置已保存", "success");
     } catch (err) {
       toast(`保存失败：${errorDetail(err)}`, "error");
     } finally {
       saving = false;
-      updateSaveButton();
+      renderBody();
     }
   }
 
@@ -653,7 +663,13 @@ export function mountSettings(root: HTMLElement): void {
   void init();
 
   void onSettingsTab((payload) => {
-    setTab(payload.tab);
+    if (payload.autoCheckUpdate) {
+      setTab("general");
+      pendingAutoCheckUpdate = true;
+      maybeAutoCheckUpdate();
+    } else {
+      setTab(payload.tab);
+    }
   }).catch((err) => {
     toast(`监听设置页切换失败：${errorDetail(err)}`, "error");
   });

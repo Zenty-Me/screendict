@@ -312,14 +312,24 @@ export function mountInPlace(root: HTMLElement): void {
   updateModeButtons();
   applyZoom();
 
-  void inplaceGetPayload()
-    .then((p) => {
+  let receivedEvent = false;
+  void (async () => {
+    try {
+      await onInPlaceUpdated((p) => {
+        receivedEvent = true;
+        applyPayload(p);
+      });
+    } catch (err) {
+      showError(`监听翻译更新失败：${errorDetail(err)}`);
+      return;
+    }
+    try {
+      const p = await inplaceGetPayload();
+      if (receivedEvent) return;
       if (p) applyPayload(p);
       else showError("未获取到截图翻译数据");
-    })
-    .catch((err) => showError(`获取截图翻译数据失败：${errorDetail(err)}`));
-
-  void onInPlaceUpdated((p) => applyPayload(p)).catch((err) => {
-    showError(`监听翻译更新失败：${errorDetail(err)}`);
-  });
+    } catch (err) {
+      if (!receivedEvent) showError(`获取截图翻译数据失败：${errorDetail(err)}`);
+    }
+  })();
 }

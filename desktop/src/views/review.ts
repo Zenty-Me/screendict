@@ -36,6 +36,32 @@ const ICON_REFRESH =
 
 type Tab = "review" | "vocab";
 
+interface UndoEntry {
+  snapshot: GradeSnapshot;
+  previousItems: VocabItem[];
+  key: string;
+  wasGraded: boolean;
+}
+
+function normalizeWordKey(raw: string): string {
+  let text = raw.normalize("NFC").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  let prev = text;
+  do {
+    prev = text;
+    text = text.replace(/([A-Za-z])-\s*\n\s*([A-Za-z])/g, "$1$2");
+  } while (text !== prev);
+  text = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[\u2018\u2019\u02bc]/g, "'");
+  if (!text) return "";
+  return text.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "").toLowerCase();
+}
+
 export function mountReview(root: HTMLElement): void {
   root.replaceChildren();
   const el = h("div", "review-root");
@@ -112,7 +138,8 @@ export function mountReview(root: HTMLElement): void {
   let previewSeq = 0;
   let sessionSeq = 0;
   let busy = false;
-  let undoSnapshot: GradeSnapshot | null = null;
+  const undoStack: UndoEntry[] = [];
+  const gradedThisSession = new Set<string>();
 
   let vocabItems: VocabItem[] = [];
   let vocabLoading = false;
@@ -134,7 +161,7 @@ export function mountReview(root: HTMLElement): void {
     const s = session;
     dueCount.textContent = String(s?.totalDue ?? 0);
     totalVocabEl.textContent = s ? `词库共 ${s.totalVocab} 词` : "";
-    undoBtn.disabled = !undoSnapshot || busy;
+    undoBtn.disabled = undoStack.length === 0 || busy;
 
     if (s) {
       const newPct = s.dailyNewLimit > 0 ? Math.min(100, (s.usage.newUsed / s.dailyNewLimit) * 100) : 0;
@@ -305,13 +332,14 @@ export function mountReview(root: HTMLElement): void {
     }
   }
 
-  function applySession(next: ReviewSessionPayload): void {
+  function applySession(next: ReviewSessionPayload, forceReset = false): void {
     const nextWord = next.dueItems[0]?.word ?? "";
-    if (nextWord !== currentWord) {
+    if (forceReset || nextWord !== currentWord) {
       currentWord = nextWord;
       revealed = false;
       preview = null;
       previewSeq++;
+      previewLoading = false;
     }
     session = next;
     loadingSession = false;
@@ -361,12 +389,32 @@ export function mountReview(root: HTMLElement): void {
     if (!session || busy) return;
     const item = session.dueItems[0];
     if (!item) return;
+    const key = normalizeWordKey(item.word);
+    const wasGraded = gradedThisSession.has(key);
     busy = true;
     renderReview();
     try {
-      const receipt = await reviewGrade(item.word, q, true);
-      undoSnapshot = receipt.before;
-      await loadSession(false);
+      const receipt = await reviewGrade(item.word, q, !wasGraded);
+      undoStack.push({
+        snapshot: receipt.before,
+        previousItems: session.dueItems,
+        key,
+        wasGraded,
+      });
+      gradedThisSession.add(key);
+      const remaining = session.dueItems.slice(1);
+      if (q === 1) {
+        remaining.splice(Math.min(2, remaining.length), 0, receipt.after);
+      }
+      applySession(
+        {
+          ...session,
+          dueItems: remaining,
+          totalDue: wasGraded ? session.totalDue : Math.max(0, session.totalDue - 1),
+          usage: receipt.usage,
+        },
+        true,
+      );
     } catch (err) {
       toast(`评分失败：${errorDetail(err)}`, "error");
     } finally {
@@ -376,14 +424,15 @@ export function mountReview(root: HTMLElement): void {
   }
 
   async function undo(): Promise<void> {
-    if (!undoSnapshot || busy) return;
-    const snapshot = undoSnapshot;
+    if (undoStack.length === 0 || busy) return;
+    const entry = undoStack[undoStack.length - 1];
     busy = true;
     renderReview();
     try {
-      const next = await reviewUndo(snapshot);
-      undoSnapshot = null;
-      applySession(next);
+      const next = await reviewUndo(entry.snapshot);
+      undoStack.pop();
+      if (!entry.wasGraded) gradedThisSession.delete(entry.key);
+      applySession({ ...next, dueItems: entry.previousItems }, true);
     } catch (err) {
       toast(`撤销失败：${errorDetail(err)}`, "error");
     } finally {
@@ -399,6 +448,9 @@ export function mountReview(root: HTMLElement): void {
       const ok = await vocabDelete(word);
       if (ok) {
         toast(`已删除「${word}」`, "success");
+        undoStack.length = 0;
+        gradedThisSession.delete(normalizeWordKey(word));
+        renderReview();
         void loadVocab(searchInput.value, false);
         void loadSession(false);
       } else {
@@ -566,6 +618,8 @@ export function mountReview(root: HTMLElement): void {
   void loadSession(true);
 
   void onReviewRefresh(() => {
+    undoStack.length = 0;
+    renderReview();
     void loadSession(false);
     if (activeTab === "vocab") {
       void loadVocab(searchInput.value, false);

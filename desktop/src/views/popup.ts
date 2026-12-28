@@ -48,6 +48,9 @@ export function mountPopup(root: HTMLElement): void {
 
   let current: LookupPayload | null = null;
   let syntheticSeq = 0;
+  let retryToken = 0;
+  let popupEventVersion = 0;
+  let receivedEvent = false;
 
   const card = new LookupCard({
     retry: () => {
@@ -97,15 +100,17 @@ export function mountPopup(root: HTMLElement): void {
       error: "none",
       errorMessage: "",
     };
+    const token = ++retryToken;
+    const eventVersion = popupEventVersion;
     applyPayload(synthetic);
     try {
-      const result = await lookupText({
+      await lookupText({
         text: query,
         forceSentence: base.intent === "sentence",
         targetWindow: "popup",
       });
-      applyPayload(result);
     } catch (err) {
+      if (token !== retryToken || popupEventVersion !== eventVersion) return;
       applyPayload({
         ...synthetic,
         requestId: -++syntheticSeq,
@@ -160,8 +165,20 @@ export function mountPopup(root: HTMLElement): void {
   observer.observe(el);
   observer.observe(card.element);
 
-  void popupGetPayload()
-    .then((p) => {
+  void (async () => {
+    try {
+      await onPopupUpdated((p) => {
+        receivedEvent = true;
+        popupEventVersion++;
+        applyPayload(p);
+      });
+    } catch (err) {
+      toast(`监听查询更新失败：${errorDetail(err)}`, "error");
+      return;
+    }
+    try {
+      const p = await popupGetPayload();
+      if (receivedEvent) return;
       if (p) applyPayload(p);
       else {
         updateSource(null);
@@ -180,8 +197,8 @@ export function mountPopup(root: HTMLElement): void {
         });
         scheduleResize();
       }
-    })
-    .catch((err) => {
+    } catch (err) {
+      if (receivedEvent) return;
       card.update({
         requestId: -++syntheticSeq,
         query: "",
@@ -196,9 +213,6 @@ export function mountPopup(root: HTMLElement): void {
         usAudio: true,
       });
       scheduleResize();
-    });
-
-  void onPopupUpdated((p) => applyPayload(p)).catch((err) => {
-    toast(`监听查询更新失败：${errorDetail(err)}`, "error");
-  });
+    }
+  })();
 }

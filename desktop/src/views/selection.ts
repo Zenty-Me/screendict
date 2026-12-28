@@ -83,10 +83,15 @@ export function mountSelection(root: HTMLElement): void {
     dimRight.style.cssText = "display:none";
   }
 
+  function hideSelectionBox(): void {
+    selBox.classList.add("is-hidden");
+    badge.classList.add("is-hidden");
+  }
+
   function renderSelection(): void {
     const { x, y, w, h } = selectionCssRect();
-    if (w <= 0 && h <= 0) {
-      resetSelection();
+    if (w <= 0 || h <= 0) {
+      hideSelectionBox();
       return;
     }
     const vw = el.clientWidth;
@@ -101,6 +106,10 @@ export function mountSelection(root: HTMLElement): void {
     setRectStyle(dimBottom, 0, y + h, vw, Math.max(0, vh - (y + h)));
     setRectStyle(dimLeft, 0, y, Math.max(0, x), h);
     setRectStyle(dimRight, x + w, y, Math.max(0, vw - (x + w)), h);
+    dimTop.style.display = "";
+    dimBottom.style.display = "";
+    dimLeft.style.display = "";
+    dimRight.style.display = "";
 
     const physW = Math.round(w * sx);
     const physH = Math.round(h * sy);
@@ -211,14 +220,24 @@ export function mountSelection(root: HTMLElement): void {
   img.classList.add("is-hidden");
   hint.textContent = "正在准备截屏…";
 
-  void selectionGetPayload()
-    .then((p) => {
+  let receivedEvent = false;
+  void (async () => {
+    try {
+      await onSelectionUpdated((p) => {
+        receivedEvent = true;
+        applyPayload(p);
+      });
+    } catch (err) {
+      showError(`监听截屏更新失败：${errorDetail(err)}`);
+      return;
+    }
+    try {
+      const p = await selectionGetPayload();
+      if (receivedEvent) return;
       if (p) applyPayload(p);
       else showError("未获取到截屏数据，请按 Esc 取消后重试");
-    })
-    .catch((err) => showError(`获取截屏失败：${errorDetail(err)}`));
-
-  void onSelectionUpdated((p) => applyPayload(p)).catch((err) => {
-    showError(`监听截屏更新失败：${errorDetail(err)}`);
-  });
+    } catch (err) {
+      if (!receivedEvent) showError(`获取截屏失败：${errorDetail(err)}`);
+    }
+  })();
 }
