@@ -12,7 +12,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::app::state::{parse_data_dir_arg, AppState, RegisteredShortcuts};
 use crate::app::windows::{
-    open_quick_window, open_review_window, open_settings_window, start_capture_flow,
+    open_quick_window, open_review_window, open_settings_window_with_options, start_capture_flow,
 };
 use crate::core::contracts::AppSettings;
 use crate::platform::hotkey::{to_tauri_shortcut, MOD_SHIFT};
@@ -178,12 +178,50 @@ fn try_register_plan(app: &AppHandle, plan: &ShortcutPlan) -> Result<RegisteredS
     register_one_shortcut(app, &plan.capture, HotkeyAction::Capture)?;
     registered.capture = Some(plan.capture.clone());
     if let Some(force_key) = &plan.force_inplace {
-        register_one_shortcut(app, force_key, HotkeyAction::ForceInplace)?;
-        registered.force_inplace = Some(force_key.clone());
+        match register_one_shortcut(app, force_key, HotkeyAction::ForceInplace) {
+            Ok(()) => registered.force_inplace = Some(force_key.clone()),
+            Err(err) => {
+                eprintln!("[ScreenDict] {err}（已跳过派生快捷键，继续注册其它快捷键）")
+            }
+        }
     }
     register_one_shortcut(app, &plan.quick, HotkeyAction::Quick)?;
     registered.quick = Some(plan.quick.clone());
     Ok(registered)
+}
+
+pub(crate) fn restore_registered_shortcuts(
+    app: &AppHandle,
+    state: &AppState,
+    previous: &RegisteredShortcuts,
+) -> Vec<String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    let mut restored = RegisteredShortcuts::default();
+    let mut errors = Vec::new();
+    let entries = [
+        (previous.capture.as_deref(), HotkeyAction::Capture),
+        (previous.force_inplace.as_deref(), HotkeyAction::ForceInplace),
+        (previous.quick.as_deref(), HotkeyAction::Quick),
+    ];
+    for (key, action) in entries {
+        let Some(key) = key else {
+            continue;
+        };
+        match register_one_shortcut(app, key, action) {
+            Ok(()) => match action {
+                HotkeyAction::Capture => restored.capture = Some(key.to_string()),
+                HotkeyAction::ForceInplace => restored.force_inplace = Some(key.to_string()),
+                HotkeyAction::Quick => restored.quick = Some(key.to_string()),
+            },
+            Err(err) => errors.push(err),
+        }
+    }
+    *state
+        .registered_shortcuts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = restored;
+    errors
 }
 
 /// Settings-save registration is strict and atomic: any failure restores the previous shortcuts.
@@ -193,7 +231,11 @@ pub fn apply_hotkeys_for_settings(
     settings: &AppSettings,
 ) -> Result<(), String> {
     let plan = build_shortcut_plan(settings)?;
-    let previous_plan = build_shortcut_plan(&state.current_settings()).ok();
+    let previous = state
+        .registered_shortcuts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
     match try_register_plan(app, &plan) {
@@ -205,16 +247,15 @@ pub fn apply_hotkeys_for_settings(
             Ok(())
         }
         Err(err) => {
-            let _ = gs.unregister_all();
-            let restored = previous_plan
-                .as_ref()
-                .and_then(|plan| try_register_plan(app, plan).ok())
-                .unwrap_or_default();
-            *state
-                .registered_shortcuts
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = restored;
-            Err(err)
+            let restore_errors = restore_registered_shortcuts(app, state, &previous);
+            if restore_errors.is_empty() {
+                Err(err)
+            } else {
+                Err(format!(
+                    "{err}; 恢复旧快捷键失败: {}",
+                    restore_errors.join("; ")
+                ))
+            }
         }
     }
 }
@@ -252,8 +293,8 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 open_quick_window(app, &st);
             }
             "review" => open_review_window(app),
-            "settings" => open_settings_window(app, "general", false),
-            "update" => open_settings_window(app, "general", true),
+            "settings" => open_settings_window_with_options(app, "general", false),
+            "update" => open_settings_window_with_options(app, "general", true),
             "quit" => app.exit(0),
             _ => {}
         })
