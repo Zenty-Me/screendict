@@ -204,6 +204,7 @@ pub async fn selection_submit(
             dpi_scale,
             true,
             force_sentence,
+            false,
         )
         .await;
     });
@@ -243,6 +244,7 @@ async fn run_ocr_and_translate(
     dpi_scale: f64,
     use_cache: bool,
     force_sentence: bool,
+    from_inplace: bool,
 ) {
     let settings = state.current_settings();
     let ocr_res = state
@@ -253,20 +255,39 @@ async fn run_ocr_and_translate(
         return;
     }
     if !ocr_res.error.is_ok() {
-        let payload = LookupPayload {
-            request_id: req_id,
-            query: String::new(),
-            intent: LookupIntent::Empty,
-            loading: false,
-            word: None,
-            translation: None,
-            saved_in_vocab: false,
-            error: ocr_res.error,
-            error_message: ocr_res.error.user_message_zh().to_string(),
-            source: String::new(),
-            us_audio: settings.us_audio,
-        };
-        publish_popup_if_latest(&app, &state, req_id, payload, Some(anchor));
+        if from_inplace {
+            let payload = InPlacePayload {
+                request_id: req_id,
+                crop_id: crop_id.clone(),
+                crop_url: protocol_url(&format!("crop/{crop_id}")),
+                crop_width: crop_w,
+                crop_height: crop_h,
+                dpi_scale,
+                loading: false,
+                blocks: Vec::new(),
+                source_text: String::new(),
+                translated_text: String::new(),
+                source: String::new(),
+                error: ocr_res.error,
+                error_message: ocr_res.error.user_message_zh().to_string(),
+            };
+            publish_inplace_if_latest(&app, &state, req_id, payload, None);
+        } else {
+            let payload = LookupPayload {
+                request_id: req_id,
+                query: String::new(),
+                intent: LookupIntent::Empty,
+                loading: false,
+                word: None,
+                translation: None,
+                saved_in_vocab: false,
+                error: ocr_res.error,
+                error_message: ocr_res.error.user_message_zh().to_string(),
+                source: String::new(),
+                us_audio: settings.us_audio,
+            };
+            publish_popup_if_latest(&app, &state, req_id, payload, Some(anchor));
+        }
         return;
     }
 
@@ -285,20 +306,39 @@ async fn run_ocr_and_translate(
 
     let cleaned = clean_ocr_text(&layout.text);
     if cleaned.is_empty() {
-        let payload = LookupPayload {
-            request_id: req_id,
-            query: String::new(),
-            intent: LookupIntent::Empty,
-            loading: false,
-            word: None,
-            translation: None,
-            saved_in_vocab: false,
-            error: ErrorCode::OcrEmpty,
-            error_message: ErrorCode::OcrEmpty.user_message_zh().to_string(),
-            source: String::new(),
-            us_audio: settings.us_audio,
-        };
-        publish_popup_if_latest(&app, &state, req_id, payload, Some(anchor));
+        if from_inplace {
+            let payload = InPlacePayload {
+                request_id: req_id,
+                crop_id: crop_id.clone(),
+                crop_url: protocol_url(&format!("crop/{crop_id}")),
+                crop_width: crop_w,
+                crop_height: crop_h,
+                dpi_scale,
+                loading: false,
+                blocks: Vec::new(),
+                source_text: String::new(),
+                translated_text: String::new(),
+                source: String::new(),
+                error: ErrorCode::OcrEmpty,
+                error_message: ErrorCode::OcrEmpty.user_message_zh().to_string(),
+            };
+            publish_inplace_if_latest(&app, &state, req_id, payload, None);
+        } else {
+            let payload = LookupPayload {
+                request_id: req_id,
+                query: String::new(),
+                intent: LookupIntent::Empty,
+                loading: false,
+                word: None,
+                translation: None,
+                saved_in_vocab: false,
+                error: ErrorCode::OcrEmpty,
+                error_message: ErrorCode::OcrEmpty.user_message_zh().to_string(),
+                source: String::new(),
+                us_audio: settings.us_audio,
+            };
+            publish_popup_if_latest(&app, &state, req_id, payload, Some(anchor));
+        }
         return;
     }
 
@@ -685,8 +725,8 @@ pub fn inplace_get_payload(state: State<'_, Arc<AppState>>) -> Option<InPlacePay
 pub async fn inplace_retry(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-    expected_request_id: Option<u64>,
-    crop_id: Option<String>,
+    expected_request_id: u64,
+    crop_id: String,
 ) -> Result<(), String> {
     let crop = state
         .current_crop
@@ -696,18 +736,11 @@ pub async fn inplace_retry(
     let Some(crop) = crop else {
         return Err("没有可重试的截图翻译".to_string());
     };
-    if let Some(expected_crop_id) = crop_id.as_deref() {
-        if crop.id != expected_crop_id {
-            return Ok(());
-        }
+    if crop.id != crop_id {
+        return Ok(());
     }
-    let (req_id, cancel) = if let Some(expected) = expected_request_id {
-        let Some(pair) = state.begin_capture_if_current(expected) else {
-            return Ok(());
-        };
-        pair
-    } else {
-        state.begin_capture_cancelable()
+    let Some((req_id, cancel)) = state.begin_capture_if_current(expected_request_id) else {
+        return Ok(());
     };
     let app_clone = app.clone();
     let state_arc = state.inner().clone();
@@ -729,6 +762,7 @@ pub async fn inplace_retry(
             crop.dpi_scale,
             false,
             force_sentence,
+            true,
         )
         .await;
     });

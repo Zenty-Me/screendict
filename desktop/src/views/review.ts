@@ -144,7 +144,7 @@ export function mountReview(root: HTMLElement): void {
   let previewSeq = 0;
   let sessionSeq = 0;
   let busy = false;
-  let activeRefreshes = 0;
+  let currentRefreshSeq: number | null = null;
   let refreshQueued = false;
   const undoStack: UndoEntry[] = [];
   const repractice = new Map<string, RepracticeEntry>();
@@ -435,7 +435,7 @@ export function mountReview(root: HTMLElement): void {
     }
     undoStack.length = 0;
     const seq = ++sessionSeq;
-    activeRefreshes++;
+    currentRefreshSeq = seq;
     try {
       const [next, vocab] = await Promise.all([reviewGetSession(), vocabList()]);
       if (seq !== sessionSeq || busy) return;
@@ -451,7 +451,9 @@ export function mountReview(root: HTMLElement): void {
         renderReview();
       }
     } finally {
-      activeRefreshes--;
+      if (currentRefreshSeq === seq) {
+        currentRefreshSeq = null;
+      }
     }
   }
 
@@ -471,7 +473,10 @@ export function mountReview(root: HTMLElement): void {
     const key = normalizeWordKey(item.word);
     const activeRepractice = isActiveRepracticeCard(key, item.addedAt);
     const previousRepractice = repractice.get(key) ?? null;
-    if (activeRefreshes > 0) refreshQueued = true;
+    if (currentRefreshSeq !== null && currentRefreshSeq === sessionSeq) {
+      refreshQueued = true;
+    }
+    currentRefreshSeq = null;
     sessionSeq++;
     busy = true;
     renderReview();
@@ -538,7 +543,10 @@ export function mountReview(root: HTMLElement): void {
   async function undo(): Promise<void> {
     if (undoStack.length === 0 || busy) return;
     const entry = undoStack[undoStack.length - 1];
-    if (activeRefreshes > 0) refreshQueued = true;
+    if (currentRefreshSeq !== null && currentRefreshSeq === sessionSeq) {
+      refreshQueued = true;
+    }
+    currentRefreshSeq = null;
     sessionSeq++;
     busy = true;
     renderReview();

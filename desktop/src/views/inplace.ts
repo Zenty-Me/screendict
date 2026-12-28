@@ -273,9 +273,25 @@ export function mountInPlace(root: HTMLElement): void {
     });
   }
 
+  function reloadPayload(): void {
+    hideError();
+    void inplaceGetPayload()
+      .then((p) => {
+        if (p) acceptPayload(p);
+        else showError("未获取到截图翻译数据");
+      })
+      .catch((err) => {
+        showError(`获取截图翻译数据失败：${errorDetail(err)}`);
+      });
+  }
+
   function retry(): void {
-    const reqId = payload?.requestId;
-    const cropId = payload?.cropId;
+    if (!payload) {
+      reloadPayload();
+      return;
+    }
+    const reqId = payload.requestId;
+    const cropId = payload.cropId;
     shimmer.classList.remove("is-hidden");
     hideError();
     void inplaceRetry(reqId, cropId).catch((err) => {

@@ -68,8 +68,8 @@ export function inplaceGetPayload(): Promise<InPlacePayload | null> {
 }
 
 export function inplaceRetry(
-  expectedRequestId?: number,
-  cropId?: string,
+  expectedRequestId: number,
+  cropId: string,
 ): Promise<void> {
   return invoke<void>("inplace_retry", { expectedRequestId, cropId });
 }
