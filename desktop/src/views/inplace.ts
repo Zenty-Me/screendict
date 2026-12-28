@@ -197,6 +197,7 @@ export function mountInPlace(root: HTMLElement): void {
   function updateModeButtons(): void {
     originalBtn.classList.toggle("is-active", showOriginal);
     translationBtn.classList.toggle("is-active", !showOriginal);
+    overlay.classList.toggle("is-hidden", showOriginal);
   }
 
   function applyZoom(): void {

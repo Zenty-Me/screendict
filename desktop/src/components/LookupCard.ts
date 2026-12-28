@@ -57,6 +57,16 @@ export class LookupCard {
     }
   }
 
+  toggleSave(): void {
+    void this.handleToggleSave();
+  }
+
+  playAudio(): void {
+    const p = this.payload;
+    if (!p?.word) return;
+    void this.playAudioFor(p, p.usAudio);
+  }
+
   private isSaved(p: LookupPayload): boolean {
     if (this.savedOverride && this.savedOverride.requestId === p.requestId) {
       return this.savedOverride.saved;
@@ -138,7 +148,7 @@ export class LookupCard {
     saveBtn.disabled = this.saving;
     saveBtn.title = saved ? "从词库移除" : "收藏到词库";
     saveBtn.append(iconSvg(ICON_STAR, 15), h("span", "", saved ? "已收藏" : "收藏"));
-    saveBtn.addEventListener("click", () => void this.toggleSave());
+    saveBtn.addEventListener("click", () => this.toggleSave());
     head.appendChild(saveBtn);
     wrap.appendChild(head);
 
@@ -156,7 +166,7 @@ export class LookupCard {
         h("span", "phonetic-text", entry.phone ? `/${entry.phone}/` : "—"),
         iconSvg(ICON_SPEAKER, 14),
       );
-      pill.addEventListener("click", () => void this.playAudio(p, entry.us));
+      pill.addEventListener("click", () => void this.playAudioFor(p, entry.us));
       phones.appendChild(pill);
     }
     wrap.appendChild(phones);
@@ -283,7 +293,7 @@ export class LookupCard {
     }, 1200);
   }
 
-  private async playAudio(p: LookupPayload, us: boolean): Promise<void> {
+  private async playAudioFor(p: LookupPayload, us: boolean): Promise<void> {
     const word = p.word?.word ?? p.query.trim();
     if (!word) return;
     try {
@@ -294,7 +304,7 @@ export class LookupCard {
     }
   }
 
-  private async toggleSave(): Promise<void> {
+  private async handleToggleSave(): Promise<void> {
     const p = this.payload;
     const word = p?.word;
     if (!p || !word || this.saving) return;
@@ -316,8 +326,11 @@ export class LookupCard {
       if (ok) {
         this.savedOverride = { requestId: p.requestId, saved: !wasSaved };
         toast(wasSaved ? "已移出词库" : "已收藏到词库", "success");
+      } else if (wasSaved) {
+        this.savedOverride = { requestId: p.requestId, saved: false };
+        toast("该词已不在词库中", "info");
       } else {
-        toast(wasSaved ? "移出词库失败" : "收藏失败，请稍后重试", "error");
+        toast("收藏失败，请稍后重试", "error");
       }
     } catch (err) {
       toast(`操作失败：${errorDetail(err)}`, "error");

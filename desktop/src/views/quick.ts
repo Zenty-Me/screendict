@@ -114,6 +114,7 @@ export function mountQuick(root: HTMLElement): void {
   let saveTimer: number | null = null;
   let rafId = 0;
   let lastWindowHeight = 0;
+  let wordVisible = false;
 
   function scheduleResize(): void {
     if (rafId) return;
@@ -145,6 +146,7 @@ export function mountQuick(root: HTMLElement): void {
 
   function hideResult(): void {
     resultWrap.classList.add("is-hidden");
+    wordVisible = false;
     scheduleResize();
   }
 
@@ -183,6 +185,7 @@ export function mountQuick(root: HTMLElement): void {
     lastForceSentence = forceSentence;
     const wasActive = lookupActive;
     lookupActive = true;
+    wordVisible = false;
     showResult();
     card.update({
       requestId: -seq,
@@ -211,11 +214,13 @@ export function mountQuick(root: HTMLElement): void {
       if (seq !== querySeq) return;
       lookupActive = false;
       lastUsAudio = result.usAudio;
+      wordVisible = result.word !== null;
       card.update(result);
       scheduleResize();
     } catch (err) {
       if (seq !== querySeq) return;
       lookupActive = false;
+      wordVisible = false;
       card.update({
         requestId: -seq,
         query: text,
@@ -303,6 +308,20 @@ export function mountQuick(root: HTMLElement): void {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (e.isComposing || composing) return;
+    if (wordVisible && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      const key = e.key.toLowerCase();
+      if (key === "s") {
+        e.preventDefault();
+        card.toggleSave();
+        return;
+      }
+      if (key === "p") {
+        e.preventDefault();
+        card.playAudio();
+        return;
+      }
+    }
     if (e.key === "Escape" && document.activeElement !== input) {
       e.preventDefault();
       closeQuick();

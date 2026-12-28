@@ -41,6 +41,7 @@ export function mountSelection(root: HTMLElement): void {
   root.appendChild(el);
 
   let payload: SelectionPayload | null = null;
+  let imageReady = false;
   let dragging = false;
   let submitting = false;
   let startX = 0;
@@ -133,12 +134,16 @@ export function mountSelection(root: HTMLElement): void {
   }
 
   function applyPayload(next: SelectionPayload): void {
+    if (payload?.frameId !== next.frameId) {
+      imageReady = false;
+    }
     payload = next;
     submitting = false;
     hint.textContent = "拖动框选要翻译的区域 · 右键或 Esc 取消";
     hint.classList.remove("is-hidden");
     clearError();
     resetSelection();
+    img.dataset.frameId = next.frameId;
     img.src = next.frameUrl;
     img.classList.remove("is-hidden");
   }
@@ -150,14 +155,18 @@ export function mountSelection(root: HTMLElement): void {
   }
 
   img.addEventListener("load", () => {
+    if (!payload || img.dataset.frameId !== payload.frameId) return;
+    imageReady = true;
     clearError();
   });
   img.addEventListener("error", () => {
+    if (!payload || img.dataset.frameId !== payload.frameId) return;
+    imageReady = false;
     showError("无法加载截屏画面，请按 Esc 取消后重试");
   });
 
   el.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || submitting || !payload) return;
+    if (e.button !== 0 || submitting || !payload || !imageReady) return;
     e.preventDefault();
     dragging = true;
     startX = e.clientX;
@@ -187,7 +196,10 @@ export function mountSelection(root: HTMLElement): void {
       resetSelection();
       return;
     }
-    if (!payload || submitting) return;
+    if (!payload || !imageReady || submitting) {
+      resetSelection();
+      return;
+    }
     const sx = scaleX();
     const sy = scaleY();
     const left = Math.max(0, Math.min(payload.width - 1, Math.round(x * sx)));

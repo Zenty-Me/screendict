@@ -1,4 +1,5 @@
 import {
+  onReviewPrefsUpdated,
   onReviewRefresh,
   playWordAudio,
   reviewGetSession,
@@ -7,6 +8,7 @@ import {
   reviewUndo,
   vocabDelete,
   vocabList,
+  windowHide,
 } from "../api/ipc";
 import {
   errorDetail,
@@ -44,7 +46,6 @@ interface RepracticeEntry {
 
 interface UndoEntry {
   snapshot: GradeSnapshot;
-  previousItems: VocabItem[];
   key: string;
   previousRepractice: RepracticeEntry | null;
 }
@@ -114,8 +115,9 @@ export function mountReview(root: HTMLElement): void {
   const newQuota = buildQuota("每日新词", "is-new");
   const reviewQuota = buildQuota("每日复习", "is-review");
 
+  const readOnlyBanner = h("div", "review-banner is-hidden");
   const cardHost = h("div", "review-card-host");
-  reviewPane.append(topRow, quotaGrid, cardHost);
+  reviewPane.append(readOnlyBanner, topRow, quotaGrid, cardHost);
 
   const vocabPane = h("section", "vocab-pane is-hidden");
   const searchWrap = h("div", "vocab-search-wrap");
@@ -183,6 +185,12 @@ export function mountReview(root: HTMLElement): void {
     dueCount.textContent = String(s?.totalDue ?? 0);
     totalVocabEl.textContent = s ? `词库共 ${s.totalVocab} 词` : "";
     undoBtn.disabled = undoStack.length === 0 || busy;
+    if (s?.readOnly) {
+      readOnlyBanner.textContent = s.loadError || "词库文件读取失败，当前为只读模式";
+      readOnlyBanner.classList.remove("is-hidden");
+    } else {
+      readOnlyBanner.classList.add("is-hidden");
+    }
 
     if (s) {
       const newPct = s.dailyNewLimit > 0 ? Math.min(100, (s.usage.newUsed / s.dailyNewLimit) * 100) : 0;
@@ -225,10 +233,20 @@ export function mountReview(root: HTMLElement): void {
     const item = s.dueItems[0];
     if (!item) {
       const done = h("div", "review-done");
-      if (s.totalVocab === 0) {
+      if (s.readOnly) {
+        done.append(
+          h("div", "done-title", "当前为只读模式"),
+          h("div", "done-sub", "词库文件读取失败，暂时无法展示待复习单词。"),
+        );
+      } else if (s.totalVocab === 0) {
         done.append(
           h("div", "done-title", "词库还是空的"),
           h("div", "done-sub", "在查词卡片中点击「收藏」，即可在这里进行间隔复习。"),
+        );
+      } else if (s.totalDue > 0) {
+        done.append(
+          h("div", "done-title", "今日复习额度已用完"),
+          h("div", "done-sub", `还有 ${s.totalDue} 个待复习单词，明天再来或调整每日复习上限。`),
         );
       } else {
         done.append(
@@ -492,7 +510,6 @@ export function mountReview(root: HTMLElement): void {
       if (dayRolled) syncDay(receipt.usage.day);
       undoStack.push({
         snapshot: receipt.before,
-        previousItems: session.dueItems,
         key,
         previousRepractice:
           dayRolled || !previousRepractice ? null : { ...previousRepractice },
@@ -558,7 +575,7 @@ export function mountReview(root: HTMLElement): void {
       } else {
         repractice.delete(entry.key);
       }
-      applySession({ ...next, dueItems: entry.previousItems }, true);
+      applySession(next, true);
     } catch (err) {
       toast(`撤销失败：${errorDetail(err)}`, "error");
     } finally {
@@ -717,17 +734,40 @@ export function mountReview(root: HTMLElement): void {
       (target.tagName === "INPUT" ||
         target.tagName === "TEXTAREA" ||
         target.isContentEditable);
-    if (typing) return;
+    if (typing) {
+      if (target === searchInput && e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        if (vocabSearchTimer !== null) {
+          window.clearTimeout(vocabSearchTimer);
+          vocabSearchTimer = null;
+        }
+        void loadVocab(searchInput.value, true);
+      }
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
       e.preventDefault();
       void undo();
       return;
     }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      void windowHide("review").catch((err) =>
+        toast(`关闭失败：${errorDetail(err)}`, "error"),
+      );
+      return;
+    }
     if (activeTab !== "review") return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key === " ") {
+    if (e.key === " " || e.key === "Enter") {
       e.preventDefault();
       if (!revealed) reveal();
+      return;
+    }
+    if (e.key.toLowerCase() === "p") {
+      e.preventDefault();
+      const item = session?.dueItems[0];
+      if (item) playAudio(item.word);
       return;
     }
     if (!session || !revealed) return;
@@ -754,5 +794,13 @@ export function mountReview(root: HTMLElement): void {
     }
   }).catch((err) => {
     toast(`监听复习刷新失败：${errorDetail(err)}`, "error");
+  });
+
+  void onReviewPrefsUpdated((prefs) => {
+    if (!session) return;
+    session.reviewAutoAudio = prefs.reviewAutoAudio;
+    session.usAudio = prefs.usAudio;
+  }).catch((err) => {
+    toast(`监听复习偏好更新失败：${errorDetail(err)}`, "error");
   });
 }

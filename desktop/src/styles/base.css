@@ -631,7 +631,9 @@ body[data-view="quick"] {
 .popup-root {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  max-height: 100vh;
+  overflow-y: auto;
+  overflow-x: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -1169,6 +1171,17 @@ body[data-view="review"] {
 .vocab-pane {
   display: flex;
   flex-direction: column;
+}
+
+.review-banner {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  border-radius: 10px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .review-top {

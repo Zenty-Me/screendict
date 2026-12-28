@@ -97,6 +97,7 @@ export function mountSettings(root: HTMLElement): void {
   let hotkeyError: string | null = null;
   let testingOpenAi = false;
   let testResult: OpenAiTestResult | null = null;
+  let testSeq = 0;
   let checkingUpdate = false;
   let pendingAutoCheckUpdate = false;
   let updateResult: UpdateCheckResult | null = null;
@@ -391,6 +392,8 @@ export function mountSettings(root: HTMLElement): void {
       input.addEventListener("change", () => {
         if (!input.checked) return;
         s.translationProvider = p.value;
+        testSeq++;
+        testingOpenAi = false;
         testResult = null;
         renderBody();
       });
@@ -410,6 +413,7 @@ export function mountSettings(root: HTMLElement): void {
             s.openAiBaseUrl,
             (v) => {
               s.openAiBaseUrl = v;
+              invalidateOpenAiTest();
             },
             { placeholder: "https://api.openai.com/v1", className: "wide-input" },
           ),
@@ -421,6 +425,7 @@ export function mountSettings(root: HTMLElement): void {
             s.openAiApiKey,
             (v) => {
               s.openAiApiKey = v;
+              invalidateOpenAiTest();
             },
             { placeholder: "sk-…", type: "password", className: "wide-input" },
           ),
@@ -432,6 +437,7 @@ export function mountSettings(root: HTMLElement): void {
             s.openAiModel,
             (v) => {
               s.openAiModel = v;
+              invalidateOpenAiTest();
             },
             { placeholder: "gpt-4o-mini", className: "wide-input" },
           ),
@@ -441,6 +447,7 @@ export function mountSettings(root: HTMLElement): void {
           "单位毫秒，范围 4000–60000",
           numberInput(s.openAiTimeoutMs, OPENAI_TIMEOUT_MIN, 500, (v) => {
             s.openAiTimeoutMs = Math.min(OPENAI_TIMEOUT_MAX, v);
+            invalidateOpenAiTest();
           }, OPENAI_TIMEOUT_MAX),
         ),
       );
@@ -452,7 +459,7 @@ export function mountSettings(root: HTMLElement): void {
         h("div", "setting-desc", "使用当前填写的配置发送一次翻译请求"),
       );
       const testControl = h("div", "setting-control");
-      const testBtn = h("button", "btn btn-secondary btn-sm");
+      const testBtn = h("button", "btn btn-secondary btn-sm openai-test-btn");
       testBtn.type = "button";
       testBtn.disabled = testingOpenAi;
       testBtn.textContent = testingOpenAi ? "测试中…" : "测试连接";
@@ -582,19 +589,37 @@ export function mountSettings(root: HTMLElement): void {
     }
   }
 
+  function invalidateOpenAiTest(): void {
+    testSeq++;
+    testResult = null;
+    if (testingOpenAi) {
+      testingOpenAi = false;
+      const btn = body.querySelector<HTMLButtonElement>(".openai-test-btn");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "测试连接";
+      }
+    }
+    body.querySelector(".openai-test-result")?.remove();
+  }
+
   async function testOpenAi(): Promise<void> {
     if (!draft || testingOpenAi) return;
+    const seq = ++testSeq;
     testingOpenAi = true;
     testResult = null;
     renderBody();
     try {
-      testResult = await settingsTestOpenAi(
+      const result = await settingsTestOpenAi(
         draft.openAiBaseUrl.trim(),
         draft.openAiApiKey.trim(),
         draft.openAiModel.trim(),
         draft.openAiTimeoutMs,
       );
+      if (seq !== testSeq) return;
+      testResult = result;
     } catch (err) {
+      if (seq !== testSeq) return;
       testResult = {
         ok: false,
         translation: "",
@@ -634,6 +659,11 @@ export function mountSettings(root: HTMLElement): void {
     }
 
     const chord = chordFromEvent(e);
+    if (e.key === "ContextMenu" || e.code === "ContextMenu" || chord?.vk === 0x5d) {
+      hotkeyError = "不支持菜单键，请使用其他按键";
+      renderBody();
+      return;
+    }
     if (!chord) {
       const btn = body.querySelector<HTMLButtonElement>(".hotkey-btn.is-capturing");
       if (btn) {

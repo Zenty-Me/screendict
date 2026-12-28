@@ -195,6 +195,12 @@ export function onReviewRefresh(handler: () => void): Promise<UnlistenFn> {
   return subscribe<null>("review:refresh", () => handler());
 }
 
+export function onReviewPrefsUpdated(
+  handler: (prefs: { reviewAutoAudio: boolean; usAudio: boolean }) => void,
+): Promise<UnlistenFn> {
+  return subscribe("review:prefs-updated", handler);
+}
+
 export function onSettingsTab(handler: (payload: SettingsTabEvent) => void): Promise<UnlistenFn> {
   return subscribe("settings:tab", handler);
 }

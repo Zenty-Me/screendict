@@ -150,6 +150,8 @@ export interface ReviewSessionPayload {
   dailyReviewLimit: number;
   reviewAutoAudio: boolean;
   usAudio: boolean;
+  readOnly?: boolean;
+  loadError?: string;
 }
 
 export interface GradePreviewResult {

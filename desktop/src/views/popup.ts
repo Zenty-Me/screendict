@@ -169,6 +169,15 @@ export function mountPopup(root: HTMLElement): void {
         e.preventDefault();
         copyContent();
       }
+    } else if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
+      const key = e.key.toLowerCase();
+      if (key === "s") {
+        e.preventDefault();
+        card.toggleSave();
+      } else if (key === "p") {
+        e.preventDefault();
+        card.playAudio();
+      }
     }
   });
 
