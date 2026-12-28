@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -6,7 +7,8 @@ use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::app::state::{protocol_url, AppState, CropState};
+use crate::app::state::{protocol_url, AppState, CropState, RequestScope};
+use crate::app::{apply_hotkeys_for_settings, force_inplace_modifiers};
 use crate::app::windows::{show_inplace_at_rect, show_popup_at_anchor};
 use crate::core::contracts::{
     AppInfo, AppSettings, AudioProvider, AudioUrlResult, DailyUsage, ErrorCode, GradePreviewResult,
@@ -18,11 +20,28 @@ use crate::core::review_schedule;
 use crate::core::text_rules::{classify, clean_ocr_text, is_capture_dictionary_word, normalize_word_key};
 use crate::net::{check_for_update, test_connection};
 use crate::platform::capture::{crop_frame, monitor_at_point};
+use crate::platform::hotkey::MOD_SHIFT;
 use crate::platform::startup::set_run_at_startup;
 use crate::platform::window::clamp_to_work_area;
 
 const APP_NAME: &str = "ScreenDict";
 const DUE_SESSION_LIMIT: i32 = 200;
+
+fn settings_read_only_error() -> String {
+    "设置文件读取失败，当前为只读模式，无法保存设置".to_string()
+}
+
+fn vocab_read_only_error() -> String {
+    "词库文件读取失败，当前为只读模式，无法修改词库".to_string()
+}
+
+fn ensure_vocab_writable(state: &AppState) -> Result<(), String> {
+    if state.vocab_read_only.load(Ordering::SeqCst) {
+        Err(vocab_read_only_error())
+    } else {
+        Ok(())
+    }
+}
 
 fn emit_popup(app: &AppHandle, state: &AppState, payload: LookupPayload) {
     *state
@@ -55,6 +74,7 @@ pub fn selection_get_payload(state: State<'_, Arc<AppState>>) -> Option<Selectio
 
 #[tauri::command]
 pub fn selection_cancel(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.cancel_capture();
     if let Some(win) = app.get_webview_window("selection") {
         let _ = win.hide();
     }
@@ -76,26 +96,44 @@ pub async fn selection_submit(
     frame_id: String,
     rect: Rect,
 ) -> Result<(), String> {
+    let active = {
+        let mut guard = state
+            .current_frame
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(active) if active.frame.id == frame_id => guard.take(),
+            Some(_) => return Err("截图帧不匹配，请重新框选".to_string()),
+            None => return Err("截图已失效，请重新框选".to_string()),
+        }
+    };
+    let Some(active) = active else {
+        return Err("截图已失效，请重新框选".to_string());
+    };
+    let crop = match crop_frame(&active.frame, rect) {
+        Ok(crop) => crop,
+        Err(err) => {
+            let mut guard = state
+                .current_frame
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(active);
+            }
+            return Err(err);
+        }
+    };
     if let Some(win) = app.get_webview_window("selection") {
         let _ = win.hide();
     }
-    let frame = state
-        .current_frame
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let Some(frame) = frame else {
-        return Err("截图已失效，请重新框选".to_string());
-    };
-    if frame.id != frame_id {
-        return Err("截图帧不匹配，请重新框选".to_string());
-    }
-    let (bgra, crop_w, crop_h, png) = crop_frame(&frame, rect)?;
+    let (bgra, crop_w, crop_h, png) = crop;
     let crop_id = Uuid::new_v4().to_string();
+    let frame = &active.frame;
     let crop_origin_x = frame.origin_x + rect.x.max(0);
     let crop_origin_y = frame.origin_y + rect.y.max(0);
-    let anchor = AppState::crop_rect_anchor(&frame, rect);
+    let anchor = AppState::crop_rect_anchor(frame, rect);
     let dpi_scale = frame.dpi_scale;
+    let force_sentence = active.force_sentence;
 
     let crop_state = CropState {
         id: crop_id.clone(),
@@ -107,13 +145,14 @@ pub async fn selection_submit(
         origin_y: crop_origin_y,
         dpi_scale,
         layout: None,
+        force_sentence,
     };
     *state
         .current_crop
         .write()
         .unwrap_or_else(|p| p.into_inner()) = Some(crop_state);
 
-    let (req_id, cancel) = state.begin_cancelable();
+    let (req_id, cancel) = state.begin_capture_cancelable();
     let app_clone = app.clone();
     let state_arc = state.inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -131,6 +170,7 @@ pub async fn selection_submit(
             anchor,
             dpi_scale,
             true,
+            force_sentence,
         )
         .await;
     });
@@ -152,13 +192,14 @@ async fn run_ocr_and_translate(
     anchor: (i32, i32),
     dpi_scale: f64,
     use_cache: bool,
+    force_sentence: bool,
 ) {
     let settings = state.current_settings();
     let ocr_res = state
         .ocr
         .recognize_layout(&bgra, crop_w, crop_h, cancel.clone())
         .await;
-    if cancel.is_cancelled() || !state.is_latest_request(req_id) {
+    if cancel.is_cancelled() || !state.is_latest_capture(req_id) {
         return;
     }
     if !ocr_res.error.is_ok() {
@@ -213,7 +254,7 @@ async fn run_ocr_and_translate(
         return;
     }
 
-    if is_capture_dictionary_word(&cleaned, false) {
+    if !force_sentence && is_capture_dictionary_word(&cleaned, false) {
         let loading = LookupPayload {
             request_id: req_id,
             query: cleaned.clone(),
@@ -234,7 +275,31 @@ async fn run_ocr_and_translate(
             .coordinator
             .lookup_word(&cleaned, cancel.clone(), use_cache)
             .await;
-        if cancel.is_cancelled() || !state.is_latest_request(req_id) {
+        if cancel.is_cancelled() || !state.is_latest_capture(req_id) {
+            return;
+        }
+        if res.error == ErrorCode::NotFound {
+            let fallback = state
+                .coordinator
+                .translate_sentence(&cleaned, cancel.clone(), use_cache)
+                .await;
+            if cancel.is_cancelled() || !state.is_latest_capture(req_id) {
+                return;
+            }
+            let done = LookupPayload {
+                request_id: req_id,
+                query: cleaned,
+                intent: LookupIntent::Sentence,
+                loading: false,
+                word: None,
+                translation: fallback.value,
+                saved_in_vocab: false,
+                error: fallback.error,
+                error_message: fallback.error.user_message_zh().to_string(),
+                source: fallback.source,
+                us_audio: settings.us_audio,
+            };
+            emit_popup(&app, &state, done);
             return;
         }
         let word = res.value;
@@ -298,7 +363,7 @@ async fn run_ocr_and_translate(
             .coordinator
             .translate_sentence(&cleaned, cancel.clone(), use_cache)
             .await;
-        if cancel.is_cancelled() || !state.is_latest_request(req_id) {
+        if cancel.is_cancelled() || !state.is_latest_capture(req_id) {
             return;
         }
         let translated = res.value.unwrap_or_default();
@@ -326,7 +391,7 @@ async fn run_ocr_and_translate(
         .coordinator
         .translate_blocks(&sources, cancel.clone(), use_cache)
         .await;
-    if cancel.is_cancelled() || !state.is_latest_request(req_id) {
+    if cancel.is_cancelled() || !state.is_latest_capture(req_id) {
         return;
     }
     let translations = res.value.unwrap_or_default();
@@ -387,7 +452,12 @@ pub async fn lookup_text(
     let settings = state.current_settings();
     let cleaned = clean_ocr_text(&text);
     let intent = classify(&cleaned, force_sentence);
-    let (req_id, cancel) = state.begin_cancelable();
+    let use_capture_channel = target_window == "popup";
+    let (req_id, cancel) = if use_capture_channel {
+        state.begin_capture_cancelable()
+    } else {
+        state.begin_quick_cancelable()
+    };
     let use_cache = use_cache.unwrap_or(true);
 
     if intent == LookupIntent::Empty {
@@ -409,33 +479,53 @@ pub async fn lookup_text(
     let payload = if intent == LookupIntent::Word {
         let res = state
             .coordinator
-            .lookup_word(&cleaned, cancel, use_cache)
+            .lookup_word(&cleaned, cancel.clone(), use_cache)
             .await;
-        let word = res.value;
-        let saved_in_vocab = {
-            let saved_key = word
-                .as_ref()
-                .map(|w| w.word.as_str())
-                .unwrap_or(cleaned.as_str());
-            state.store.is_saved(saved_key)
-        };
-        LookupPayload {
-            request_id: req_id,
-            query: cleaned,
-            intent,
-            loading: false,
-            saved_in_vocab,
-            word,
-            translation: None,
-            error: res.error,
-            error_message: res.error.user_message_zh().to_string(),
-            source: res.source,
-            us_audio: settings.us_audio,
+        if res.error == ErrorCode::NotFound && !cancel.is_cancelled() {
+            let fallback = state
+                .coordinator
+                .translate_sentence(&cleaned, cancel.clone(), use_cache)
+                .await;
+            LookupPayload {
+                request_id: req_id,
+                query: cleaned,
+                intent: LookupIntent::Sentence,
+                loading: false,
+                word: None,
+                translation: fallback.value,
+                saved_in_vocab: false,
+                error: fallback.error,
+                error_message: fallback.error.user_message_zh().to_string(),
+                source: fallback.source,
+                us_audio: settings.us_audio,
+            }
+        } else {
+            let word = res.value;
+            let saved_in_vocab = {
+                let saved_key = word
+                    .as_ref()
+                    .map(|w| w.word.as_str())
+                    .unwrap_or(cleaned.as_str());
+                state.store.is_saved(saved_key)
+            };
+            LookupPayload {
+                request_id: req_id,
+                query: cleaned,
+                intent,
+                loading: false,
+                saved_in_vocab,
+                word,
+                translation: None,
+                error: res.error,
+                error_message: res.error.user_message_zh().to_string(),
+                source: res.source,
+                us_audio: settings.us_audio,
+            }
         }
     } else {
         let res = state
             .coordinator
-            .translate_sentence(&cleaned, cancel, use_cache)
+            .translate_sentence(&cleaned, cancel.clone(), use_cache)
             .await;
         LookupPayload {
             request_id: req_id,
@@ -453,14 +543,22 @@ pub async fn lookup_text(
     };
 
     if target_window == "popup" {
-        emit_popup(&app, &state, payload.clone());
+        let is_current = !cancel.is_cancelled() && state.is_latest_capture(req_id);
+        if is_current {
+            emit_popup(&app, &state, payload.clone());
+        }
     }
     Ok(payload)
 }
 
 #[tauri::command]
-pub fn lookup_cancel(state: State<'_, Arc<AppState>>) {
-    state.cancel_active();
+pub fn lookup_cancel(state: State<'_, Arc<AppState>>, scope: Option<String>) {
+    let scope = match scope.as_deref() {
+        Some("capture") => RequestScope::Capture,
+        Some("all") => RequestScope::All,
+        _ => RequestScope::Quick,
+    };
+    state.cancel_scope(scope);
 }
 
 #[tauri::command]
@@ -499,13 +597,19 @@ pub fn quick_save_position(
     x: i32,
     y: i32,
 ) -> Result<(), String> {
-    let updated = {
-        let mut guard = state.settings.write().unwrap_or_else(|p| p.into_inner());
-        guard.quick_launcher_x = Some(x);
-        guard.quick_launcher_y = Some(y);
-        guard.clone()
-    };
-    state.settings_file.save(&updated)
+    if state.settings_read_only.load(Ordering::SeqCst) {
+        return Err(settings_read_only_error());
+    }
+    let _write_guard = state
+        .settings_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut updated = state.current_settings();
+    updated.quick_launcher_x = Some(x);
+    updated.quick_launcher_y = Some(y);
+    state.settings_file.save(&updated)?;
+    *state.settings.write().unwrap_or_else(|p| p.into_inner()) = updated;
+    Ok(())
 }
 
 #[tauri::command]
@@ -530,10 +634,11 @@ pub async fn inplace_retry(
     let Some(crop) = crop else {
         return Err("没有可重试的截图翻译".to_string());
     };
-    let (req_id, cancel) = state.begin_cancelable();
+    let (req_id, cancel) = state.begin_capture_cancelable();
     let app_clone = app.clone();
     let state_arc = state.inner().clone();
     let anchor = (crop.origin_x, crop.origin_y + crop.height as i32 + 8);
+    let force_sentence = crop.force_sentence;
     tauri::async_runtime::spawn(async move {
         run_ocr_and_translate(
             app_clone,
@@ -549,6 +654,7 @@ pub async fn inplace_retry(
             anchor,
             crop.dpi_scale,
             false,
+            force_sentence,
         )
         .await;
     });
@@ -605,6 +711,7 @@ pub fn vocab_save(
     definitions: Vec<String>,
     context: String,
 ) -> Result<bool, String> {
+    ensure_vocab_writable(&state)?;
     let key = normalize_word_key(&word);
     if key.is_empty() {
         return Err("单词不能为空".to_string());
@@ -626,6 +733,7 @@ pub fn vocab_delete(
     state: State<'_, Arc<AppState>>,
     word: String,
 ) -> Result<bool, String> {
+    ensure_vocab_writable(&state)?;
     let removed = state.store.delete_and_save(&word)?;
     if removed {
         if let Some(win) = app.get_webview_window("review") {
@@ -705,6 +813,7 @@ pub fn review_grade(
     q: i32,
     count_quota: bool,
 ) -> Result<GradeReceipt, String> {
+    ensure_vocab_writable(&state)?;
     state.store.grade_and_save(&word, q, Utc::now(), count_quota)
 }
 
@@ -713,6 +822,7 @@ pub fn review_undo(
     state: State<'_, Arc<AppState>>,
     snapshot: GradeSnapshot,
 ) -> Result<ReviewSessionPayload, String> {
+    ensure_vocab_writable(&state)?;
     state.store.restore_snapshot(&snapshot)?;
     Ok(build_review_session(&state))
 }
@@ -723,11 +833,21 @@ pub fn settings_get(state: State<'_, Arc<AppState>>) -> AppSettings {
 }
 
 #[tauri::command]
+fn restore_previous_hotkeys(app: &AppHandle, state: &AppState, prev: &AppSettings) {
+    if let Err(err) = apply_hotkeys_for_settings(app, state, prev) {
+        eprintln!("[ScreenDict] 恢复旧快捷键失败: {err}");
+    }
+}
+
+#[tauri::command]
 pub fn settings_save(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    if state.settings_read_only.load(Ordering::SeqCst) {
+        return Err(settings_read_only_error());
+    }
     // Validate hotkeys before persisting so users cannot lock themselves out.
     crate::platform::hotkey::to_tauri_shortcut(settings.hotkey_modifiers, settings.hotkey_vk)
         .map_err(|e| format!("截屏翻译快捷键无效: {e}"))?;
@@ -742,34 +862,66 @@ pub fn settings_save(
         return Err("截屏翻译和快捷查词不能使用相同的快捷键".to_string());
     }
 
+    let _write_guard = state
+        .settings_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let prev = state.current_settings();
     let mut normalized = settings;
     normalized.translation_provider = crate::core::storage::normalize_provider(&normalized.translation_provider);
-    if normalized.outfox_search_user_id.is_empty() && !prev.outfox_search_user_id.is_empty() {
-        normalized.outfox_search_user_id = prev.outfox_search_user_id.clone();
-    }
-    if normalized.quick_launcher_x.is_none() && prev.quick_launcher_x.is_some() {
-        normalized.quick_launcher_x = prev.quick_launcher_x;
-        normalized.quick_launcher_y = prev.quick_launcher_y;
+    // Backend-owned fields always come from the latest in-memory state.
+    normalized.outfox_search_user_id = prev.outfox_search_user_id.clone();
+    normalized.quick_launcher_x = prev.quick_launcher_x;
+    normalized.quick_launcher_y = prev.quick_launcher_y;
+    if normalized.hotkey_modifiers & MOD_SHIFT == 0
+        && force_inplace_modifiers(&normalized).is_none()
+    {
+        eprintln!("[ScreenDict] 强制原位翻译快捷键与快捷查词冲突，已跳过派生");
     }
 
-    state.settings_file.save(&normalized)?;
+    apply_hotkeys_for_settings(&app, &state, &normalized)?;
+
+    let startup_changed = prev.run_at_startup != normalized.run_at_startup;
+    let startup_attempted = startup_changed || normalized.run_at_startup;
+    if startup_attempted {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("获取程序路径失败: {e}"))?;
+        if let Err(err) = set_run_at_startup(
+            APP_NAME,
+            &exe,
+            state.custom_data_dir.as_deref(),
+            normalized.run_at_startup,
+        ) {
+            restore_previous_hotkeys(&app, &state, &prev);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = state.settings_file.save(&normalized) {
+        restore_previous_hotkeys(&app, &state, &prev);
+        if startup_changed {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = set_run_at_startup(
+                    APP_NAME,
+                    &exe,
+                    state.custom_data_dir.as_deref(),
+                    prev.run_at_startup,
+                );
+            }
+        }
+        return Err(err);
+    }
+
     *state.settings.write().unwrap_or_else(|p| p.into_inner()) = normalized.clone();
-
+    let limits_changed = prev.daily_new_limit != normalized.daily_new_limit
+        || prev.daily_review_limit != normalized.daily_review_limit;
     state
         .store
         .update_limits(normalized.daily_new_limit, normalized.daily_review_limit);
     state.rebuild_sentence_provider(&normalized);
-    crate::app::register_hotkeys(&app, &state, &normalized)?;
-
-    if prev.run_at_startup != normalized.run_at_startup {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = set_run_at_startup(
-                APP_NAME,
-                &exe,
-                state.custom_data_dir.as_deref(),
-                normalized.run_at_startup,
-            );
+    if limits_changed {
+        if let Some(win) = app.get_webview_window("review") {
+            let _ = win.emit("review:refresh", ());
         }
     }
 

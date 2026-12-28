@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,91 @@ pub struct CropState {
     pub origin_y: i32,
     pub dpi_scale: f64,
     pub layout: Option<OcrLayout>,
+    pub force_sentence: bool,
+}
+
+#[derive(Clone)]
+pub struct CapturedFrameState {
+    pub frame: CapturedFrame,
+    pub force_sentence: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct RegisteredShortcuts {
+    pub capture: Option<String>,
+    pub force_inplace: Option<String>,
+    pub quick: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub enum RequestScope {
+    Capture,
+    Quick,
+    All,
+}
+
+struct RequestChannel {
+    current_id: u64,
+    token: CancellationToken,
+}
+
+impl RequestChannel {
+    fn new() -> Self {
+        Self {
+            current_id: 0,
+            token: CancellationToken::new(),
+        }
+    }
+}
+
+struct RequestChannels {
+    next_id: u64,
+    capture: RequestChannel,
+    quick: RequestChannel,
+}
+
+impl RequestChannels {
+    fn new() -> Self {
+        Self {
+            next_id: 0,
+            capture: RequestChannel::new(),
+            quick: RequestChannel::new(),
+        }
+    }
+
+    fn invalidate(&mut self, capture: bool) {
+        self.next_id += 1;
+        let id = self.next_id;
+        let channel = if capture {
+            &mut self.capture
+        } else {
+            &mut self.quick
+        };
+        channel.current_id = id;
+        let previous = std::mem::replace(&mut channel.token, CancellationToken::new());
+        previous.cancel();
+    }
+
+    fn begin(&mut self, capture: bool) -> (u64, CancellationToken) {
+        self.invalidate(capture);
+        let channel = if capture {
+            &mut self.capture
+        } else {
+            &mut self.quick
+        };
+        (channel.current_id, channel.token.clone())
+    }
+
+    fn cancel(&mut self, scope: RequestScope) {
+        match scope {
+            RequestScope::Capture => self.invalidate(true),
+            RequestScope::Quick => self.invalidate(false),
+            RequestScope::All => {
+                self.invalidate(true);
+                self.invalidate(false);
+            }
+        }
+    }
 }
 
 pub struct AppState {
@@ -34,21 +119,23 @@ pub struct AppState {
     pub custom_data_dir: Option<PathBuf>,
     pub settings_file: SettingsFile,
     pub settings: Arc<RwLock<AppSettings>>,
+    pub settings_write_lock: Arc<Mutex<()>>,
+    pub settings_read_only: AtomicBool,
+    pub vocab_read_only: AtomicBool,
     pub store: Arc<JsonStore>,
     pub http: Arc<HttpTransport>,
     pub audio: Arc<YoudaoAudioProvider>,
     pub ocr: Arc<PlatformOcrService>,
     pub coordinator: Arc<LookupCoordinator>,
-    pub current_frame: RwLock<Option<CapturedFrame>>,
+    pub current_frame: RwLock<Option<CapturedFrameState>>,
     pub current_crop: RwLock<Option<CropState>>,
     pub audio_files: RwLock<HashMap<String, PathBuf>>,
     pub selection_payload: RwLock<Option<SelectionPayload>>,
     pub popup_payload: RwLock<Option<LookupPayload>>,
     pub inplace_payload: RwLock<Option<InPlacePayload>>,
     pub popup_anchor: Mutex<(i32, i32)>,
-    pub registered_shortcuts: Mutex<(Option<String>, Option<String>)>,
-    request_seq: AtomicU64,
-    active_cancel: Mutex<CancellationToken>,
+    pub registered_shortcuts: Mutex<RegisteredShortcuts>,
+    request_channels: Mutex<RequestChannels>,
 }
 
 impl AppState {
@@ -57,20 +144,28 @@ impl AppState {
         let _ = std::fs::create_dir_all(&data_dir);
 
         let settings_file = SettingsFile::new(data_dir.join("settings.json"));
-        let loaded_settings = settings_file.load().unwrap_or_else(|err| {
-            eprintln!("[ScreenDict] failed to load settings.json, using defaults: {err}");
-            AppSettings::default()
-        });
+        let (loaded_settings, settings_read_only) = match settings_file.load() {
+            Ok(settings) => (settings, false),
+            Err(err) => {
+                eprintln!("[ScreenDict] failed to load settings.json, using defaults: {err}");
+                (AppSettings::default(), true)
+            }
+        };
         let settings = Arc::new(RwLock::new(loaded_settings.clone()));
+        let settings_write_lock = Arc::new(Mutex::new(()));
 
         let store = Arc::new(JsonStore::new(
             data_dir.join("vocab.json"),
             loaded_settings.daily_new_limit,
             loaded_settings.daily_review_limit,
         ));
-        if let Err(err) = store.load() {
-            eprintln!("[ScreenDict] failed to load vocab.json: {err}");
-        }
+        let vocab_read_only = match store.load() {
+            Ok(()) => false,
+            Err(err) => {
+                eprintln!("[ScreenDict] failed to load vocab.json: {err}");
+                true
+            }
+        };
 
         let file_cache = Arc::new(FileLookupCache::new(data_dir.join("lookup-cache.json")));
         let http = Arc::new(HttpTransport::new());
@@ -80,6 +175,8 @@ impl AppState {
             &loaded_settings,
             settings.clone(),
             settings_file.file_path().to_path_buf(),
+            settings_write_lock.clone(),
+            settings_read_only,
         );
         let coordinator = Arc::new(LookupCoordinator::with_cache(
             word_provider,
@@ -100,6 +197,9 @@ impl AppState {
             custom_data_dir,
             settings_file,
             settings,
+            settings_write_lock,
+            settings_read_only: AtomicBool::new(settings_read_only),
+            vocab_read_only: AtomicBool::new(vocab_read_only),
             store,
             http,
             audio,
@@ -112,9 +212,8 @@ impl AppState {
             popup_payload: RwLock::new(None),
             inplace_payload: RwLock::new(None),
             popup_anchor: Mutex::new((200, 200)),
-            registered_shortcuts: Mutex::new((None, None)),
-            request_seq: AtomicU64::new(0),
-            active_cancel: Mutex::new(CancellationToken::new()),
+            registered_shortcuts: Mutex::new(RegisteredShortcuts::default()),
+            request_channels: Mutex::new(RequestChannels::new()),
         }
     }
 
@@ -123,6 +222,8 @@ impl AppState {
         current: &AppSettings,
         settings_lock: Arc<RwLock<AppSettings>>,
         settings_path: PathBuf,
+        settings_write_lock: Arc<Mutex<()>>,
+        settings_read_only: bool,
     ) -> Arc<dyn crate::core::contracts::SentenceProvider> {
         let get_settings = settings_lock.clone();
         let get_user_id = Box::new(move || {
@@ -133,16 +234,27 @@ impl AppState {
                 .clone()
         });
         let set_user_id = Box::new(move |id: String| {
-            let updated = {
-                let mut guard = settings_lock.write().unwrap_or_else(|p| p.into_inner());
-                if guard.outfox_search_user_id == id {
-                    return;
-                }
-                guard.outfox_search_user_id = id;
-                guard.clone()
-            };
+            if settings_read_only {
+                return;
+            }
+            let _write_guard = settings_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut guard = settings_lock.write().unwrap_or_else(|p| p.into_inner());
+            if guard.outfox_search_user_id == id {
+                return;
+            }
+            let mut updated = guard.clone();
+            updated.outfox_search_user_id = id;
             let sf = SettingsFile::new(&settings_path);
-            let _ = sf.save(&updated);
+            match sf.save(&updated) {
+                Ok(()) => {
+                    *guard = updated;
+                }
+                Err(err) => {
+                    eprintln!("[ScreenDict] failed to persist youdao user id: {err}");
+                }
+            }
         });
         build_sentence_provider(http, current, Some(get_user_id), Some(set_user_id))
     }
@@ -154,32 +266,51 @@ impl AppState {
             .clone()
     }
 
-    pub fn next_request_id(&self) -> u64 {
-        self.request_seq.fetch_add(1, Ordering::SeqCst) + 1
+    pub fn begin_capture_cancelable(&self) -> (u64, CancellationToken) {
+        self.request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .begin(true)
     }
 
-    pub fn begin_cancelable(&self) -> (u64, CancellationToken) {
-        let id = self.next_request_id();
-        let token = CancellationToken::new();
-        let prev = {
-            let mut guard = self.active_cancel.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::replace(&mut *guard, token.clone())
-        };
-        prev.cancel();
-        (id, token)
+    pub fn begin_quick_cancelable(&self) -> (u64, CancellationToken) {
+        self.request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .begin(false)
     }
 
-    pub fn cancel_active(&self) {
-        let prev = {
-            let mut guard = self.active_cancel.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::replace(&mut *guard, CancellationToken::new())
-        };
-        prev.cancel();
-        self.coordinator.cancel_all();
+    pub fn cancel_capture(&self) {
+        self.cancel_scope(RequestScope::Capture);
     }
 
-    pub fn is_latest_request(&self, id: u64) -> bool {
-        self.request_seq.load(Ordering::SeqCst) == id
+    pub fn cancel_quick(&self) {
+        self.cancel_scope(RequestScope::Quick);
+    }
+
+    pub fn cancel_scope(&self, scope: RequestScope) {
+        self.request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel(scope);
+    }
+
+    pub fn is_latest_capture(&self, id: u64) -> bool {
+        self.request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .capture
+            .current_id
+            == id
+    }
+
+    pub fn is_latest_quick(&self, id: u64) -> bool {
+        self.request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .quick
+            .current_id
+            == id
     }
 
     pub fn rebuild_sentence_provider(&self, next: &AppSettings) {
@@ -188,6 +319,8 @@ impl AppState {
             next,
             self.settings.clone(),
             self.settings_file.file_path().to_path_buf(),
+            self.settings_write_lock.clone(),
+            self.settings_read_only.load(Ordering::SeqCst),
         );
         self.coordinator.set_sentence_provider(provider);
         self.coordinator.set_allow_stale_cache(next.allow_stale_cache);

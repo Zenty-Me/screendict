@@ -21,6 +21,68 @@ pub fn clamp_to_work_area(
 }
 
 #[cfg(windows)]
+pub struct LegacyInstanceGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for LegacyInstanceGuard {}
+#[cfg(windows)]
+unsafe impl Sync for LegacyInstanceGuard {}
+
+#[cfg(windows)]
+impl Drop for LegacyInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const core::ffi::c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> windows::Win32::Foundation::HANDLE;
+}
+
+#[cfg(windows)]
+fn acquire_named_mutex(name: &str) -> Result<Option<LegacyInstanceGuard>, String> {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    if handle.0.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("CreateMutexW failed: {}", err.0));
+    }
+    let last_error = unsafe { GetLastError() };
+    if last_error == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(LegacyInstanceGuard { handle }))
+}
+
+#[cfg(windows)]
+pub fn acquire_legacy_instance_mutex() -> Result<Option<LegacyInstanceGuard>, String> {
+    acquire_named_mutex("Local\\ScreenDict")
+}
+
+#[cfg(not(windows))]
+pub struct LegacyInstanceGuard;
+
+#[cfg(not(windows))]
+pub fn acquire_legacy_instance_mutex() -> Result<Option<LegacyInstanceGuard>, String> {
+    Ok(Some(LegacyInstanceGuard))
+}
+
+#[cfg(windows)]
 pub fn apply_no_activate(window: &WebviewWindow) -> Result<(), String> {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -132,5 +194,18 @@ mod tests {
     fn clamp_pins_oversized_window_to_work_origin() {
         let m = monitor();
         assert_eq!(clamp_to_work_area(-1000, 300, 2500, 2000, &m), (-1920, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_mutex_is_exclusive_until_guard_drops() {
+        let name = format!("Local\\ScreenDictTest-{}", std::process::id());
+        let first = acquire_named_mutex(&name).expect("first acquire");
+        assert!(first.is_some());
+        let second = acquire_named_mutex(&name).expect("second acquire");
+        assert!(second.is_none());
+        drop(first);
+        let third = acquire_named_mutex(&name).expect("third acquire");
+        assert!(third.is_some());
     }
 }
