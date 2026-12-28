@@ -429,6 +429,10 @@ pub struct ReviewSessionPayload {
     pub daily_review_limit: i32,
     pub review_auto_audio: bool,
     pub us_audio: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub load_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

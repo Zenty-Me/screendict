@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -116,6 +117,7 @@ fn ensure_inplace_window_main(app: &AppHandle) -> Result<WebviewWindow, String> 
     .shadow(true)
     .visible(false)
     .inner_size(480.0, 300.0)
+    .min_inner_size(500.0, 160.0)
     .build()
     .map_err(|e| format!("创建原位翻译窗口失败: {e}"))?;
     hide_on_close(&win);
@@ -399,6 +401,7 @@ pub fn publish_inplace_if_latest(
     req_id: u64,
     payload: InPlacePayload,
     show_rect: Option<(i32, i32, u32, u32, f64)>,
+    from_inplace: bool,
 ) {
     let app_handle = app.clone();
     let state_arc = state.clone();
@@ -414,15 +417,20 @@ pub fn publish_inplace_if_latest(
             let _ = win.emit("inplace:updated", &payload);
         }
         if let Some((origin_x, origin_y, crop_w, crop_h, dpi_scale)) = show_rect {
-            if let Err(err) = show_inplace_window_main(
-                &app_handle,
-                origin_x,
-                origin_y,
-                crop_w,
-                crop_h,
-                dpi_scale,
-            ) {
-                eprintln!("[ScreenDict] show inplace failed: {err}");
+            let still_visible = app_handle
+                .get_webview_window("inplace")
+                .is_some_and(|win| matches!(win.is_visible(), Ok(true)));
+            if !from_inplace || still_visible {
+                if let Err(err) = show_inplace_window_main(
+                    &app_handle,
+                    origin_x,
+                    origin_y,
+                    crop_w,
+                    crop_h,
+                    dpi_scale,
+                ) {
+                    eprintln!("[ScreenDict] show inplace failed: {err}");
+                }
             }
         }
     });
@@ -451,6 +459,7 @@ pub fn open_quick_window(app: &AppHandle, state: &AppState) {
         }
     };
     let _ = win.set_position(PhysicalPosition::new(x, y));
+    let seq = state.quick_open_seq.fetch_add(1, Ordering::SeqCst) + 1;
     *QUICK_OPENED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     let _ = win.show();
     activate_window(&win);
@@ -458,6 +467,32 @@ pub fn open_quick_window(app: &AppHandle, state: &AppState) {
         "quick:opened",
         serde_json::json!({ "usAudio": settings.us_audio }),
     );
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(380)).await;
+        if app_for_task
+            .state::<Arc<AppState>>()
+            .quick_open_seq
+            .load(Ordering::SeqCst)
+            != seq
+        {
+            return;
+        }
+        let app_for_main = app_for_task.clone();
+        let _ = app_for_task.run_on_main_thread(move || {
+            let state = app_for_main.state::<Arc<AppState>>();
+            if state.quick_open_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let Some(win) = app_for_main.get_webview_window("quick") else {
+                return;
+            };
+            if matches!(win.is_visible(), Ok(true)) && matches!(win.is_focused(), Ok(false)) {
+                let _ = win.hide();
+                let _ = win.emit("quick:hidden", ());
+            }
+        });
+    });
 }
 
 pub fn open_review_window(app: &AppHandle) {

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +43,12 @@ pub struct RegisteredShortcuts {
     pub capture: Option<String>,
     pub force_inplace: Option<String>,
     pub quick: Option<String>,
+}
+
+impl RegisteredShortcuts {
+    pub fn has_capture_and_quick(&self) -> bool {
+        self.capture.is_some() && self.quick.is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +142,9 @@ pub struct AppState {
     pub settings_write_lock: Arc<Mutex<()>>,
     pub settings_read_only: AtomicBool,
     pub vocab_read_only: AtomicBool,
+    pub vocab_load_error: Mutex<String>,
+    pub quick_open_seq: AtomicU64,
+    pub quick_auto_repositioning: Mutex<Option<Instant>>,
     pub store: Arc<JsonStore>,
     pub http: Arc<HttpTransport>,
     pub audio: Arc<YoudaoAudioProvider>,
@@ -172,11 +182,11 @@ impl AppState {
             loaded_settings.daily_new_limit,
             loaded_settings.daily_review_limit,
         ));
-        let vocab_read_only = match store.load() {
-            Ok(()) => false,
+        let (vocab_read_only, vocab_load_error) = match store.load() {
+            Ok(()) => (false, String::new()),
             Err(err) => {
                 eprintln!("[ScreenDict] failed to load vocab.json: {err}");
-                true
+                (true, err)
             }
         };
 
@@ -213,6 +223,9 @@ impl AppState {
             settings_write_lock,
             settings_read_only: AtomicBool::new(settings_read_only),
             vocab_read_only: AtomicBool::new(vocab_read_only),
+            vocab_load_error: Mutex::new(vocab_load_error),
+            quick_open_seq: AtomicU64::new(0),
+            quick_auto_repositioning: Mutex::new(None),
             store,
             http,
             audio,
@@ -356,6 +369,20 @@ impl AppState {
         );
         self.coordinator.set_sentence_provider(provider);
         self.coordinator.set_allow_stale_cache(next.allow_stale_cache);
+    }
+
+    pub fn mark_quick_auto_reposition(&self) {
+        *self
+            .quick_auto_repositioning
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+
+    pub fn is_quick_auto_repositioning(&self) -> bool {
+        self.quick_auto_repositioning
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
     }
 
     pub fn set_popup_anchor(&self, x: i32, y: i32) {

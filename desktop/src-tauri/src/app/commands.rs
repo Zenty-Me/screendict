@@ -271,7 +271,7 @@ async fn run_ocr_and_translate(
                 error: ocr_res.error,
                 error_message: ocr_res.error.user_message_zh().to_string(),
             };
-            publish_inplace_if_latest(&app, &state, req_id, payload, None);
+            publish_inplace_if_latest(&app, &state, req_id, payload, None, from_inplace);
         } else {
             let payload = LookupPayload {
                 request_id: req_id,
@@ -322,7 +322,7 @@ async fn run_ocr_and_translate(
                 error: ErrorCode::OcrEmpty,
                 error_message: ErrorCode::OcrEmpty.user_message_zh().to_string(),
             };
-            publish_inplace_if_latest(&app, &state, req_id, payload, None);
+            publish_inplace_if_latest(&app, &state, req_id, payload, None, from_inplace);
         } else {
             let payload = LookupPayload {
                 request_id: req_id,
@@ -448,6 +448,7 @@ async fn run_ocr_and_translate(
         req_id,
         loading,
         Some((origin_x, origin_y, crop_w, crop_h, dpi_scale)),
+        from_inplace,
     );
 
     if blocks.is_empty() {
@@ -474,7 +475,7 @@ async fn run_ocr_and_translate(
             error_message: res.error.user_message_zh().to_string(),
             source: res.source,
         };
-        publish_inplace_if_latest(&app, &state, req_id, done, None);
+        publish_inplace_if_latest(&app, &state, req_id, done, None, from_inplace);
         return;
     }
 
@@ -520,7 +521,7 @@ async fn run_ocr_and_translate(
         error_message: res.error.user_message_zh().to_string(),
         source: res.source,
     };
-    publish_inplace_if_latest(&app, &state, req_id, done, None);
+    publish_inplace_if_latest(&app, &state, req_id, done, None, from_inplace);
 }
 
 #[tauri::command]
@@ -662,7 +663,14 @@ pub fn lookup_cancel(state: State<'_, Arc<AppState>>, scope: Option<String>) {
 }
 
 #[tauri::command]
-pub fn window_hide(app: AppHandle, label: String) -> Result<(), String> {
+pub fn window_hide(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    label: String,
+) -> Result<(), String> {
+    if label == "inplace" {
+        state.cancel_capture();
+    }
     if let Some(win) = app.get_webview_window(&label) {
         win.hide().map_err(|e| e.to_string())?;
     }
@@ -692,13 +700,29 @@ pub fn window_resize_popup(
 }
 
 #[tauri::command]
-pub fn window_resize_quick(app: AppHandle, height: f64) -> Result<(), String> {
+pub fn window_resize_quick(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    height: f64,
+) -> Result<(), String> {
     let Some(win) = app.get_webview_window("quick") else {
         return Ok(());
     };
     let h = height.clamp(58.0, 480.0);
     win.set_size(LogicalSize::new(560.0, h))
-        .map_err(|e| format!("设置快捷查词窗口大小失败: {e}"))
+        .map_err(|e| format!("设置快捷查词窗口大小失败: {e}"))?;
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let phys_w = (560.0 * scale).round() as i32;
+    let phys_h = (h * scale).round() as i32;
+    if let Ok(pos) = win.outer_position() {
+        let monitor = monitor_at_point(pos.x, pos.y);
+        let (x, y) = clamp_to_work_area(pos.x, pos.y, phys_w, phys_h, &monitor);
+        if x != pos.x || y != pos.y {
+            state.mark_quick_auto_reposition();
+            let _ = win.set_position(PhysicalPosition::new(x, y));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -709,6 +733,9 @@ pub fn quick_save_position(
 ) -> Result<(), String> {
     if state.settings_read_only.load(Ordering::SeqCst) {
         return Err(settings_read_only_error());
+    }
+    if state.is_quick_auto_repositioning() {
+        return Ok(());
     }
     let _write_guard = state
         .settings_write_lock
@@ -891,6 +918,16 @@ fn build_review_session(state: &AppState) -> ReviewSessionPayload {
     let settings = state.current_settings();
     let (new_used, review_used) = state.store.get_daily_used(now);
     let due_items = state.store.due(now, DUE_SESSION_LIMIT);
+    let read_only = state.vocab_read_only.load(Ordering::SeqCst);
+    let load_error = if read_only {
+        state
+            .vocab_load_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    } else {
+        String::new()
+    };
     ReviewSessionPayload {
         total_due: state.store.count_due(now),
         due_items,
@@ -904,6 +941,8 @@ fn build_review_session(state: &AppState) -> ReviewSessionPayload {
         daily_review_limit: settings.daily_review_limit,
         review_auto_audio: settings.review_auto_audio,
         us_audio: settings.us_audio,
+        read_only,
+        load_error,
     }
 }
 
@@ -921,7 +960,7 @@ pub fn review_preview_grades(
         .store
         .get(&word)
         .ok_or_else(|| format!("词库中未找到单词: {word}"))?;
-    Ok(review_schedule::preview_grades(&item, Utc::now()))
+    review_schedule::preview_grades(&item, Utc::now())
 }
 
 #[tauri::command]
@@ -1027,10 +1066,16 @@ pub fn settings_save(
         None
     };
 
+    let shortcuts_incomplete = !state
+        .registered_shortcuts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .has_capture_and_quick();
     let hotkeys_changed = prev.hotkey_modifiers != normalized.hotkey_modifiers
         || prev.hotkey_vk != normalized.hotkey_vk
         || prev.quick_hotkey_modifiers != normalized.quick_hotkey_modifiers
-        || prev.quick_hotkey_vk != normalized.quick_hotkey_vk;
+        || prev.quick_hotkey_vk != normalized.quick_hotkey_vk
+        || shortcuts_incomplete;
     let previous_shortcuts = if hotkeys_changed {
         let previous = state
             .registered_shortcuts
@@ -1089,6 +1134,19 @@ pub fn settings_save(
     if limits_changed {
         if let Some(win) = app.get_webview_window("review") {
             let _ = win.emit("review:refresh", ());
+        }
+    }
+    let audio_prefs_changed = prev.review_auto_audio != normalized.review_auto_audio
+        || prev.us_audio != normalized.us_audio;
+    if audio_prefs_changed {
+        if let Some(win) = app.get_webview_window("review") {
+            let _ = win.emit(
+                "review:prefs-updated",
+                serde_json::json!({
+                    "reviewAutoAudio": normalized.review_auto_audio,
+                    "usAudio": normalized.us_audio,
+                }),
+            );
         }
     }
 
