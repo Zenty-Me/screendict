@@ -144,6 +144,8 @@ export function mountReview(root: HTMLElement): void {
   let previewSeq = 0;
   let sessionSeq = 0;
   let busy = false;
+  let activeRefreshes = 0;
+  let refreshQueued = false;
   const undoStack: UndoEntry[] = [];
   const repractice = new Map<string, RepracticeEntry>();
   let sessionDay = "";
@@ -427,14 +429,19 @@ export function mountReview(root: HTMLElement): void {
   }
 
   async function refreshSession(): Promise<void> {
+    if (busy) {
+      refreshQueued = true;
+      return;
+    }
     undoStack.length = 0;
     const seq = ++sessionSeq;
+    activeRefreshes++;
     try {
       const [next, vocab] = await Promise.all([reviewGetSession(), vocabList()]);
-      if (seq !== sessionSeq) return;
+      if (seq !== sessionSeq || busy) return;
       applyRefreshedSession(next, vocab);
     } catch (err) {
-      if (seq !== sessionSeq) return;
+      if (seq !== sessionSeq || busy) return;
       const msg = errorDetail(err);
       if (session) {
         toast(`刷新复习计划失败：${msg}`, "error");
@@ -443,6 +450,8 @@ export function mountReview(root: HTMLElement): void {
         sessionError = msg;
         renderReview();
       }
+    } finally {
+      activeRefreshes--;
     }
   }
 
@@ -462,10 +471,18 @@ export function mountReview(root: HTMLElement): void {
     const key = normalizeWordKey(item.word);
     const activeRepractice = isActiveRepracticeCard(key, item.addedAt);
     const previousRepractice = repractice.get(key) ?? null;
+    if (activeRefreshes > 0) refreshQueued = true;
+    sessionSeq++;
     busy = true;
     renderReview();
     try {
-      const receipt = await reviewGrade(item.word, q, !activeRepractice);
+      const receipt = await reviewGrade(
+        item.word,
+        q,
+        !activeRepractice,
+        item.addedAt,
+        sessionDay,
+      );
       const dayRolled = receipt.usage.day !== sessionDay;
       if (dayRolled) syncDay(receipt.usage.day);
       undoStack.push({
@@ -503,16 +520,26 @@ export function mountReview(root: HTMLElement): void {
       }
       applySession(nextSession, true);
     } catch (err) {
-      toast(`评分失败：${errorDetail(err)}`, "error");
+      const msg = errorDetail(err);
+      toast(`评分失败：${msg}`, "error");
+      if (msg.includes("日期") || msg.includes("变更")) {
+        refreshQueued = true;
+      }
     } finally {
       busy = false;
       renderReview();
+      if (refreshQueued) {
+        refreshQueued = false;
+        void refreshSession();
+      }
     }
   }
 
   async function undo(): Promise<void> {
     if (undoStack.length === 0 || busy) return;
     const entry = undoStack[undoStack.length - 1];
+    if (activeRefreshes > 0) refreshQueued = true;
+    sessionSeq++;
     busy = true;
     renderReview();
     try {
@@ -529,6 +556,10 @@ export function mountReview(root: HTMLElement): void {
     } finally {
       busy = false;
       renderReview();
+      if (refreshQueued) {
+        refreshQueued = false;
+        void refreshSession();
+      }
     }
   }
 
@@ -709,8 +740,6 @@ export function mountReview(root: HTMLElement): void {
   void loadSession(true);
 
   void onReviewRefresh(() => {
-    undoStack.length = 0;
-    renderReview();
     void refreshSession();
     if (activeTab === "vocab") {
       void loadVocab(searchInput.value, false);

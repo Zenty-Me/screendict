@@ -43,10 +43,12 @@ const TAB_TITLES: Record<Tab, string> = {
   translation: "翻译源",
 };
 
+const OPENAI_TIMEOUT_DEFAULT = 15000;
 const OPENAI_TIMEOUT_MIN = 4000;
 const OPENAI_TIMEOUT_MAX = 60000;
 
-function clampTimeout(value: number): number {
+function normalizeTimeout(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return OPENAI_TIMEOUT_DEFAULT;
   return Math.min(OPENAI_TIMEOUT_MAX, Math.max(OPENAI_TIMEOUT_MIN, value));
 }
 
@@ -533,7 +535,7 @@ export function mountSettings(root: HTMLElement): void {
     renderBody();
     try {
       const [settings, appInfo] = await Promise.all([settingsGet(), settingsGetInfo()]);
-      draft = { ...settings, openAiTimeoutMs: clampTimeout(settings.openAiTimeoutMs) };
+      draft = { ...settings, openAiTimeoutMs: normalizeTimeout(settings.openAiTimeoutMs) };
       info = appInfo;
       loading = false;
     } catch (err) {
@@ -570,7 +572,7 @@ export function mountSettings(root: HTMLElement): void {
     renderBody();
     try {
       const saved = await settingsSave({ ...draft });
-      Object.assign(draft, { ...saved, openAiTimeoutMs: clampTimeout(saved.openAiTimeoutMs) });
+      Object.assign(draft, { ...saved, openAiTimeoutMs: normalizeTimeout(saved.openAiTimeoutMs) });
       toast("设置已保存", "success");
     } catch (err) {
       toast(`保存失败：${errorDetail(err)}`, "error");

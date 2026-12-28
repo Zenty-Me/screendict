@@ -103,6 +103,18 @@ impl RequestChannels {
         (channel.current_id, channel.token.clone())
     }
 
+    fn begin_if_current(&mut self, capture: bool, expected_id: u64) -> Option<(u64, CancellationToken)> {
+        let current = if capture {
+            self.capture.current_id
+        } else {
+            self.quick.current_id
+        };
+        if current != expected_id {
+            return None;
+        }
+        Some(self.begin(capture))
+    }
+
     fn cancel(&mut self, scope: RequestScope) {
         match scope {
             RequestScope::Capture => self.invalidate(true),
@@ -274,6 +286,13 @@ impl AppState {
             .begin(true)
     }
 
+    pub fn begin_capture_if_current(&self, expected_id: u64) -> Option<(u64, CancellationToken)> {
+        self.request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .begin_if_current(true, expected_id)
+    }
+
     pub fn begin_quick_cancelable(&self) -> (u64, CancellationToken) {
         self.request_channels
             .lock()
@@ -422,5 +441,25 @@ mod tests {
         assert_ne!(channels.capture.current_id, gen_b);
         assert!(token_b.is_cancelled());
         assert!(selection_cancel_matches(Some("frame-b"), Some("frame-b")));
+    }
+
+    #[test]
+    fn retry_cannot_steal_generation_from_newer_capture() {
+        let mut channels = RequestChannels::new();
+        let (gen_a, _token_a) = channels.begin(true);
+        let (gen_b, token_b) = channels.begin(true);
+
+        // Delayed retry for A must fail atomically and leave B intact.
+        assert!(channels.begin_if_current(true, gen_a).is_none());
+        assert_eq!(channels.capture.current_id, gen_b);
+        assert!(!token_b.is_cancelled());
+
+        // Retry for current capture B succeeds atomically and advances generation.
+        let (gen_b_retry, token_b_retry) = channels
+            .begin_if_current(true, gen_b)
+            .expect("current capture retry should succeed");
+        assert!(gen_b_retry > gen_b);
+        assert!(token_b.is_cancelled());
+        assert!(!token_b_retry.is_cancelled());
     }
 }

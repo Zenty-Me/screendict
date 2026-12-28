@@ -821,6 +821,18 @@ impl JsonStore {
         now: DateTime<Utc>,
         count_quota: bool,
     ) -> Result<GradeReceipt, String> {
+        self.grade_and_save_checked(word, q, now, count_quota, None, None)
+    }
+
+    pub fn grade_and_save_checked(
+        &self,
+        word: &str,
+        q: i32,
+        now: DateTime<Utc>,
+        count_quota: bool,
+        expected_added_at: Option<&str>,
+        session_day: Option<&str>,
+    ) -> Result<GradeReceipt, String> {
         self.ensure_writable()?;
         if !matches!(q, 1 | 3 | 5) {
             return Err(format!("Grade must be 1, 3 or 5. (got {q})"));
@@ -831,10 +843,29 @@ impl JsonStore {
         }
 
         let mut state = lock(&self.state);
-        let snapshot = StateSnapshot::take(&state);
         let Some(position) = state.index.get(&key).copied() else {
             return Err(format!("Word not found: {word}"));
         };
+        let today = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
+        if let Some(expected_day) = session_day.filter(|d| !d.is_empty()) {
+            if expected_day != today {
+                return Err("复习日期已切换，已刷新今日复习列表".to_string());
+            }
+        }
+        if let Some(expected_added) = expected_added_at.filter(|s| !s.is_empty()) {
+            let current_added = serde_json::to_value(state.items[position].added_at)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| state.items[position].added_at.to_rfc3339());
+            let parsed_match = DateTime::parse_from_rfc3339(expected_added)
+                .map(|dt| dt.with_timezone(&Utc) == state.items[position].added_at)
+                .unwrap_or(false);
+            if current_added != expected_added && !parsed_match {
+                return Err("词条已变更，已刷新复习列表".to_string());
+            }
+        }
+
+        let snapshot = StateSnapshot::take(&state);
         let before_usage = DailyUsage {
             day: state.daily_day.clone(),
             new_used: state.daily_new,
@@ -1390,5 +1421,42 @@ mod tests {
         assert_eq!(store.get_daily_used(now), (1, 1));
         store.grade_and_save("review-two", 3, now, false).unwrap();
         assert_eq!(store.get_daily_used(now), (1, 1));
+    }
+
+    #[test]
+    fn grade_and_save_checked_rejects_stale_day_and_replaced_card() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vocab.json");
+        let store = JsonStore::new(&path, 10, 10);
+        let day1 = Utc.with_ymd_and_hms(2026, 12, 28, 10, 0, 0).unwrap();
+        let day2 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+        store.upsert_and_save(&VocabItem::new("alpha", day1)).unwrap();
+
+        let day1_str = day1.with_timezone(&Local).format("%Y-%m-%d").to_string();
+        let day2_str = day2.with_timezone(&Local).format("%Y-%m-%d").to_string();
+        let added1 = day1.to_rfc3339();
+
+        // Cross-day repractice submission with previous session_day is rejected without mutating state.
+        let err = store
+            .grade_and_save_checked("alpha", 3, day2, false, Some(&added1), Some(&day1_str))
+            .unwrap_err();
+        assert!(err.contains("日期"), "{err}");
+        assert_eq!(store.get("alpha").unwrap().reps, 0);
+
+        // Delete & re-add under same word with new addedAt; stale addedAt is rejected.
+        store.delete_and_save("alpha").unwrap();
+        store.upsert_and_save(&VocabItem::new("alpha", day2)).unwrap();
+        let err = store
+            .grade_and_save_checked("alpha", 3, day2, false, Some(&added1), Some(&day2_str))
+            .unwrap_err();
+        assert!(err.contains("变更"), "{err}");
+        assert_eq!(store.get("alpha").unwrap().reps, 0);
+
+        // Matching addedAt and local day succeeds.
+        let added2 = day2.to_rfc3339();
+        let receipt = store
+            .grade_and_save_checked("alpha", 3, day2, true, Some(&added2), Some(&day2_str))
+            .unwrap();
+        assert_eq!(receipt.usage.new_used, 1);
     }
 }

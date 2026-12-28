@@ -12,7 +12,9 @@ use crate::app::state::{
     RegisteredShortcuts, RequestScope,
 };
 use crate::app::{apply_hotkeys_for_settings, force_inplace_modifiers, restore_registered_shortcuts};
-use crate::app::windows::{publish_inplace_if_latest, publish_popup_if_latest};
+use crate::app::windows::{
+    commit_selection_crop_main, publish_inplace_if_latest, publish_popup_if_latest,
+};
 use crate::core::contracts::{
     AppInfo, AppSettings, AudioProvider, AudioUrlResult, DailyUsage, ErrorCode, GradePreviewResult,
     GradeReceipt, GradeSnapshot, InPlaceBlockView, InPlacePayload, LookupIntent, LookupPayload,
@@ -154,17 +156,6 @@ pub async fn selection_submit(
         }
     };
 
-    // Atomically verify this is still the current capture generation and grab its token.
-    let Some(cancel) = state.take_capture_token_if_current(frame_gen) else {
-        return Ok(());
-    };
-    if cancel.is_cancelled() {
-        return Ok(());
-    }
-
-    if let Some(win) = app.get_webview_window("selection") {
-        let _ = win.hide();
-    }
     let (bgra, crop_w, crop_h, png) = crop;
     let crop_id = Uuid::new_v4().to_string();
     let frame = &active.frame;
@@ -186,10 +177,13 @@ pub async fn selection_submit(
         layout: None,
         force_sentence,
     };
-    *state
-        .current_crop
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = Some(crop_state);
+
+    // Atomically verify generation, hide selection window, and commit crop on the main thread
+    // so an older crop cannot hide a newer capture's selection window.
+    let Some(cancel) = commit_selection_crop_main(&app, state.inner(), frame_gen, crop_state)?
+    else {
+        return Ok(());
+    };
 
     let req_id = frame_gen;
     let app_clone = app.clone();
@@ -512,15 +506,15 @@ pub async fn lookup_text(
     let cleaned = clean_ocr_text(&text);
     let intent = classify(&cleaned, force_sentence);
     let use_capture_channel = target_window == "popup";
-    if use_capture_channel {
-        if let Some(expected) = expected_request_id {
-            if !state.is_latest_capture(expected) {
-                return Err("查词请求已过期，已忽略".to_string());
-            }
-        }
-    }
     let (req_id, cancel) = if use_capture_channel {
-        state.begin_capture_cancelable()
+        if let Some(expected) = expected_request_id {
+            match state.begin_capture_if_current(expected) {
+                Some(pair) => pair,
+                None => return Err("查词请求已过期，已忽略".to_string()),
+            }
+        } else {
+            state.begin_capture_cancelable()
+        }
     } else {
         state.begin_quick_cancelable()
     };
@@ -691,6 +685,8 @@ pub fn inplace_get_payload(state: State<'_, Arc<AppState>>) -> Option<InPlacePay
 pub async fn inplace_retry(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    expected_request_id: Option<u64>,
+    crop_id: Option<String>,
 ) -> Result<(), String> {
     let crop = state
         .current_crop
@@ -700,7 +696,19 @@ pub async fn inplace_retry(
     let Some(crop) = crop else {
         return Err("没有可重试的截图翻译".to_string());
     };
-    let (req_id, cancel) = state.begin_capture_cancelable();
+    if let Some(expected_crop_id) = crop_id.as_deref() {
+        if crop.id != expected_crop_id {
+            return Ok(());
+        }
+    }
+    let (req_id, cancel) = if let Some(expected) = expected_request_id {
+        let Some(pair) = state.begin_capture_if_current(expected) else {
+            return Ok(());
+        };
+        pair
+    } else {
+        state.begin_capture_cancelable()
+    };
     let app_clone = app.clone();
     let state_arc = state.inner().clone();
     let anchor = (crop.origin_x, crop.origin_y + crop.height as i32 + 8);
@@ -878,9 +886,18 @@ pub fn review_grade(
     word: String,
     q: i32,
     count_quota: bool,
+    expected_added_at: Option<String>,
+    session_day: Option<String>,
 ) -> Result<GradeReceipt, String> {
     ensure_vocab_writable(&state)?;
-    state.store.grade_and_save(&word, q, Utc::now(), count_quota)
+    state.store.grade_and_save_checked(
+        &word,
+        q,
+        Utc::now(),
+        count_quota,
+        expected_added_at.as_deref(),
+        session_day.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -898,9 +915,23 @@ pub fn settings_get(state: State<'_, Arc<AppState>>) -> AppSettings {
     state.current_settings()
 }
 
-fn rollback_hotkeys(app: &AppHandle, state: &AppState, previous: &RegisteredShortcuts) {
-    for err in restore_registered_shortcuts(app, state, previous) {
+fn rollback_hotkeys(
+    app: &AppHandle,
+    state: &AppState,
+    previous: &RegisteredShortcuts,
+) -> Vec<String> {
+    let errors = restore_registered_shortcuts(app, state, previous);
+    for err in &errors {
         eprintln!("[ScreenDict] 恢复旧快捷键失败: {err}");
+    }
+    errors
+}
+
+fn append_rollback_errors(base: String, rollback_errors: Vec<String>) -> String {
+    if rollback_errors.is_empty() {
+        base
+    } else {
+        format!("{base}；且恢复旧快捷键失败: {}", rollback_errors.join("; "))
     }
 }
 
@@ -978,17 +1009,19 @@ pub fn settings_save(
             state.custom_data_dir.as_deref(),
             normalized.run_at_startup,
         ) {
-            if let Some(previous) = &previous_shortcuts {
-                rollback_hotkeys(&app, &state, previous);
-            }
-            return Err(err);
+            let rollback_errors = previous_shortcuts
+                .as_ref()
+                .map(|previous| rollback_hotkeys(&app, &state, previous))
+                .unwrap_or_default();
+            return Err(append_rollback_errors(err, rollback_errors));
         }
     }
 
     if let Err(err) = state.settings_file.save(&normalized) {
-        if let Some(previous) = &previous_shortcuts {
-            rollback_hotkeys(&app, &state, previous);
-        }
+        let rollback_errors = previous_shortcuts
+            .as_ref()
+            .map(|previous| rollback_hotkeys(&app, &state, previous))
+            .unwrap_or_default();
         if startup_changed {
             if let Some(exe) = &exe {
                 let _ = set_run_at_startup(
@@ -999,7 +1032,7 @@ pub fn settings_save(
                 );
             }
         }
-        return Err(err);
+        return Err(append_rollback_errors(err, rollback_errors));
     }
 
     *state.settings.write().unwrap_or_else(|p| p.into_inner()) = normalized.clone();

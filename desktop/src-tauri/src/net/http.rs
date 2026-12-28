@@ -276,7 +276,7 @@ pub fn validate_redirect_hop(
     next: &Url,
     hop_count: usize,
 ) -> Result<(), &'static str> {
-    if hop_count >= 10 {
+    if hop_count > 10 {
         return Err("too many redirects");
     }
     if next.scheme() == "http" && !is_loopback_host(next.host()) {
@@ -367,7 +367,7 @@ mod tests {
         assert!(validate_redirect_hop(&["https"], &loopback_http, 1).is_err());
         assert!(validate_redirect_hop(&["https"], &remote_http, 1).is_err());
         assert!(validate_redirect_hop(&["http"], &loopback_http, 9).is_ok());
-        assert!(validate_redirect_hop(&["http"], &loopback_http, 10).is_err());
+        assert!(validate_redirect_hop(&["http"], &loopback_http, 10).is_ok());
         assert!(validate_redirect_hop(&["http"], &loopback_http, 11).is_err());
     }
 

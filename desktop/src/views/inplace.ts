@@ -274,9 +274,11 @@ export function mountInPlace(root: HTMLElement): void {
   }
 
   function retry(): void {
+    const reqId = payload?.requestId;
+    const cropId = payload?.cropId;
     shimmer.classList.remove("is-hidden");
     hideError();
-    void inplaceRetry().catch((err) => {
+    void inplaceRetry(reqId, cropId).catch((err) => {
       shimmer.classList.add("is-hidden");
       showError(`重试失败：${errorDetail(err)}`);
     });

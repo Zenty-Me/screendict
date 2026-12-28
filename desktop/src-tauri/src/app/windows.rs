@@ -5,7 +5,9 @@ use tauri::{
     WebviewWindowBuilder, WindowEvent,
 };
 
-use crate::app::state::{protocol_url, AppState, CapturedFrameState};
+use tokio_util::sync::CancellationToken;
+
+use crate::app::state::{protocol_url, AppState, CapturedFrameState, CropState};
 use crate::core::contracts::{CapturedFrame, InPlacePayload, LookupPayload, SelectionPayload};
 use crate::platform::capture::{cursor_position, monitor_at_point, MonitorInfo};
 use crate::platform::window::{apply_no_activate, clamp_to_work_area, show_no_activate};
@@ -245,6 +247,34 @@ pub fn start_capture_flow(
     let _ = win.show();
     let _ = win.set_focus();
     Ok(())
+}
+
+/// Runs on the main thread so selection hide + crop commit serialize strictly with
+/// `start_capture_flow` and `selection_cancel`: a stale crop can never hide a newer selection.
+pub fn commit_selection_crop_main(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    frame_gen: u64,
+    crop_state: CropState,
+) -> Result<Option<CancellationToken>, String> {
+    let app_handle = app.clone();
+    let state_arc = state.clone();
+    run_on_main_thread_sync(app, move || {
+        let Some(cancel) = state_arc.take_capture_token_if_current(frame_gen) else {
+            return Ok(None);
+        };
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if let Some(win) = app_handle.get_webview_window("selection") {
+            let _ = win.hide();
+        }
+        *state_arc
+            .current_crop
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(crop_state);
+        Ok(Some(cancel))
+    })
 }
 
 fn inplace_window_geometry(

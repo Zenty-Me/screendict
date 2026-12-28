@@ -572,7 +572,47 @@ async fn execute_flight(
     }
 }
 
+struct FlightCleanupGuard {
+    inner: Arc<Inner>,
+    flight: Arc<Flight>,
+    finished: bool,
+}
+
+impl Drop for FlightCleanupGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut state = lock_state(&self.inner);
+        self.flight.completed.store(true, Ordering::SeqCst);
+        self.flight.token.cancel();
+        if state
+            .active
+            .get(&self.flight.key)
+            .is_some_and(|active| Arc::ptr_eq(active, &self.flight))
+        {
+            state.active.remove(&self.flight.key);
+        }
+    }
+}
+
+struct WaiterGuard<'a> {
+    inner: &'a Inner,
+    flight: &'a Arc<Flight>,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        detach(self.inner, self.flight);
+    }
+}
+
 async fn run_flight(inner: Arc<Inner>, flight: Arc<Flight>, request: Request) {
+    let mut cleanup = FlightCleanupGuard {
+        inner: inner.clone(),
+        flight: flight.clone(),
+        finished: false,
+    };
     let result = execute_flight(&inner, &flight, &request).await;
     let outcome = match request.kind() {
         FlightKind::Word => FlightValue::Word(unwrap_word_result(result)),
@@ -588,6 +628,7 @@ async fn run_flight(inner: Arc<Inner>, flight: Arc<Flight>, request: Request) {
         {
             state.active.remove(&flight.key);
         }
+        cleanup.finished = true;
     }
     let _ = flight.tx.send(Some(outcome));
 }
@@ -921,8 +962,12 @@ impl LookupCoordinator {
         };
         let _ = cached;
 
+        let _waiter_guard = WaiterGuard {
+            inner: &self.inner,
+            flight: &flight,
+        };
         let value = wait_for_flight(&flight, &mut rx, cancel).await;
-        detach(&self.inner, &flight);
+        drop(_waiter_guard);
         match value {
             None => SharedOutcome::Cancelled,
             Some(FlightValue::Word(result)) if kind == FlightKind::Word => {
@@ -1737,5 +1782,52 @@ mod tests {
             meaning: "一".to_string(),
         }];
         assert_eq!(try_align(&wrong, &blocks), None);
+    }
+
+    struct PanicOnceWordProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WordLookupProvider for PanicOnceWordProvider {
+        async fn lookup(&self, word: &str, _cancel: CancellationToken) -> LookupResult<WordEntry> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                panic!("simulated provider panic");
+            }
+            LookupResult::ok(word_entry(word), "net", 1.0, 0.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_recovers_after_provider_panic_and_aborted_waiter() {
+        let provider = Arc::new(PanicOnceWordProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let coordinator = LookupCoordinator::new(
+            provider.clone(),
+            ScriptedSentenceProvider::new("", 4000, |_| {
+                LookupResult::ok(Vec::new(), "net", 0.0, 0.0)
+            }),
+        );
+
+        // First call panics inside spawned flight task; FlightCleanupGuard must wake waiter and clean active slot.
+        let res1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.lookup_word("boom", CancellationToken::new(), true),
+        )
+        .await
+        .expect("waiter must not hang after flight panic");
+        assert_eq!(res1.error, ErrorCode::Timeout);
+
+        // Subsequent request for the same key rebuilds a fresh flight and succeeds.
+        let res2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.lookup_word("boom", CancellationToken::new(), true),
+        )
+        .await
+        .expect("subsequent lookup must succeed");
+        assert_eq!(res2.error, ErrorCode::None);
+        assert_eq!(res2.value.unwrap().word, "boom");
     }
 }

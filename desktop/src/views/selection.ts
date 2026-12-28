@@ -196,9 +196,11 @@ export function mountSelection(root: HTMLElement): void {
     const bottom = Math.max(top + 1, Math.min(payload.height, Math.round((y + h) * sy)));
     const rect = { x: left, y: top, width: right - left, height: bottom - top };
 
+    const submittedFrameId = payload.frameId;
     submitting = true;
     hint.textContent = "正在识别选区文字…";
-    void selectionSubmit(payload.frameId, rect).catch((err) => {
+    void selectionSubmit(submittedFrameId, rect).catch((err) => {
+      if (payload?.frameId !== submittedFrameId) return;
       submitting = false;
       hint.textContent = "拖动框选要翻译的区域 · 右键或 Esc 取消";
       resetSelection();

@@ -67,8 +67,11 @@ export function inplaceGetPayload(): Promise<InPlacePayload | null> {
   return invoke<InPlacePayload | null>("inplace_get_payload");
 }
 
-export function inplaceRetry(): Promise<void> {
-  return invoke<void>("inplace_retry");
+export function inplaceRetry(
+  expectedRequestId?: number,
+  cropId?: string,
+): Promise<void> {
+  return invoke<void>("inplace_retry", { expectedRequestId, cropId });
 }
 
 export function audioGetUrl(word: string, us?: boolean): Promise<AudioUrlResult> {
@@ -108,8 +111,16 @@ export function reviewGrade(
   word: string,
   q: number,
   countQuota: boolean,
+  expectedAddedAt?: string,
+  sessionDay?: string,
 ): Promise<GradeReceipt> {
-  return invoke<GradeReceipt>("review_grade", { word, q, countQuota });
+  return invoke<GradeReceipt>("review_grade", {
+    word,
+    q,
+    countQuota,
+    expectedAddedAt,
+    sessionDay,
+  });
 }
 
 export function reviewUndo(snapshot: GradeSnapshot): Promise<ReviewSessionPayload> {
