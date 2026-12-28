@@ -692,6 +692,16 @@ pub fn window_resize_popup(
 }
 
 #[tauri::command]
+pub fn window_resize_quick(app: AppHandle, height: f64) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("quick") else {
+        return Ok(());
+    };
+    let h = height.clamp(58.0, 480.0);
+    win.set_size(LogicalSize::new(560.0, h))
+        .map_err(|e| format!("设置快捷查词窗口大小失败: {e}"))
+}
+
+#[tauri::command]
 pub fn quick_save_position(
     state: State<'_, Arc<AppState>>,
     x: i32,

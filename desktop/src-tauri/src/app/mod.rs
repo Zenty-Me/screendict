@@ -395,6 +395,7 @@ pub fn run() {
             commands::lookup_cancel,
             commands::window_hide,
             commands::window_resize_popup,
+            commands::window_resize_quick,
             commands::quick_save_position,
             commands::inplace_get_payload,
             commands::inplace_retry,
