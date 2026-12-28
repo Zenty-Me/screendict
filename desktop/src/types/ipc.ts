@@ -192,6 +192,7 @@ export interface QuickOpenedEvent {
 
 export interface SettingsTabEvent {
   tab: "general" | "hotkeys" | "translation";
+  autoCheckUpdate?: boolean;
 }
 
 export type ViewName =
