@@ -132,6 +132,14 @@ impl RequestChannels {
             }
         }
     }
+
+    fn cancel_capture_if_generation(&mut self, expected_gen: u64) -> bool {
+        if self.capture.current_id != expected_gen {
+            return false;
+        }
+        self.invalidate(true);
+        true
+    }
 }
 
 pub struct AppState {
@@ -317,6 +325,13 @@ impl AppState {
         self.cancel_scope(RequestScope::Capture);
     }
 
+    pub fn cancel_capture_if_generation(&self, expected_gen: u64) -> bool {
+        self.request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel_capture_if_generation(expected_gen)
+    }
+
     pub fn cancel_quick(&self) {
         self.cancel_scope(RequestScope::Quick);
     }
@@ -468,6 +483,25 @@ mod tests {
         assert_ne!(channels.capture.current_id, gen_b);
         assert!(token_b.is_cancelled());
         assert!(selection_cancel_matches(Some("frame-b"), Some("frame-b")));
+    }
+
+    #[test]
+    fn cancel_capture_if_generation_keeps_newer_capture_active() {
+        let mut channels = RequestChannels::new();
+        let (gen_1, token_1) = channels.begin(true);
+        let (gen_2, token_2) = channels.begin(true);
+        assert!(token_1.is_cancelled());
+        assert!(!token_2.is_cancelled());
+
+        // A delayed hide from generation 1 must not cancel generation 2.
+        assert!(!channels.cancel_capture_if_generation(gen_1));
+        assert_eq!(channels.capture.current_id, gen_2);
+        assert!(!token_2.is_cancelled());
+
+        // Cancelling the current generation bumps it and cancels its token.
+        assert!(channels.cancel_capture_if_generation(gen_2));
+        assert_ne!(channels.capture.current_id, gen_2);
+        assert!(token_2.is_cancelled());
     }
 
     #[test]
