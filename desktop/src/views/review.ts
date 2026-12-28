@@ -117,7 +117,7 @@ export function mountReview(root: HTMLElement): void {
 
   const readOnlyBanner = h("div", "review-banner is-hidden");
   const cardHost = h("div", "review-card-host");
-  reviewPane.append(readOnlyBanner, topRow, quotaGrid, cardHost);
+  reviewPane.append(topRow, quotaGrid, cardHost);
 
   const vocabPane = h("section", "vocab-pane is-hidden");
   const searchWrap = h("div", "vocab-search-wrap");
@@ -131,7 +131,7 @@ export function mountReview(root: HTMLElement): void {
   const vocabListEl = h("div", "vocab-list");
   vocabPane.append(searchWrap, vocabListEl);
 
-  main.append(reviewPane, vocabPane);
+  main.append(readOnlyBanner, reviewPane, vocabPane);
   el.append(header, main);
   root.appendChild(el);
 
@@ -169,6 +169,20 @@ export function mountReview(root: HTMLElement): void {
   function isActiveRepracticeCard(key: string, addedAt: string): boolean {
     const entry = repractice.get(key);
     return !!entry && entry.addedAt === addedAt && entry.day === sessionDay;
+  }
+
+  function mergeActiveRepractice(dueItems: VocabItem[]): VocabItem[] {
+    const queued = new Set(
+      dueItems.map((item) => `${normalizeWordKey(item.word)}\u0000${item.addedAt}`),
+    );
+    const extras: VocabItem[] = [];
+    for (const [key, entry] of repractice) {
+      if (entry.day !== sessionDay) continue;
+      if (!queued.has(`${key}\u0000${entry.addedAt}`)) {
+        extras.push(entry.item);
+      }
+    }
+    return extras.length === 0 ? dueItems : [...dueItems, ...extras];
   }
 
   function playAudio(word: string): void {
@@ -385,6 +399,7 @@ export function mountReview(root: HTMLElement): void {
     loadingSession = false;
     sessionError = null;
     renderReview();
+    if (activeTab === "vocab") renderVocab();
     if (nextWord) {
       void loadPreview(nextWord);
     } else {
@@ -434,16 +449,7 @@ export function mountReview(root: HTMLElement): void {
         day: sessionDay,
       });
     }
-    const queued = new Set(
-      next.dueItems.map((item) => `${normalizeWordKey(item.word)}\u0000${item.addedAt}`),
-    );
-    const extras: VocabItem[] = [];
-    for (const [key, entry] of repractice) {
-      if (!queued.has(`${key}\u0000${entry.addedAt}`)) {
-        extras.push(entry.item);
-      }
-    }
-    applySession({ ...next, dueItems: [...next.dueItems, ...extras] });
+    applySession({ ...next, dueItems: mergeActiveRepractice(next.dueItems) });
   }
 
   async function refreshSession(): Promise<void> {
@@ -570,14 +576,23 @@ export function mountReview(root: HTMLElement): void {
     try {
       const next = await reviewUndo(entry.snapshot);
       undoStack.pop();
-      if (entry.previousRepractice) {
-        repractice.set(entry.key, entry.previousRepractice);
+      const dayChanged = next.usage.day !== sessionDay;
+      syncDay(next.usage.day);
+      if (!dayChanged && entry.previousRepractice) {
+        repractice.set(entry.key, { ...entry.previousRepractice, day: sessionDay });
       } else {
         repractice.delete(entry.key);
       }
-      applySession(next, true);
+      applySession({ ...next, dueItems: mergeActiveRepractice(next.dueItems) }, true);
     } catch (err) {
-      toast(`撤销失败：${errorDetail(err)}`, "error");
+      const msg = errorDetail(err);
+      toast(`撤销失败：${msg}`, "error");
+      if (msg.includes("昨天") || msg.includes("跨日")) {
+        undoStack.length = 0;
+        repractice.clear();
+        refreshQueued = false;
+        void loadSession(false);
+      }
     } finally {
       busy = false;
       renderReview();
@@ -632,13 +647,12 @@ export function mountReview(root: HTMLElement): void {
     if (vocabItems.length === 0) {
       const query = searchInput.value.trim();
       const box = h("div", "review-state");
-      box.append(
-        h(
-          "span",
-          "",
-          query ? `未找到匹配「${query}」的词条` : "词库为空，在查词卡片中点击收藏即可加入。",
-        ),
-      );
+      const emptyText = query
+        ? `未找到匹配「${query}」的词条`
+        : session?.readOnly
+          ? session.loadError || "词库文件读取失败，当前为只读模式"
+          : "词库为空，在查词卡片中点击收藏即可加入。";
+      box.append(h("span", "", emptyText));
       vocabListEl.appendChild(box);
       return;
     }

@@ -58,7 +58,11 @@ export class LookupCard {
   }
 
   toggleSave(): void {
-    void this.handleToggleSave();
+    void this.handleSave(false);
+  }
+
+  saveWord(): void {
+    void this.handleSave(true);
   }
 
   playAudio(): void {
@@ -304,11 +308,15 @@ export class LookupCard {
     }
   }
 
-  private async handleToggleSave(): Promise<void> {
+  private async handleSave(keepIfSaved: boolean): Promise<void> {
     const p = this.payload;
     const word = p?.word;
     if (!p || !word || this.saving) return;
     const wasSaved = this.isSaved(p);
+    if (wasSaved && keepIfSaved) {
+      toast("已在词库中", "info");
+      return;
+    }
     this.saving = true;
     this.render();
     try {

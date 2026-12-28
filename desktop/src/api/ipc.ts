@@ -51,8 +51,8 @@ export function lookupCancel(): Promise<void> {
   return invoke<void>("lookup_cancel");
 }
 
-export function windowHide(label: string): Promise<void> {
-  return invoke<void>("window_hide", { label });
+export function windowHide(label: string, requestId?: number): Promise<void> {
+  return invoke<void>("window_hide", { label, requestId });
 }
 
 export function windowResizePopup(width: number, height: number): Promise<void> {

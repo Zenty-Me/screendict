@@ -173,9 +173,11 @@ export function mountPopup(root: HTMLElement): void {
       const key = e.key.toLowerCase();
       if (key === "s") {
         e.preventDefault();
-        card.toggleSave();
+        if (e.repeat) return;
+        card.saveWord();
       } else if (key === "p") {
         e.preventDefault();
+        if (e.repeat) return;
         card.playAudio();
       }
     }

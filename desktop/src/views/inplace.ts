@@ -118,7 +118,9 @@ export function mountInPlace(root: HTMLElement): void {
   let currentCropId: string | null = null;
 
   function hide(): void {
-    void windowHide("inplace").catch((err) => toast(`关闭失败：${errorDetail(err)}`, "error"));
+    void windowHide("inplace", payload?.requestId).catch((err) =>
+      toast(`关闭失败：${errorDetail(err)}`, "error"),
+    );
   }
 
   function showError(message: string): void {
@@ -194,10 +196,15 @@ export function mountInPlace(root: HTMLElement): void {
     scheduleFit();
   }
 
+  function updateShimmer(): void {
+    shimmer.classList.toggle("is-hidden", showOriginal || !payload?.loading);
+  }
+
   function updateModeButtons(): void {
     originalBtn.classList.toggle("is-active", showOriginal);
     translationBtn.classList.toggle("is-active", !showOriginal);
     overlay.classList.toggle("is-hidden", showOriginal);
+    updateShimmer();
   }
 
   function applyZoom(): void {
@@ -227,11 +234,7 @@ export function mountInPlace(root: HTMLElement): void {
       currentCropId = next.cropId;
     }
     payload = next;
-    if (next.loading) {
-      shimmer.classList.remove("is-hidden");
-    } else {
-      shimmer.classList.add("is-hidden");
-    }
+    updateShimmer();
     if (next.error !== "none") {
       showError(errorText(next.error, next.errorMessage));
     } else {
@@ -293,7 +296,7 @@ export function mountInPlace(root: HTMLElement): void {
     }
     const reqId = payload.requestId;
     const cropId = payload.cropId;
-    shimmer.classList.remove("is-hidden");
+    shimmer.classList.toggle("is-hidden", showOriginal);
     hideError();
     void inplaceRetry(reqId, cropId).catch((err) => {
       shimmer.classList.add("is-hidden");
