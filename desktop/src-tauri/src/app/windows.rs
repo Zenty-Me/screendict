@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
@@ -10,7 +11,11 @@ use tokio_util::sync::CancellationToken;
 use crate::app::state::{protocol_url, AppState, CapturedFrameState, CropState};
 use crate::core::contracts::{CapturedFrame, InPlacePayload, LookupPayload, SelectionPayload};
 use crate::platform::capture::{cursor_position, monitor_at_point, MonitorInfo};
-use crate::platform::window::{apply_no_activate, clamp_to_work_area, show_no_activate};
+use crate::platform::window::{
+    activate_window, apply_no_activate, clamp_to_work_area, show_no_activate,
+};
+
+static QUICK_OPENED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn run_on_main_thread_sync<R: Send + 'static>(
     app: &AppHandle,
@@ -113,9 +118,6 @@ fn ensure_inplace_window_main(app: &AppHandle) -> Result<WebviewWindow, String> 
     .inner_size(480.0, 300.0)
     .build()
     .map_err(|e| format!("创建原位翻译窗口失败: {e}"))?;
-    if let Err(err) = apply_no_activate(&win) {
-        eprintln!("[ScreenDict] failed to apply no-activate to inplace window: {err}");
-    }
     hide_on_close(&win);
     Ok(win)
 }
@@ -144,13 +146,20 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     .resizable(false)
     .shadow(true)
     .visible(false)
-    .inner_size(560.0, 440.0)
+    .inner_size(560.0, 60.0)
     .build()
     .map_err(|e| format!("创建快捷查词窗口失败: {e}"))?;
     hide_on_close(&win);
     let win_for_blur = win.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
+            let within_grace = QUICK_OPENED_AT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(350));
+            if within_grace {
+                return;
+            }
             let _ = win_for_blur.hide();
             let _ = win_for_blur.emit("quick:hidden", ());
         }
@@ -245,7 +254,7 @@ pub fn start_capture_flow(
     let _ = win.set_size(PhysicalSize::new(payload.width, payload.height));
     let _ = win.emit("selection:updated", &payload);
     let _ = win.show();
-    let _ = win.set_focus();
+    activate_window(&win);
     Ok(())
 }
 
@@ -288,7 +297,7 @@ fn inplace_window_geometry(
     let scale = dpi_scale.max(1.0);
     let toolbar_px = (60.0 * scale).round() as i32;
     let pad_x = (16.0 * scale).round() as i32;
-    let min_w = (440.0 * scale).round() as i32;
+    let min_w = (500.0 * scale).round() as i32;
     let min_h = (160.0 * scale).round() as i32;
     let max_w = (monitor.work_width - 32).max(min_w);
     let max_h = (monitor.work_height - 32).max(min_h);
@@ -442,8 +451,9 @@ pub fn open_quick_window(app: &AppHandle, state: &AppState) {
         }
     };
     let _ = win.set_position(PhysicalPosition::new(x, y));
+    *QUICK_OPENED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     let _ = win.show();
-    let _ = win.set_focus();
+    activate_window(&win);
     let _ = win.emit(
         "quick:opened",
         serde_json::json!({ "usAudio": settings.us_audio }),
@@ -456,7 +466,7 @@ pub fn open_review_window(app: &AppHandle) {
     };
     let _ = win.show();
     let _ = win.unminimize();
-    let _ = win.set_focus();
+    activate_window(&win);
     let _ = win.emit("review:refresh", ());
 }
 
@@ -471,7 +481,7 @@ pub fn open_settings_window_with_options(
     };
     let _ = win.show();
     let _ = win.unminimize();
-    let _ = win.set_focus();
+    activate_window(&win);
     if existed {
         let _ = win.emit(
             "settings:tab",
@@ -503,7 +513,7 @@ mod tests {
         let m = monitor();
         let (x, y, w, h) = inplace_window_geometry(200, 200, 300, 120, 1.0, &m);
         assert_eq!((x, y), (184, 140));
-        assert_eq!((w, h), (440, 196));
+        assert_eq!((w, h), (500, 196));
     }
 
     #[test]
@@ -511,6 +521,6 @@ mod tests {
         let m = monitor();
         let (x, y, w, h) = inplace_window_geometry(500, 500, 300, 120, 2.0, &m);
         assert_eq!((x, y), (468, 380));
-        assert_eq!((w, h), (880, 320));
+        assert_eq!((w, h), (1000, 320));
     }
 }

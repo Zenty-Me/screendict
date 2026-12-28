@@ -83,6 +83,40 @@ pub fn acquire_legacy_instance_mutex() -> Result<Option<LegacyInstanceGuard>, St
 }
 
 #[cfg(windows)]
+pub fn activate_window(window: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+
+    if let Ok(raw) = window.hwnd() {
+        let hwnd = HWND(raw.0);
+        unsafe {
+            let fg = GetForegroundWindow();
+            let fg_thread = GetWindowThreadProcessId(fg, None);
+            let cur_thread = GetCurrentThreadId();
+            let attached = fg_thread != 0
+                && fg_thread != cur_thread
+                && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+            if attached {
+                let _ = AttachThreadInput(cur_thread, fg_thread, false);
+            }
+        }
+    }
+    let _ = window.set_focus();
+}
+
+#[cfg(not(windows))]
+pub fn activate_window(window: &WebviewWindow) {
+    let _ = window.set_focus();
+}
+
+#[cfg(windows)]
 pub fn apply_no_activate(window: &WebviewWindow) -> Result<(), String> {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
