@@ -7,6 +7,7 @@ import {
   onQuickOpened,
   quickSavePosition,
   windowHide,
+  windowResizeQuick,
 } from "../api/ipc";
 import { LookupCard } from "../components/LookupCard";
 import { errorDetail, h, iconSvg, toast } from "../components/helpers";
@@ -96,6 +97,7 @@ export function mountQuick(root: HTMLElement): void {
     retry: () => {
       if (lastQuery) void runLookup(lastQuery, lastForceSentence);
     },
+    onLayoutChange: () => scheduleResize(),
   });
   resultWrap.appendChild(card.element);
 
@@ -110,6 +112,27 @@ export function mountQuick(root: HTMLElement): void {
   let lastForceSentence = false;
   let lastUsAudio = true;
   let saveTimer: number | null = null;
+  let rafId = 0;
+  let lastWindowHeight = 0;
+
+  function scheduleResize(): void {
+    if (rafId) return;
+    rafId = window.requestAnimationFrame(() => {
+      rafId = 0;
+      resizeToContent();
+    });
+  }
+
+  function resizeToContent(): void {
+    const barHeight = bar.getBoundingClientRect().height || 58;
+    const resultHeight = resultWrap.classList.contains("is-hidden") ? 0 : resultWrap.scrollHeight;
+    const target = Math.min(480, Math.max(58, Math.ceil(barHeight + resultHeight)));
+    if (target === lastWindowHeight) return;
+    lastWindowHeight = target;
+    void windowResizeQuick(target).catch(() => {
+      lastWindowHeight = 0;
+    });
+  }
 
   function hide(): void {
     void windowHide("quick").catch((err) => toast(`关闭失败：${errorDetail(err)}`, "error"));
@@ -117,10 +140,12 @@ export function mountQuick(root: HTMLElement): void {
 
   function showResult(): void {
     resultWrap.classList.remove("is-hidden");
+    scheduleResize();
   }
 
   function hideResult(): void {
     resultWrap.classList.add("is-hidden");
+    scheduleResize();
   }
 
   function clearDebounce(): void {
@@ -172,6 +197,7 @@ export function mountQuick(root: HTMLElement): void {
       source: "",
       usAudio: lastUsAudio,
     });
+    scheduleResize();
     try {
       if (wasActive) {
         await lookupCancel().catch((err) => console.warn("lookup_cancel failed", err));
@@ -186,6 +212,7 @@ export function mountQuick(root: HTMLElement): void {
       lookupActive = false;
       lastUsAudio = result.usAudio;
       card.update(result);
+      scheduleResize();
     } catch (err) {
       if (seq !== querySeq) return;
       lookupActive = false;
@@ -202,6 +229,7 @@ export function mountQuick(root: HTMLElement): void {
         source: "",
         usAudio: lastUsAudio,
       });
+      scheduleResize();
     }
   }
 
@@ -289,6 +317,7 @@ export function mountQuick(root: HTMLElement): void {
     lastUsAudio = event.usAudio;
     input.focus();
     input.select();
+    scheduleResize();
   }).catch((err) => {
     toast(`监听快捷查词失败：${errorDetail(err)}`, "error");
   });
@@ -317,6 +346,7 @@ export function mountQuick(root: HTMLElement): void {
   }
 
   updateClearVisibility();
+  scheduleResize();
   window.requestAnimationFrame(() => {
     input.focus();
     input.select();

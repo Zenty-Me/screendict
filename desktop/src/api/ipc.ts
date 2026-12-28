@@ -59,6 +59,10 @@ export function windowResizePopup(width: number, height: number): Promise<void> 
   return invoke<void>("window_resize_popup", { width, height });
 }
 
+export function windowResizeQuick(height: number): Promise<void> {
+  return invoke<void>("window_resize_quick", { height });
+}
+
 export function quickSavePosition(x: number, y: number): Promise<void> {
   return invoke<void>("quick_save_position", { x, y });
 }
