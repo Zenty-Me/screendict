@@ -336,6 +336,49 @@ mod tests {
         assert_eq!(fallback.calls(), 1);
     }
 
+    fn spawn_status_server(status: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn google_403_falls_back_to_youdao() {
+        use super::super::google_translate::GoogleTranslateProvider;
+        use super::super::http::HttpTransport;
+
+        let base_url = spawn_status_server("403 Forbidden");
+        let http = Arc::new(HttpTransport::new());
+        let primary: Arc<dyn SentenceProvider> = Arc::new(GoogleTranslateProvider::with_config(
+            http,
+            &base_url,
+            1000,
+            2000,
+        ));
+        let fallback = FakeProvider::new("youdao", [Behavior::Ok("youdao")]);
+        let provider = FallbackSentenceProvider::new(primary, fallback.clone(), "google");
+
+        let result = provider
+            .translate("hello", CancellationToken::new())
+            .await;
+        assert_eq!(result.error, ErrorCode::None);
+        assert_eq!(result.value.as_deref(), Some("youdao:hello"));
+        assert_eq!(result.source, "youdao");
+        assert_eq!(fallback.calls(), 1);
+    }
+
     #[tokio::test]
     async fn does_not_fallback_on_non_transient_error() {
         let primary = FakeProvider::new("youdao", [Behavior::Err(ErrorCode::AuthFailed)]);

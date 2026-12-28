@@ -478,22 +478,25 @@ fn add_to_cache_locked(inner: &Inner, state: &mut State, key: &str, value: Cache
 }
 
 fn commit_locked(inner: &Inner, flight: &Arc<Flight>, value: &Value) -> bool {
+    let Some(cache_value) = item_value_for_kind(value, flight.kind) else {
+        return false;
+    };
+    let mut state = lock_state(inner);
     if flight.cancel_requested.load(Ordering::SeqCst) || flight.token.is_cancelled() {
         return false;
     }
-    if let Some(cache_value) = item_value_for_kind(value, flight.kind) {
-        let mut state = lock_state(inner);
-        add_to_cache_locked(inner, &mut state, &flight.key, cache_value);
-        flight.completed.store(true, Ordering::SeqCst);
-        if let Some(active) = &state.active {
-            if Arc::ptr_eq(active, flight) {
-                state.active = None;
-            }
-        }
-        // The lock is dropped here.
-        return true;
+    let active_matches = state
+        .active
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, flight));
+    if !active_matches {
+        return false;
     }
-    false
+    add_to_cache_locked(inner, &mut state, &flight.key, cache_value);
+    flight.completed.store(true, Ordering::SeqCst);
+    state.active = None;
+    remember_stale(inner, flight, value);
+    true
 }
 
 fn remember_stale(inner: &Inner, flight: &Flight, value: &Value) {
@@ -560,8 +563,8 @@ async fn execute_flight(
         result.decode_ms = decode_ms;
         if result.error == ErrorCode::None {
             if let Some(value) = &result.value {
-                if value.has_value() && commit_locked(inner, flight, value) {
-                    remember_stale(inner, flight, value);
+                if value.has_value() && !commit_locked(inner, flight, value) {
+                    return cancelled_value();
                 }
             }
         }
@@ -989,7 +992,7 @@ fn sentence_prefix(cache_id: &str) -> String {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tempfile::tempdir;
     use tokio::sync::Notify;
 
@@ -1512,6 +1515,128 @@ mod tests {
             .await;
         assert_eq!(result.error, ErrorCode::RateLimited);
         // It retries the whole flight once, but never fans out to per-block calls.
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn commit_rejects_cancelled_and_superseded_flights_without_caching() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("lookup-cache.json");
+        let cache = Arc::new(FileLookupCache::new(&cache_path));
+        let coordinator = LookupCoordinator::with_cache(
+            ScriptedWordProvider::new(Vec::new()),
+            ScriptedSentenceProvider::new("", 4000, |_| {
+                LookupResult::ok(Vec::new(), "net", 0.0, 0.0)
+            }),
+            Some(cache),
+            10,
+        );
+        let key = make_cache_key(false, &normalize_word_key("cat"));
+        let make_flight = |key: &str, kind: FlightKind, cancelled: bool| {
+            let token = CancellationToken::new();
+            if cancelled {
+                token.cancel();
+            }
+            let (tx, _) = watch::channel(None);
+            Arc::new(Flight {
+                key: key.to_string(),
+                kind,
+                token,
+                tx,
+                subscribers: AtomicUsize::new(1),
+                completed: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(cancelled),
+            })
+        };
+        let value = Value::Word(word_entry("cat"));
+
+        let cancelled = make_flight(&key, FlightKind::Word, true);
+        {
+            let mut state = lock_state(&coordinator.inner);
+            state.active = Some(cancelled.clone());
+        }
+        assert!(!commit_locked(&coordinator.inner, &cancelled, &value));
+        assert!(!coordinator.is_cached("cat", false));
+        assert!(!cache_path.exists());
+
+        let superseded = make_flight(&key, FlightKind::Word, false);
+        let newer = make_flight("W:other", FlightKind::Word, false);
+        {
+            let mut state = lock_state(&coordinator.inner);
+            state.active = Some(newer);
+        }
+        assert!(!commit_locked(&coordinator.inner, &superseded, &value));
+        assert!(!coordinator.is_cached("cat", false));
+        assert!(!cache_path.exists());
+
+        let live = make_flight(&key, FlightKind::Word, false);
+        {
+            let mut state = lock_state(&coordinator.inner);
+            state.active = Some(live.clone());
+        }
+        assert!(commit_locked(&coordinator.inner, &live, &value));
+        assert!(coordinator.is_cached("cat", false));
+        assert!(cache_path.exists());
+    }
+
+    fn spawn_status_server(status: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    struct HttpStatusWordProvider {
+        http: Arc<crate::net::http::HttpTransport>,
+        url: String,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WordLookupProvider for HttpStatusWordProvider {
+        async fn lookup(&self, _word: &str, cancel: CancellationToken) -> LookupResult<WordEntry> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let response = self.http.get(&self.url, &[], 1000, 1000, &cancel).await;
+            LookupResult::err(response.error, response.net_ms, 0.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn status_503_retries_and_uses_stale_cache() {
+        let dir = tempdir().unwrap();
+        let cache = Arc::new(FileLookupCache::new(dir.path().join("lookup-cache.json")));
+        cache.remember_word("W:cat", &word_entry("stale cat"), Utc::now());
+        let provider = Arc::new(HttpStatusWordProvider {
+            http: Arc::new(crate::net::http::HttpTransport::new()),
+            url: spawn_status_server("503 Service Unavailable"),
+            calls: AtomicUsize::new(0),
+        });
+        let coordinator = LookupCoordinator::with_cache(
+            provider.clone(),
+            ScriptedSentenceProvider::new("", 4000, |_| {
+                LookupResult::ok(Vec::new(), "net", 0.0, 0.0)
+            }),
+            Some(cache),
+            200,
+        );
+
+        let result = coordinator
+            .lookup_word("cat", CancellationToken::new(), true)
+            .await;
+        assert_eq!(result.error, ErrorCode::None);
+        assert_eq!(result.source, "stale");
+        assert_eq!(result.value.unwrap().word, "stale cat");
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 

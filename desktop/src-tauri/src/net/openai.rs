@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::core::contracts::{
     ErrorCode, LookupResult, OpenAiTestResult, SentenceProvider, TextPair,
@@ -72,9 +73,7 @@ impl OpenAiSentenceProvider {
     }
 
     fn is_configured(&self) -> bool {
-        !self.endpoint.is_empty()
-            && !self.model.is_empty()
-            && (!self.api_key.is_empty() || is_loopback_url(&self.endpoint))
+        validate_config(&self.endpoint, &self.api_key, &self.model).is_ok()
     }
 
     async fn call_chat(
@@ -125,7 +124,7 @@ impl OpenAiSentenceProvider {
 
         outcome.net_ms = response.net_ms;
         if response.error != ErrorCode::None {
-            outcome.error = response.error;
+            outcome.error = classify_chat_error(response.status, response.error);
             return outcome;
         }
         if response.body.is_empty() {
@@ -199,6 +198,34 @@ pub(crate) fn normalize_endpoint(base_url: &str) -> String {
     } else {
         format!("{trimmed}/chat/completions")
     }
+}
+
+fn classify_chat_error(status: u16, error: ErrorCode) -> ErrorCode {
+    if matches!(status, 401 | 403) {
+        ErrorCode::AuthFailed
+    } else {
+        error
+    }
+}
+
+pub(crate) fn validate_config(base_url: &str, api_key: &str, model: &str) -> Result<(), String> {
+    let endpoint = normalize_endpoint(base_url);
+    if endpoint.is_empty() || model.trim().is_empty() {
+        return Err("翻译配置无效，请在设置中检查接口地址与模型名".to_string());
+    }
+    let parsed = Url::parse(&endpoint)
+        .map_err(|_| "翻译接口地址格式无效，请检查设置中的接口地址".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("翻译接口地址格式无效，请检查设置中的接口地址".to_string());
+    }
+    let loopback = is_loopback_url(&endpoint);
+    if parsed.scheme() == "http" && !loopback {
+        return Err("远程 OpenAI 接口必须使用 HTTPS，仅本机回环地址允许 HTTP".to_string());
+    }
+    if api_key.trim().is_empty() && !loopback {
+        return Err(ErrorCode::ConfigInvalid.user_message_zh().to_string());
+    }
+    Ok(())
 }
 
 fn split_non_empty_lines(text: &str) -> Vec<String> {
@@ -356,6 +383,14 @@ pub async fn test_connection(
     timeout_ms: i64,
 ) -> OpenAiTestResult {
     let started = Instant::now();
+    if let Err(message) = validate_config(base_url, api_key, model) {
+        return OpenAiTestResult {
+            ok: false,
+            translation: String::new(),
+            error_message: message,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
     let provider = OpenAiSentenceProvider::new(http, base_url, api_key, model, timeout_ms);
     let result = provider
         .translate("Hello", CancellationToken::new())
@@ -481,8 +516,47 @@ mod tests {
         assert!(local_v6.is_configured());
 
         let remote =
-            OpenAiSentenceProvider::new(http, "https://api.example.com/v1", "", "m", 15000);
+            OpenAiSentenceProvider::new(http.clone(), "https://api.example.com/v1", "", "m", 15000);
         assert!(!remote.is_configured());
+
+        let remote_https = OpenAiSentenceProvider::new(
+            http.clone(),
+            "https://api.example.com/v1",
+            "k",
+            "m",
+            15000,
+        );
+        assert!(remote_https.is_configured());
+
+        let remote_http = OpenAiSentenceProvider::new(
+            http,
+            "http://api.example.com/v1",
+            "k",
+            "m",
+            15000,
+        );
+        assert!(!remote_http.is_configured());
+        let err = validate_config("http://api.example.com/v1", "k", "m").unwrap_err();
+        assert!(err.contains("HTTPS"), "{err}");
+        assert!(validate_config("http://localhost:11434/v1", "", "qwen").is_ok());
+        assert!(validate_config("https://api.example.com/v1", "k", "m").is_ok());
+    }
+
+    #[test]
+    fn maps_openai_auth_statuses_to_auth_failed() {
+        assert_eq!(
+            classify_chat_error(401, ErrorCode::RateLimited),
+            ErrorCode::AuthFailed
+        );
+        assert_eq!(
+            classify_chat_error(403, ErrorCode::RateLimited),
+            ErrorCode::AuthFailed
+        );
+        assert_eq!(
+            classify_chat_error(429, ErrorCode::RateLimited),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(classify_chat_error(503, ErrorCode::Network), ErrorCode::Network);
     }
 
     #[tokio::test]
@@ -561,7 +635,7 @@ mod tests {
     async fn test_connection_reports_config_error_without_network() {
         let http = Arc::new(HttpTransport::new());
         let result = test_connection(
-            http,
+            http.clone(),
             "https://api.example.com/v1",
             "",
             "m",
@@ -572,5 +646,16 @@ mod tests {
         assert_eq!(result.translation, "");
         assert!(!result.error_message.is_empty());
         assert!(result.elapsed_ms >= 0.0);
+
+        let remote_http = test_connection(
+            http,
+            "http://api.example.com/v1",
+            "k",
+            "m",
+            15000,
+        )
+        .await;
+        assert!(!remote_http.ok);
+        assert!(remote_http.error_message.contains("HTTPS"), "{}", remote_http.error_message);
     }
 }

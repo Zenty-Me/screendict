@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
@@ -124,6 +125,9 @@ fn get_string(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
     }
 }
 
+const READ_ONLY_ERROR: &str =
+    "配置文件或词库加载失败，已转为只读以防覆盖原数据，请修复文件后重启";
+
 pub fn normalize_provider(value: &str) -> String {
     let normalized = value.trim().to_lowercase();
     match normalized.as_str() {
@@ -134,12 +138,14 @@ pub fn normalize_provider(value: &str) -> String {
 
 pub struct SettingsFile {
     file_path: PathBuf,
+    load_failed: AtomicBool,
 }
 
 impl SettingsFile {
     pub fn new(file_path: impl Into<PathBuf>) -> Self {
         Self {
             file_path: file_path.into(),
+            load_failed: AtomicBool::new(false),
         }
     }
 
@@ -151,11 +157,24 @@ impl SettingsFile {
         &self.file_path
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.load_failed.load(Ordering::SeqCst)
+    }
+
     pub fn load(&self) -> Result<AppSettings, String> {
-        if !self.file_path.exists() {
-            return Ok(AppSettings::default());
-        }
-        let text = fs::read_to_string(&self.file_path).map_err(|err| err.to_string())?;
+        let result = self.load_inner();
+        self.load_failed.store(result.is_err(), Ordering::SeqCst);
+        result
+    }
+
+    fn load_inner(&self) -> Result<AppSettings, String> {
+        let text = match fs::read_to_string(&self.file_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AppSettings::default());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         let root: Value = serde_json::from_str(&text)
             .map_err(|_| "settings.json is not valid JSON.".to_string())?;
         let obj = root
@@ -203,6 +222,9 @@ impl SettingsFile {
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), String> {
+        if self.is_read_only() {
+            return Err(READ_ONLY_ERROR.to_string());
+        }
         let mut root = json!({
             "version": 1,
             "hotkeyModifiers": settings.hotkey_modifiers,
@@ -506,8 +528,12 @@ struct ParsedStore {
     daily_review: i32,
 }
 
-fn parse_store_file(path: &Path) -> Result<ParsedStore, String> {
-    let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
+fn parse_store_file(path: &Path) -> Result<Option<ParsedStore>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
     let root: Value = serde_json::from_str(&text)
         .map_err(|_| "vocab.json is not valid JSON.".to_string())?;
     let obj = root
@@ -565,18 +591,19 @@ fn parse_store_file(path: &Path) -> Result<ParsedStore, String> {
         items.push(item);
     }
 
-    Ok(ParsedStore {
+    Ok(Some(ParsedStore {
         items,
         index,
         daily_day,
         daily_new,
         daily_review,
-    })
+    }))
 }
 
 pub struct JsonStore {
     file_path: PathBuf,
     state: Mutex<StoreState>,
+    load_failed: AtomicBool,
 }
 
 impl JsonStore {
@@ -596,6 +623,7 @@ impl JsonStore {
                 daily_new_limit,
                 daily_review_limit,
             }),
+            load_failed: AtomicBool::new(false),
         }
     }
 
@@ -607,11 +635,28 @@ impl JsonStore {
         &self.file_path
     }
 
-    pub fn load(&self) -> Result<(), String> {
-        let parsed = if self.file_path.exists() {
-            Some(parse_store_file(&self.file_path)?)
+    pub fn is_read_only(&self) -> bool {
+        self.load_failed.load(Ordering::SeqCst)
+    }
+
+    fn ensure_writable(&self) -> Result<(), String> {
+        if self.is_read_only() {
+            Err(READ_ONLY_ERROR.to_string())
         } else {
-            None
+            Ok(())
+        }
+    }
+
+    pub fn load(&self) -> Result<(), String> {
+        let parsed = match parse_store_file(&self.file_path) {
+            Ok(parsed) => {
+                self.load_failed.store(false, Ordering::SeqCst);
+                parsed
+            }
+            Err(err) => {
+                self.load_failed.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
         };
         let mut state = lock(&self.state);
         match parsed {
@@ -634,6 +679,7 @@ impl JsonStore {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        self.ensure_writable()?;
         let state = lock(&self.state);
         save_state(&state, &self.file_path)
     }
@@ -644,6 +690,7 @@ impl JsonStore {
     }
 
     pub fn upsert_and_save(&self, item: &VocabItem) -> Result<(), String> {
+        self.ensure_writable()?;
         let mut state = lock(&self.state);
         let snapshot = StateSnapshot::take(&state);
         upsert_core(&mut state, item)?;
@@ -669,6 +716,7 @@ impl JsonStore {
     }
 
     pub fn delete_and_save(&self, word: &str) -> Result<bool, String> {
+        self.ensure_writable()?;
         let key = normalize_word_key(word);
         if key.is_empty() {
             return Ok(false);
@@ -773,6 +821,7 @@ impl JsonStore {
         now: DateTime<Utc>,
         count_quota: bool,
     ) -> Result<GradeReceipt, String> {
+        self.ensure_writable()?;
         if !matches!(q, 1 | 3 | 5) {
             return Err(format!("Grade must be 1, 3 or 5. (got {q})"));
         }
@@ -795,6 +844,20 @@ impl JsonStore {
         let after = review_schedule::preview(&before_item, q, now)?;
         let was_graded = before_item.has_been_graded;
 
+        ensure_day(&mut state, now);
+        if count_quota {
+            if was_graded {
+                if state.daily_review_limit >= 0 && state.daily_review >= state.daily_review_limit {
+                    return Err(format!(
+                        "今日复习额度已用完（上限 {}）",
+                        state.daily_review_limit
+                    ));
+                }
+            } else if state.daily_new_limit >= 0 && state.daily_new >= state.daily_new_limit {
+                return Err(format!("今日新词额度已用完（上限 {}）", state.daily_new_limit));
+            }
+        }
+
         {
             let item = &mut state.items[position];
             item.ease = after.ease;
@@ -805,7 +868,6 @@ impl JsonStore {
             item.has_been_graded = after.has_been_graded;
         }
 
-        ensure_day(&mut state, now);
         if count_quota {
             if was_graded {
                 state.daily_review += 1;
@@ -835,6 +897,7 @@ impl JsonStore {
     }
 
     pub fn restore_snapshot(&self, snapshot: &GradeSnapshot) -> Result<(), String> {
+        self.ensure_writable()?;
         let key = normalize_word_key(&snapshot.item.word);
         if key.is_empty() {
             return Err(format!("Word not found: {}", snapshot.item.word));
@@ -843,6 +906,12 @@ impl JsonStore {
         let Some(position) = state.index.get(&key).copied() else {
             return Err(format!("Word not found: {}", snapshot.item.word));
         };
+        if state.items[position].added_at != snapshot.item.added_at {
+            return Err(format!(
+                "无法撤销 {}：该词已被删除或重新添加",
+                snapshot.item.word
+            ));
+        }
         let undo = StateSnapshot::take(&state);
         {
             let item = &mut state.items[position];
@@ -1166,5 +1235,160 @@ mod tests {
         let item = VocabItem::new("cat", Utc::now());
         assert!(store.upsert_and_save(&item).is_err());
         assert_eq!(store.count(), 0);
+    }
+
+    #[test]
+    fn settings_read_only_after_load_failure_blocks_save() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let file = SettingsFile::new(&path);
+        fs::write(&path, "{").unwrap();
+        assert!(file.load().is_err());
+        assert!(file.is_read_only());
+        assert!(file.save(&AppSettings::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+
+        let missing = SettingsFile::new(dir.path().join("missing.json"));
+        assert_eq!(missing.load().unwrap(), AppSettings::default());
+        assert!(!missing.is_read_only());
+        missing.save(&AppSettings::default()).unwrap();
+
+        let unreadable_path = dir.path().join("settings-dir");
+        fs::create_dir(&unreadable_path).unwrap();
+        let unreadable = SettingsFile::new(&unreadable_path);
+        assert!(unreadable.load().is_err());
+        assert!(unreadable.is_read_only());
+        assert!(unreadable.save(&AppSettings::default()).is_err());
+    }
+
+    #[test]
+    fn store_read_only_after_load_failure_blocks_saves_without_touching_disk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vocab.json");
+        for (text, expected) in [
+            ("{", "vocab.json is not valid JSON."),
+            (
+                r#"{"version":2,"words":[]}"#,
+                "Unsupported vocab.json version.",
+            ),
+        ] {
+            fs::write(&path, text).unwrap();
+            let store = JsonStore::new(&path, 10, 10);
+            assert_eq!(store.load().unwrap_err(), expected);
+            assert!(store.is_read_only());
+            assert!(store.save().is_err());
+            assert!(store
+                .upsert_and_save(&VocabItem::new("cat", Utc::now()))
+                .is_err());
+            assert!(store.delete_and_save("cat").is_err());
+            assert!(store.grade_and_save("cat", 3, Utc::now(), true).is_err());
+            let snapshot = GradeSnapshot {
+                item: VocabItem::new("cat", Utc::now()),
+                usage: DailyUsage {
+                    day: String::new(),
+                    new_used: 0,
+                    review_used: 0,
+                },
+            };
+            assert!(store.restore_snapshot(&snapshot).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+
+        let unreadable_path = dir.path().join("vocab-dir");
+        fs::create_dir(&unreadable_path).unwrap();
+        let unreadable = JsonStore::new(&unreadable_path, 10, 10);
+        assert!(unreadable.load().is_err());
+        assert!(unreadable.is_read_only());
+        assert!(unreadable.save().is_err());
+
+        let missing = JsonStore::new(dir.path().join("missing.json"), 10, 10);
+        missing.load().unwrap();
+        assert!(!missing.is_read_only());
+        missing
+            .upsert_and_save(&VocabItem::new("cat", Utc::now()))
+            .unwrap();
+    }
+
+    #[test]
+    fn restore_snapshot_rejects_stale_undo_after_delete_and_readd() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vocab.json");
+        let store = JsonStore::new(&path, 100, 100);
+        let first_time = utc(2026, 3, 1);
+        store
+            .upsert_and_save(&VocabItem::new("cat", first_time))
+            .unwrap();
+        let receipt = store.grade_and_save("cat", 3, first_time, true).unwrap();
+        assert!(store.delete_and_save("cat").unwrap());
+        let readded_time = first_time + Duration::hours(1);
+        store
+            .upsert_and_save(&VocabItem::new("cat", readded_time))
+            .unwrap();
+
+        let err = store.restore_snapshot(&receipt.before).unwrap_err();
+        assert!(err.contains("删除或重新添加"), "{err}");
+        let item = store.get("cat").unwrap();
+        assert_eq!(item.added_at, readded_time);
+        assert_eq!(item.reps, 0);
+        assert_eq!(item.lapses, 0);
+        assert_eq!(store.get_daily_used(first_time), (1, 0));
+    }
+
+    #[test]
+    fn grade_and_save_enforces_daily_limits_unless_count_quota_false() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vocab.json");
+        let store = JsonStore::new(&path, 1, 1);
+        let now = Utc::now();
+        store
+            .upsert_and_save(&VocabItem::new("new-one", now))
+            .unwrap();
+        store
+            .upsert_and_save(&VocabItem::new("new-two", now))
+            .unwrap();
+
+        for word in ["review-one", "review-two"] {
+            let item = VocabItem::new(word, now);
+            store.upsert(&item).unwrap();
+            let graded = VocabItem {
+                has_been_graded: true,
+                ..item
+            };
+            store
+                .restore_snapshot(&GradeSnapshot {
+                    item: graded,
+                    usage: DailyUsage {
+                        day: String::new(),
+                        new_used: 0,
+                        review_used: 0,
+                    },
+                })
+                .unwrap();
+        }
+
+        let first_new = store.grade_and_save("new-one", 3, now, true).unwrap();
+        assert_eq!(first_new.usage.new_used, 1);
+        let err = store.grade_and_save("new-two", 3, now, true).unwrap_err();
+        assert!(err.contains("新词额度"), "{err}");
+        let item = store.get("new-two").unwrap();
+        assert_eq!(item.reps, 0);
+        assert_eq!(item.interval, 0);
+        assert!(!item.has_been_graded);
+        assert_eq!(store.get_daily_used(now), (1, 0));
+        store.grade_and_save("new-two", 3, now, false).unwrap();
+        assert_eq!(store.get_daily_used(now), (1, 0));
+
+        store.grade_and_save("review-one", 3, now, true).unwrap();
+        assert_eq!(store.get_daily_used(now), (1, 1));
+        let err = store
+            .grade_and_save("review-two", 3, now, true)
+            .unwrap_err();
+        assert!(err.contains("复习额度"), "{err}");
+        let item = store.get("review-two").unwrap();
+        assert_eq!(item.reps, 0);
+        assert_eq!(item.interval, 0);
+        assert_eq!(store.get_daily_used(now), (1, 1));
+        store.grade_and_save("review-two", 3, now, false).unwrap();
+        assert_eq!(store.get_daily_used(now), (1, 1));
     }
 }

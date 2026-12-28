@@ -48,7 +48,18 @@ pub struct HttpTransport {
 
 fn build_client(no_proxy: bool, connect_timeout_ms: u64) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(connect_timeout_ms));
+        .connect_timeout(Duration::from_millis(connect_timeout_ms))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let previous_https = attempt
+                .previous()
+                .last()
+                .is_some_and(|url| url.scheme() == "https");
+            if previous_https && attempt.url().scheme() == "http" {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }));
     if no_proxy {
         builder = builder.no_proxy();
     }
@@ -255,8 +266,8 @@ pub fn is_loopback_url(url: &str) -> bool {
 pub fn classify_status(status: u16) -> ErrorCode {
     match status {
         200..=299 => ErrorCode::None,
-        429 => ErrorCode::RateLimited,
-        401 | 403 => ErrorCode::AuthFailed,
+        401 | 403 | 429 => ErrorCode::RateLimited,
+        500..=599 => ErrorCode::Network,
         _ => ErrorCode::HttpRejected,
     }
 }
@@ -332,11 +343,12 @@ mod tests {
         assert_eq!(classify_status(200), ErrorCode::None);
         assert_eq!(classify_status(204), ErrorCode::None);
         assert_eq!(classify_status(429), ErrorCode::RateLimited);
-        assert_eq!(classify_status(401), ErrorCode::AuthFailed);
-        assert_eq!(classify_status(403), ErrorCode::AuthFailed);
+        assert_eq!(classify_status(401), ErrorCode::RateLimited);
+        assert_eq!(classify_status(403), ErrorCode::RateLimited);
         assert_eq!(classify_status(400), ErrorCode::HttpRejected);
         assert_eq!(classify_status(404), ErrorCode::HttpRejected);
-        assert_eq!(classify_status(500), ErrorCode::HttpRejected);
+        assert_eq!(classify_status(500), ErrorCode::Network);
+        assert_eq!(classify_status(503), ErrorCode::Network);
         assert_eq!(classify_status(302), ErrorCode::HttpRejected);
     }
 
