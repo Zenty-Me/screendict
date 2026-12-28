@@ -589,6 +589,12 @@ fn parse_store_file(path: &Path) -> Result<Option<ParsedStore>, String> {
             .ok_or_else(|| "vocab.json contains a non-object word entry.".to_string())?;
         let item = parse_item(node)?;
         let key = normalize_word_key(&item.word);
+        if key.is_empty() {
+            return Err(format!(
+                "词库包含无效词条（归一化后为空）: {:?}",
+                item.word
+            ));
+        }
         if index.contains_key(&key) {
             continue;
         }
@@ -1140,6 +1146,26 @@ mod tests {
             assert_eq!(store.count(), 1);
             assert!(store.is_saved("keep"));
         }
+    }
+
+    #[test]
+    fn store_rejects_punctuation_only_word_and_enters_read_only() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vocab.json");
+        let text = r#"{"version":1,"words":[{"w":"...","due":"2020-01-01"},{"w":"cat","due":"2021-01-01"}]}"#;
+        fs::write(&path, text).unwrap();
+        let store = JsonStore::new(&path, 100, 100);
+
+        assert_eq!(
+            store.load().unwrap_err(),
+            "词库包含无效词条（归一化后为空）: \"...\""
+        );
+        assert!(store.is_read_only());
+        assert!(store.save().is_err());
+        assert!(store
+            .upsert_and_save(&VocabItem::new("dog", Utc::now()))
+            .is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

@@ -667,9 +667,12 @@ pub fn window_hide(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     label: String,
+    request_id: Option<u64>,
 ) -> Result<(), String> {
     if label == "inplace" {
-        state.cancel_capture();
+        if let Some(request_id) = request_id {
+            state.cancel_capture_if_generation(request_id);
+        }
     }
     if let Some(win) = app.get_webview_window(&label) {
         win.hide().map_err(|e| e.to_string())?;
@@ -1071,19 +1074,25 @@ pub fn settings_save(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .has_capture_and_quick();
-    let hotkeys_changed = prev.hotkey_modifiers != normalized.hotkey_modifiers
+    let user_changed_hotkeys = prev.hotkey_modifiers != normalized.hotkey_modifiers
         || prev.hotkey_vk != normalized.hotkey_vk
         || prev.quick_hotkey_modifiers != normalized.quick_hotkey_modifiers
-        || prev.quick_hotkey_vk != normalized.quick_hotkey_vk
-        || shortcuts_incomplete;
-    let previous_shortcuts = if hotkeys_changed {
+        || prev.quick_hotkey_vk != normalized.quick_hotkey_vk;
+    let retry_missing_hotkeys = !user_changed_hotkeys && shortcuts_incomplete;
+    let previous_shortcuts = if user_changed_hotkeys || retry_missing_hotkeys {
         let previous = state
             .registered_shortcuts
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        apply_hotkeys_for_settings(&app, &state, &normalized)?;
-        Some(previous)
+        match apply_hotkeys_for_settings(&app, &state, &normalized) {
+            Ok(()) => Some(previous),
+            Err(err) if user_changed_hotkeys => return Err(err),
+            Err(err) => {
+                eprintln!("[ScreenDict] 重试注册原有快捷键失败，继续保存其它设置: {err}");
+                None
+            }
+        }
     } else {
         None
     };
