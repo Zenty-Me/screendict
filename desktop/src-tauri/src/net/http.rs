@@ -1,0 +1,375 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use md5::Md5;
+use reqwest::Method;
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+use url::{Host, Url};
+
+use crate::core::contracts::ErrorCode;
+
+pub const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 2000;
+pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 4000;
+
+#[derive(Debug, Clone)]
+pub struct HttpResponseData {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub error: ErrorCode,
+    pub net_ms: f64,
+}
+
+impl HttpResponseData {
+    fn failure(error: ErrorCode, net_ms: f64) -> Self {
+        Self {
+            status: 0,
+            content_type: String::new(),
+            body: Vec::new(),
+            error,
+            net_ms,
+        }
+    }
+}
+
+/// Shared HTTP transport with two pooled reqwest clients:
+/// the default client honors the system proxy, while loopback hosts always bypass it so local
+/// Ollama / LM Studio keep working when a system proxy is enabled.
+pub struct HttpTransport {
+    default_client: reqwest::Client,
+    no_proxy_client: reqwest::Client,
+    clients_by_connect_timeout: Mutex<HashMap<(bool, u64), reqwest::Client>>,
+}
+
+fn build_client(no_proxy: bool, connect_timeout_ms: u64) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(connect_timeout_ms));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().expect("failed to build HTTP client")
+}
+
+impl HttpTransport {
+    pub fn new() -> Self {
+        let default_client = build_client(false, DEFAULT_CONNECT_TIMEOUT_MS);
+        let no_proxy_client = build_client(true, DEFAULT_CONNECT_TIMEOUT_MS);
+        Self {
+            default_client,
+            no_proxy_client,
+            clients_by_connect_timeout: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn client_for_url(&self, url: &str) -> &reqwest::Client {
+        if is_loopback_url(url) {
+            &self.no_proxy_client
+        } else {
+            &self.default_client
+        }
+    }
+
+    fn client_for(&self, url: &str, connect_timeout_ms: u64) -> reqwest::Client {
+        let no_proxy = is_loopback_url(url);
+        let mut clients = self
+            .clients_by_connect_timeout
+            .lock()
+            .expect("HTTP client cache poisoned");
+        clients
+            .entry((no_proxy, connect_timeout_ms))
+            .or_insert_with(|| build_client(no_proxy, connect_timeout_ms))
+            .clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        connect_timeout_ms: u64,
+        total_timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> HttpResponseData {
+        let started = Instant::now();
+        if cancel.is_cancelled() {
+            return HttpResponseData::failure(ErrorCode::Timeout, elapsed_ms(started));
+        }
+
+        let connect = if connect_timeout_ms == 0 {
+            DEFAULT_CONNECT_TIMEOUT_MS
+        } else {
+            connect_timeout_ms
+        };
+        let total = if total_timeout_ms == 0 {
+            DEFAULT_TOTAL_TIMEOUT_MS
+        } else {
+            total_timeout_ms
+        };
+        let connect = connect.min(total);
+
+        let client = self.client_for(url, connect);
+        let mut builder = client
+            .request(method, url)
+            .timeout(Duration::from_millis(total));
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        if let Some(ct) = content_type {
+            builder = builder.header(reqwest::header::CONTENT_TYPE, ct);
+        }
+        if let Some(bytes) = body {
+            builder = builder.body(bytes.to_vec());
+        }
+
+        let request = match builder.build() {
+            Ok(request) => request,
+            Err(_) => return HttpResponseData::failure(ErrorCode::Network, elapsed_ms(started)),
+        };
+
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return HttpResponseData::failure(ErrorCode::Timeout, elapsed_ms(started));
+            }
+            result = client.execute(request) => result,
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                let error = classify_reqwest_error(&err, started.elapsed(), total);
+                return HttpResponseData::failure(error, elapsed_ms(started));
+            }
+        };
+
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        let body_future = response.bytes();
+        tokio::pin!(body_future);
+        let bytes = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return HttpResponseData::failure(ErrorCode::Timeout, elapsed_ms(started));
+            }
+            result = &mut body_future => result,
+        };
+        let body = match bytes {
+            Ok(bytes) => bytes.to_vec(),
+            Err(err) => {
+                let error = classify_reqwest_error(&err, started.elapsed(), total);
+                return HttpResponseData::failure(error, elapsed_ms(started));
+            }
+        };
+
+        HttpResponseData {
+            status,
+            content_type,
+            body,
+            error: classify_status(status),
+            net_ms: elapsed_ms(started),
+        }
+    }
+
+    pub async fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        connect_timeout_ms: u64,
+        total_timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> HttpResponseData {
+        self.send(
+            Method::GET,
+            url,
+            headers,
+            None,
+            None,
+            connect_timeout_ms,
+            total_timeout_ms,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        content_type: &str,
+        connect_timeout_ms: u64,
+        total_timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> HttpResponseData {
+        self.send(
+            Method::POST,
+            url,
+            headers,
+            Some(body),
+            Some(content_type),
+            connect_timeout_ms,
+            total_timeout_ms,
+            cancel,
+        )
+        .await
+    }
+}
+
+impl Default for HttpTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+/// True for the loopback hosts that local model servers bind to.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+pub fn classify_status(status: u16) -> ErrorCode {
+    match status {
+        200..=299 => ErrorCode::None,
+        429 => ErrorCode::RateLimited,
+        401 | 403 => ErrorCode::AuthFailed,
+        _ => ErrorCode::HttpRejected,
+    }
+}
+
+pub fn classify_reqwest_error(
+    err: &reqwest::Error,
+    elapsed: Duration,
+    timeout_ms: u64,
+) -> ErrorCode {
+    if err.is_timeout() || elapsed.as_millis() as u64 >= timeout_ms {
+        ErrorCode::Timeout
+    } else {
+        ErrorCode::Network
+    }
+}
+
+pub fn decode_utf8(body: &[u8]) -> String {
+    let bytes = if body.len() >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF {
+        &body[3..]
+    } else {
+        body
+    };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Equivalent of `Uri.EscapeDataString` used by the C# providers.
+pub fn encode_component(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+pub fn md5_raw(text: &str) -> [u8; 16] {
+    let digest = Md5::digest(text.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub fn md5_hex(text: &str) -> String {
+    hex::encode(md5_raw(text))
+}
+
+pub fn sha256_hex(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_loopback_hosts() {
+        assert!(is_loopback_url("http://localhost:11434/v1/chat/completions"));
+        assert!(is_loopback_url("http://LOCALHOST:1234"));
+        assert!(is_loopback_url("http://127.0.0.1:8080/"));
+        assert!(is_loopback_url("https://[::1]:9443/v1"));
+        assert!(!is_loopback_url("https://api.openai.com/v1/chat/completions"));
+        assert!(!is_loopback_url("https://localhost.example.com/"));
+        assert!(!is_loopback_url("not a url"));
+    }
+
+    #[test]
+    fn selects_no_proxy_client_for_loopback_only() {
+        let transport = HttpTransport::new();
+        let local = transport.client_for_url("http://localhost:11434/v1/chat/completions");
+        let local_ip = transport.client_for_url("http://127.0.0.1:11434/v1/chat/completions");
+        let remote = transport.client_for_url("https://api.openai.com/v1/chat/completions");
+        assert!(std::ptr::eq(local, local_ip));
+        assert!(!std::ptr::eq(local, remote));
+    }
+
+    #[test]
+    fn classifies_http_statuses() {
+        assert_eq!(classify_status(200), ErrorCode::None);
+        assert_eq!(classify_status(204), ErrorCode::None);
+        assert_eq!(classify_status(429), ErrorCode::RateLimited);
+        assert_eq!(classify_status(401), ErrorCode::AuthFailed);
+        assert_eq!(classify_status(403), ErrorCode::AuthFailed);
+        assert_eq!(classify_status(400), ErrorCode::HttpRejected);
+        assert_eq!(classify_status(404), ErrorCode::HttpRejected);
+        assert_eq!(classify_status(500), ErrorCode::HttpRejected);
+        assert_eq!(classify_status(302), ErrorCode::HttpRejected);
+    }
+
+    #[test]
+    fn decodes_utf8_with_bom() {
+        assert_eq!(decode_utf8(b"\xEF\xBB\xBFhello"), "hello");
+        assert_eq!(decode_utf8(b"hello"), "hello");
+    }
+
+    #[test]
+    fn hashes_match_known_vectors() {
+        assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_returns_timeout_immediately() {
+        let transport = HttpTransport::new();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let response = transport
+            .get(
+                "http://127.0.0.1:1/",
+                &[],
+                DEFAULT_CONNECT_TIMEOUT_MS,
+                DEFAULT_TOTAL_TIMEOUT_MS,
+                &cancel,
+            )
+            .await;
+        assert_eq!(response.error, ErrorCode::Timeout);
+        assert_eq!(response.status, 0);
+    }
+}
