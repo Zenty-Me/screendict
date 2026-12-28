@@ -10,49 +10,213 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-use crate::app::state::{parse_data_dir_arg, AppState};
+use crate::app::state::{parse_data_dir_arg, AppState, RegisteredShortcuts};
 use crate::app::windows::{
     open_quick_window, open_review_window, open_settings_window, start_capture_flow,
 };
 use crate::core::contracts::AppSettings;
-use crate::platform::hotkey::to_tauri_shortcut;
+use crate::platform::hotkey::{to_tauri_shortcut, MOD_SHIFT};
+use crate::platform::window::acquire_legacy_instance_mutex;
 
+#[derive(Clone, Copy)]
+enum HotkeyAction {
+    Capture,
+    ForceInplace,
+    Quick,
+}
+
+impl HotkeyAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Capture => "截屏翻译快捷键",
+            Self::ForceInplace => "强制原位翻译快捷键",
+            Self::Quick => "快捷查词快捷键",
+        }
+    }
+}
+
+/// Derives the Shift variant of the capture hotkey unless capture already uses Shift
+/// or the derived chord would collide with the quick hotkey.
+pub fn force_inplace_modifiers(settings: &AppSettings) -> Option<i32> {
+    if settings.hotkey_modifiers & MOD_SHIFT != 0 {
+        return None;
+    }
+    let force_modifiers = (settings.hotkey_modifiers | MOD_SHIFT) & !0x4000;
+    let quick_modifiers = settings.quick_hotkey_modifiers & !0x4000;
+    if force_modifiers == quick_modifiers && settings.hotkey_vk == settings.quick_hotkey_vk {
+        return None;
+    }
+    Some(force_modifiers)
+}
+
+struct ShortcutPlan {
+    capture: String,
+    force_inplace: Option<String>,
+    quick: String,
+}
+
+fn build_shortcut_plan(settings: &AppSettings) -> Result<ShortcutPlan, String> {
+    let capture = to_tauri_shortcut(settings.hotkey_modifiers, settings.hotkey_vk)
+        .map_err(|e| format!("截屏翻译快捷键无效: {e}"))?;
+    let quick = to_tauri_shortcut(settings.quick_hotkey_modifiers, settings.quick_hotkey_vk)
+        .map_err(|e| format!("快捷查词快捷键无效: {e}"))?;
+    let force_inplace = match force_inplace_modifiers(settings) {
+        Some(modifiers) => Some(
+            to_tauri_shortcut(modifiers, settings.hotkey_vk)
+                .map_err(|e| format!("强制原位翻译快捷键无效: {e}"))?,
+        ),
+        None => None,
+    };
+    Ok(ShortcutPlan {
+        capture,
+        force_inplace,
+        quick,
+    })
+}
+
+fn register_one_shortcut(
+    app: &AppHandle,
+    key: &str,
+    action: HotkeyAction,
+) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let app_handle = app.clone();
+    gs.on_shortcut(key, move |_app, _shortcut, event| {
+        if event.state != ShortcutState::Pressed {
+            return;
+        }
+        let st = app_handle.state::<Arc<AppState>>();
+        match action {
+            HotkeyAction::Capture => {
+                if let Err(err) = start_capture_flow(&app_handle, &st, false) {
+                    eprintln!("[ScreenDict] capture hotkey failed: {err}");
+                }
+            }
+            HotkeyAction::ForceInplace => {
+                if let Err(err) = start_capture_flow(&app_handle, &st, true) {
+                    eprintln!("[ScreenDict] force in-place hotkey failed: {err}");
+                }
+            }
+            HotkeyAction::Quick => open_quick_window(&app_handle, &st),
+        }
+    })
+    .map_err(|e| format!("注册{} ({key}) 失败: {e}", action.label()))
+}
+
+/// Startup registration keeps every hotkey independent: one occupied chord must not
+/// prevent the others from being registered.
 pub fn register_hotkeys(
     app: &AppHandle,
     state: &AppState,
     settings: &AppSettings,
 ) -> Result<(), String> {
-    let capture_key = to_tauri_shortcut(settings.hotkey_modifiers, settings.hotkey_vk)?;
-    let quick_key = to_tauri_shortcut(settings.quick_hotkey_modifiers, settings.quick_hotkey_vk)?;
-
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
+    let mut registered = RegisteredShortcuts::default();
+    let mut errors = Vec::new();
 
-    let app_cap = app.clone();
-    gs.on_shortcut(capture_key.as_str(), move |_app, _shortcut, event| {
-        if event.state == ShortcutState::Pressed {
-            let st = app_cap.state::<Arc<AppState>>();
-            if let Err(err) = start_capture_flow(&app_cap, &st) {
-                eprintln!("[ScreenDict] capture hotkey failed: {err}");
+    match to_tauri_shortcut(settings.hotkey_modifiers, settings.hotkey_vk) {
+        Ok(key) => match register_one_shortcut(app, &key, HotkeyAction::Capture) {
+            Ok(()) => registered.capture = Some(key),
+            Err(err) => {
+                eprintln!("[ScreenDict] {err}");
+                errors.push(err);
+            }
+        },
+        Err(err) => {
+            let msg = format!("截屏翻译快捷键无效: {err}");
+            eprintln!("[ScreenDict] {msg}");
+            errors.push(msg);
+        }
+    }
+
+    if let Some(modifiers) = force_inplace_modifiers(settings) {
+        match to_tauri_shortcut(modifiers, settings.hotkey_vk) {
+            Ok(key) => match register_one_shortcut(app, &key, HotkeyAction::ForceInplace) {
+                Ok(()) => registered.force_inplace = Some(key),
+                Err(err) => {
+                    eprintln!("[ScreenDict] {err}");
+                    errors.push(err);
+                }
+            },
+            Err(err) => {
+                let msg = format!("强制原位翻译快捷键无效: {err}");
+                eprintln!("[ScreenDict] {msg}");
+                errors.push(msg);
             }
         }
-    })
-    .map_err(|e| format!("注册截屏翻译快捷键 ({capture_key}) 失败: {e}"))?;
+    }
 
-    let app_quick = app.clone();
-    gs.on_shortcut(quick_key.as_str(), move |_app, _shortcut, event| {
-        if event.state == ShortcutState::Pressed {
-            let st = app_quick.state::<Arc<AppState>>();
-            open_quick_window(&app_quick, &st);
+    match to_tauri_shortcut(settings.quick_hotkey_modifiers, settings.quick_hotkey_vk) {
+        Ok(key) => match register_one_shortcut(app, &key, HotkeyAction::Quick) {
+            Ok(()) => registered.quick = Some(key),
+            Err(err) => {
+                eprintln!("[ScreenDict] {err}");
+                errors.push(err);
+            }
+        },
+        Err(err) => {
+            let msg = format!("快捷查词快捷键无效: {err}");
+            eprintln!("[ScreenDict] {msg}");
+            errors.push(msg);
         }
-    })
-    .map_err(|e| format!("注册快捷查词快捷键 ({quick_key}) 失败: {e}"))?;
+    }
 
     *state
         .registered_shortcuts
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) = (Some(capture_key), Some(quick_key));
-    Ok(())
+        .unwrap_or_else(|p| p.into_inner()) = registered;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn try_register_plan(app: &AppHandle, plan: &ShortcutPlan) -> Result<RegisteredShortcuts, String> {
+    let mut registered = RegisteredShortcuts::default();
+    register_one_shortcut(app, &plan.capture, HotkeyAction::Capture)?;
+    registered.capture = Some(plan.capture.clone());
+    if let Some(force_key) = &plan.force_inplace {
+        register_one_shortcut(app, force_key, HotkeyAction::ForceInplace)?;
+        registered.force_inplace = Some(force_key.clone());
+    }
+    register_one_shortcut(app, &plan.quick, HotkeyAction::Quick)?;
+    registered.quick = Some(plan.quick.clone());
+    Ok(registered)
+}
+
+/// Settings-save registration is strict and atomic: any failure restores the previous shortcuts.
+pub fn apply_hotkeys_for_settings(
+    app: &AppHandle,
+    state: &AppState,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    let plan = build_shortcut_plan(settings)?;
+    let previous_plan = build_shortcut_plan(&state.current_settings()).ok();
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    match try_register_plan(app, &plan) {
+        Ok(registered) => {
+            *state
+                .registered_shortcuts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = registered;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = gs.unregister_all();
+            let restored = previous_plan
+                .as_ref()
+                .and_then(|plan| try_register_plan(app, plan).ok())
+                .unwrap_or_default();
+            *state
+                .registered_shortcuts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = restored;
+            Err(err)
+        }
+    }
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -79,7 +243,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "capture" => {
                 let st = app.state::<Arc<AppState>>();
-                if let Err(err) = start_capture_flow(app, &st) {
+                if let Err(err) = start_capture_flow(app, &st, false) {
                     eprintln!("[ScreenDict] tray capture failed: {err}");
                 }
             }
@@ -88,8 +252,8 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 open_quick_window(app, &st);
             }
             "review" => open_review_window(app),
-            "settings" => open_settings_window(app, "general"),
-            "update" => open_settings_window(app, "general"),
+            "settings" => open_settings_window(app, "general", false),
+            "update" => open_settings_window(app, "general", true),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -120,9 +284,9 @@ fn handle_protocol(state: &AppState, path: &str) -> Response<Vec<u8>> {
             .current_frame
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(frame) = guard.as_ref() {
-            if frame.id == id {
-                return ok_bytes("image/png", frame.png.clone());
+        if let Some(active) = guard.as_ref() {
+            if active.frame.id == id {
+                return ok_bytes("image/png", active.frame.png.clone());
             }
         }
     } else if let Some(id) = trimmed.strip_prefix("crop/") {
@@ -168,19 +332,18 @@ fn ok_bytes(mime: &str, bytes: Vec<u8>) -> Response<Vec<u8>> {
 
 pub fn run() {
     let custom_data_dir = parse_data_dir_arg();
-    let state = Arc::new(AppState::init(custom_data_dir));
-    let protocol_state = state.clone();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let st = app.state::<Arc<AppState>>();
-            open_quick_window(app, &st);
+            if let Some(st) = app.try_state::<Arc<AppState>>() {
+                open_quick_window(app, &st);
+            }
         }))
-        .manage(state.clone())
-        .register_uri_scheme_protocol("screendict", move |_ctx, request| {
-            handle_protocol(&protocol_state, request.uri().path())
+        .register_uri_scheme_protocol("screendict", |ctx, request| {
+            let state = ctx.app_handle().state::<Arc<AppState>>();
+            handle_protocol(&state, request.uri().path())
         })
         .invoke_handler(tauri::generate_handler![
             commands::selection_get_payload,
@@ -212,10 +375,30 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle();
+
+            // Keep the legacy C# mutex check after single-instance plugin setup so a
+            // second Tauri process wakes the first instead of exiting as legacy.
+            match acquire_legacy_instance_mutex() {
+                Ok(Some(guard)) => {
+                    app.manage(guard);
+                }
+                Ok(None) => {
+                    eprintln!("[ScreenDict] legacy ScreenDict instance is already running; exiting");
+                    handle.exit(0);
+                    return Ok(());
+                }
+                Err(err) => {
+                    eprintln!("[ScreenDict] failed to acquire single-instance mutex: {err}");
+                    handle.exit(1);
+                    return Ok(());
+                }
+            }
+
+            let state = Arc::new(AppState::init(custom_data_dir));
+            app.manage(state.clone());
             setup_tray(handle)?;
-            let st = handle.state::<Arc<AppState>>();
-            let settings = st.current_settings();
-            if let Err(err) = register_hotkeys(handle, &st, &settings) {
+            let settings = state.current_settings();
+            if let Err(err) = register_hotkeys(handle, &state, &settings) {
                 eprintln!("[ScreenDict] initial hotkey registration warning: {err}");
             }
             Ok(())

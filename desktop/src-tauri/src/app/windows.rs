@@ -3,10 +3,22 @@ use tauri::{
     WebviewWindowBuilder, WindowEvent,
 };
 
-use crate::app::state::{protocol_url, AppState};
+use crate::app::state::{protocol_url, AppState, CapturedFrameState};
 use crate::core::contracts::{CapturedFrame, SelectionPayload};
-use crate::platform::capture::{cursor_position, monitor_at_point};
+use crate::platform::capture::{cursor_position, monitor_at_point, MonitorInfo};
 use crate::platform::window::{apply_no_activate, clamp_to_work_area, show_no_activate};
+
+fn run_on_main_thread_sync<R: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .map_err(|e| format!("主线程调度失败: {e}"))?;
+    rx.recv().map_err(|e| format!("主线程任务失败: {e}"))
+}
 
 fn hide_on_close(win: &WebviewWindow) {
     let w = win.clone();
@@ -40,7 +52,7 @@ pub fn ensure_selection_window(app: &AppHandle) -> Result<WebviewWindow, String>
     Ok(win)
 }
 
-pub fn ensure_popup_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+fn ensure_popup_window_main(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("popup") {
         return Ok(win);
     }
@@ -59,12 +71,22 @@ pub fn ensure_popup_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     .inner_size(380.0, 180.0)
     .build()
     .map_err(|e| format!("创建查词浮窗失败: {e}"))?;
-    let _ = apply_no_activate(&win);
+    if let Err(err) = apply_no_activate(&win) {
+        eprintln!("[ScreenDict] failed to apply no-activate to popup window: {err}");
+    }
     hide_on_close(&win);
     Ok(win)
 }
 
-pub fn ensure_inplace_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+pub fn ensure_popup_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("popup") {
+        return Ok(win);
+    }
+    let handle = app.clone();
+    run_on_main_thread_sync(app, move || ensure_popup_window_main(&handle))?
+}
+
+fn ensure_inplace_window_main(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("inplace") {
         return Ok(win);
     }
@@ -83,8 +105,19 @@ pub fn ensure_inplace_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     .inner_size(480.0, 300.0)
     .build()
     .map_err(|e| format!("创建原位翻译窗口失败: {e}"))?;
+    if let Err(err) = apply_no_activate(&win) {
+        eprintln!("[ScreenDict] failed to apply no-activate to inplace window: {err}");
+    }
     hide_on_close(&win);
     Ok(win)
+}
+
+pub fn ensure_inplace_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("inplace") {
+        return Ok(win);
+    }
+    let handle = app.clone();
+    run_on_main_thread_sync(app, move || ensure_inplace_window_main(&handle))?
 }
 
 pub fn ensure_quick_window(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -107,6 +140,12 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     .build()
     .map_err(|e| format!("创建快捷查词窗口失败: {e}"))?;
     hide_on_close(&win);
+    let win_for_blur = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            let _ = win_for_blur.hide();
+        }
+    });
     Ok(win)
 }
 
@@ -150,9 +189,14 @@ pub fn ensure_settings_window(app: &AppHandle) -> Result<WebviewWindow, String> 
     Ok(win)
 }
 
-pub fn start_capture_flow(app: &AppHandle, state: &AppState) -> Result<(), String> {
+pub fn start_capture_flow(
+    app: &AppHandle,
+    state: &AppState,
+    force_sentence: bool,
+) -> Result<(), String> {
+    state.cancel_capture();
     // Hide any existing overlays so they do not appear inside the captured frame.
-    for label in ["selection", "popup", "inplace"] {
+    for label in ["selection", "popup", "inplace", "quick"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
@@ -170,7 +214,10 @@ pub fn start_capture_flow(app: &AppHandle, state: &AppState) -> Result<(), Strin
     *state
         .current_frame
         .write()
-        .unwrap_or_else(|p| p.into_inner()) = Some(frame);
+        .unwrap_or_else(|p| p.into_inner()) = Some(CapturedFrameState {
+        frame,
+        force_sentence,
+    });
     *state
         .selection_payload
         .write()
@@ -185,24 +232,55 @@ pub fn start_capture_flow(app: &AppHandle, state: &AppState) -> Result<(), Strin
     Ok(())
 }
 
+fn inplace_window_geometry(
+    origin_x: i32,
+    origin_y: i32,
+    crop_width: u32,
+    crop_height: u32,
+    dpi_scale: f64,
+    monitor: &MonitorInfo,
+) -> (i32, i32, i32, i32) {
+    let scale = dpi_scale.max(1.0);
+    let toolbar_px = (60.0 * scale).round() as i32;
+    let pad_x = (16.0 * scale).round() as i32;
+    let min_w = (440.0 * scale).round() as i32;
+    let min_h = (160.0 * scale).round() as i32;
+    let max_w = (monitor.work_width - 32).max(min_w);
+    let max_h = (monitor.work_height - 32).max(min_h);
+    let w = (crop_width as i32 + pad_x * 2).clamp(min_w, max_w);
+    let h = (crop_height as i32 + toolbar_px + pad_x).clamp(min_h, max_h);
+    let (x, y) = clamp_to_work_area(
+        origin_x - pad_x,
+        origin_y - toolbar_px,
+        w,
+        h,
+        monitor,
+    );
+    (x, y, w, h)
+}
+
 pub fn show_popup_at_anchor(app: &AppHandle, state: &AppState, anchor_x: i32, anchor_y: i32) {
     state.set_popup_anchor(anchor_x, anchor_y);
-    let Ok(win) = ensure_popup_window(app) else {
-        return;
-    };
-    let monitor = monitor_at_point(anchor_x, anchor_y);
-    let size = win
-        .outer_size()
-        .unwrap_or(PhysicalSize::new(380, 180));
-    let (x, y) = clamp_to_work_area(
-        anchor_x,
-        anchor_y,
-        size.width as i32,
-        size.height as i32,
-        &monitor,
-    );
-    let _ = win.set_position(PhysicalPosition::new(x, y));
-    let _ = show_no_activate(&win);
+    let app_handle = app.clone();
+    let result = run_on_main_thread_sync(app, move || {
+        let win = ensure_popup_window_main(&app_handle)?;
+        let monitor = monitor_at_point(anchor_x, anchor_y);
+        let size = win.outer_size().unwrap_or(PhysicalSize::new(380, 180));
+        let (x, y) = clamp_to_work_area(
+            anchor_x,
+            anchor_y,
+            size.width as i32,
+            size.height as i32,
+            &monitor,
+        );
+        win.set_position(PhysicalPosition::new(x, y))
+            .map_err(|e| format!("设置查词浮窗位置失败: {e}"))?;
+        show_no_activate(&win)?;
+        Ok::<(), String>(())
+    });
+    if let Err(err) = result {
+        eprintln!("[ScreenDict] show popup failed: {err}");
+    }
 }
 
 pub fn show_inplace_at_rect(
@@ -213,21 +291,28 @@ pub fn show_inplace_at_rect(
     crop_height: u32,
     dpi_scale: f64,
 ) {
-    let Ok(win) = ensure_inplace_window(app) else {
-        return;
-    };
-    let toolbar_px = (46.0 * dpi_scale.max(1.0)).round() as i32;
-    let min_w = (440.0 * dpi_scale.max(1.0)).round() as i32;
-    let min_h = (160.0 * dpi_scale.max(1.0)).round() as i32;
-    let monitor = monitor_at_point(origin_x, origin_y);
-    let max_w = (monitor.work_width - 32).max(min_w);
-    let max_h = (monitor.work_height - 32).max(min_h);
-    let w = (crop_width as i32 + 4).clamp(min_w, max_w);
-    let h = (crop_height as i32 + toolbar_px + 4).clamp(min_h, max_h);
-    let (x, y) = clamp_to_work_area(origin_x, (origin_y - toolbar_px).max(monitor.work_y), w, h, &monitor);
-    let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
-    let _ = win.set_position(PhysicalPosition::new(x, y));
-    let _ = show_no_activate(&win);
+    let app_handle = app.clone();
+    let result = run_on_main_thread_sync(app, move || {
+        let win = ensure_inplace_window_main(&app_handle)?;
+        let monitor = monitor_at_point(origin_x, origin_y);
+        let (x, y, w, h) = inplace_window_geometry(
+            origin_x,
+            origin_y,
+            crop_width,
+            crop_height,
+            dpi_scale,
+            &monitor,
+        );
+        win.set_size(PhysicalSize::new(w as u32, h as u32))
+            .map_err(|e| format!("设置原位翻译窗口大小失败: {e}"))?;
+        win.set_position(PhysicalPosition::new(x, y))
+            .map_err(|e| format!("设置原位翻译窗口位置失败: {e}"))?;
+        show_no_activate(&win)?;
+        Ok::<(), String>(())
+    });
+    if let Err(err) = result {
+        eprintln!("[ScreenDict] show inplace failed: {err}");
+    }
 }
 
 pub fn open_quick_window(app: &AppHandle, state: &AppState) {
@@ -268,12 +353,50 @@ pub fn open_review_window(app: &AppHandle) {
     let _ = win.emit("review:refresh", ());
 }
 
-pub fn open_settings_window(app: &AppHandle, tab: &str) {
+pub fn open_settings_window(app: &AppHandle, tab: &str, auto_check_update: bool) {
     let Ok(win) = ensure_settings_window(app) else {
         return;
     };
     let _ = win.show();
     let _ = win.unminimize();
     let _ = win.set_focus();
-    let _ = win.emit("settings:tab", serde_json::json!({ "tab": tab }));
+    let _ = win.emit(
+        "settings:tab",
+        serde_json::json!({ "tab": tab, "autoCheckUpdate": auto_check_update }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor() -> MonitorInfo {
+        MonitorInfo {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn inplace_geometry_uses_css_padding_and_toolbar_height() {
+        let m = monitor();
+        let (x, y, w, h) = inplace_window_geometry(200, 200, 300, 120, 1.0, &m);
+        assert_eq!((x, y), (184, 140));
+        assert_eq!((w, h), (440, 196));
+    }
+
+    #[test]
+    fn inplace_geometry_scales_with_dpi() {
+        let m = monitor();
+        let (x, y, w, h) = inplace_window_geometry(500, 500, 300, 120, 2.0, &m);
+        assert_eq!((x, y), (468, 380));
+        assert_eq!((w, h), (880, 320));
+    }
 }
