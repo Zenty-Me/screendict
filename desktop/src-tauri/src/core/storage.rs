@@ -410,6 +410,12 @@ fn parse_item(node: &Map<String, Value>) -> Result<VocabItem, String> {
     let context = read_optional_string(node, "ctx")?;
     let ease = read_optional_ease(node)?;
     let interval = read_optional_count(node, "interval")?;
+    if interval > review_schedule::MAX_INTERVAL_DAYS {
+        return Err(format!(
+            "vocab.json 'interval' must be between 0 and {}.",
+            review_schedule::MAX_INTERVAL_DAYS
+        ));
+    }
     let due = read_optional_date(node, "due", added_at)?;
     let has_been_graded = read_optional_bool(node, "hasBeenGraded", reps > 0 || lapses > 0)?;
 
@@ -929,6 +935,10 @@ impl JsonStore {
 
     pub fn restore_snapshot(&self, snapshot: &GradeSnapshot) -> Result<(), String> {
         self.ensure_writable()?;
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        if snapshot.usage.day != today {
+            return Err("无法撤销昨天的复习记录".to_string());
+        }
         let key = normalize_word_key(&snapshot.item.word);
         if key.is_empty() {
             return Err(format!("Word not found: {}", snapshot.item.word));
@@ -1234,6 +1244,7 @@ mod tests {
         let store = JsonStore::new(&path, 100, 100);
         let now = Utc::now();
         store.upsert(&VocabItem::new("word", now)).unwrap();
+        store.get_daily_used(now);
         let receipt = store.grade_and_save("word", 1, now, true).unwrap();
         assert_eq!(receipt.before.usage.new_used, 0);
         assert_eq!(receipt.after.lapses, 1);
@@ -1345,13 +1356,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("vocab.json");
         let store = JsonStore::new(&path, 100, 100);
-        let first_time = utc(2026, 3, 1);
+        let now = Utc::now();
         store
-            .upsert_and_save(&VocabItem::new("cat", first_time))
+            .upsert_and_save(&VocabItem::new("cat", now))
             .unwrap();
-        let receipt = store.grade_and_save("cat", 3, first_time, true).unwrap();
+        store.get_daily_used(now);
+        let receipt = store.grade_and_save("cat", 3, now, true).unwrap();
         assert!(store.delete_and_save("cat").unwrap());
-        let readded_time = first_time + Duration::hours(1);
+        let readded_time = now + Duration::hours(1);
         store
             .upsert_and_save(&VocabItem::new("cat", readded_time))
             .unwrap();
@@ -1362,7 +1374,50 @@ mod tests {
         assert_eq!(item.added_at, readded_time);
         assert_eq!(item.reps, 0);
         assert_eq!(item.lapses, 0);
-        assert_eq!(store.get_daily_used(first_time), (1, 0));
+        assert_eq!(store.get_daily_used(now), (1, 0));
+    }
+
+    #[test]
+    fn restore_snapshot_rejects_cross_day_undo_without_touching_state_or_disk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vocab.json");
+        let store = JsonStore::new(&path, 100, 100);
+        let now = Utc::now();
+        store
+            .upsert_and_save(&VocabItem::new("cat", now))
+            .unwrap();
+        store.get_daily_used(now);
+        let receipt = store.grade_and_save("cat", 3, now, true).unwrap();
+        let disk_before = fs::read(&path).unwrap();
+        let yesterday = Local::now()
+            .date_naive()
+            .pred_opt()
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut snapshot = receipt.before.clone();
+        snapshot.usage.day = yesterday;
+
+        let err = store.restore_snapshot(&snapshot).unwrap_err();
+        assert_eq!(err, "无法撤销昨天的复习记录");
+        assert_eq!(store.get("cat").unwrap().reps, 1);
+        assert_eq!(store.get_daily_used(now), (1, 0));
+        assert_eq!(fs::read(&path).unwrap(), disk_before);
+    }
+
+    #[test]
+    fn store_rejects_unschedulable_interval_without_panicking() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vocab.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"words":[{"w":"test","reps":2,"interval":40000000,"due":"2025-01-01"}]}"#,
+        )
+        .unwrap();
+        let store = JsonStore::new(&path, 100, 100);
+        let err = store.load().unwrap_err();
+        assert!(err.contains("interval"), "{err}");
+        assert!(store.is_read_only());
     }
 
     #[test]
@@ -1378,6 +1433,7 @@ mod tests {
             .upsert_and_save(&VocabItem::new("new-two", now))
             .unwrap();
 
+        let today = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
         for word in ["review-one", "review-two"] {
             let item = VocabItem::new(word, now);
             store.upsert(&item).unwrap();
@@ -1389,7 +1445,7 @@ mod tests {
                 .restore_snapshot(&GradeSnapshot {
                     item: graded,
                     usage: DailyUsage {
-                        day: String::new(),
+                        day: today.clone(),
                         new_used: 0,
                         review_used: 0,
                     },
