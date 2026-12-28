@@ -21,10 +21,6 @@ const TEXT_KEYS: [&str; 8] = ["i", "l", "s", "tran", "text", "value", "tr", "exp
 const LEAF_KEYS: [&str; 7] = ["word", "return-phrase", "text", "value", "i", "tran", "s"];
 
 /// Tolerant JSON accessors mirroring `YoudaoJson` in `src/Net/YoudaoUtil.cs`.
-pub(crate) fn dict(node: Option<&Value>) -> Option<&Map<String, Value>> {
-    node?.as_object()
-}
-
 pub(crate) fn get<'a>(node: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     node?.as_object()?.get(key)
 }
