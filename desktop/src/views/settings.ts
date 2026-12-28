@@ -43,6 +43,13 @@ const TAB_TITLES: Record<Tab, string> = {
   translation: "翻译源",
 };
 
+const OPENAI_TIMEOUT_MIN = 4000;
+const OPENAI_TIMEOUT_MAX = 60000;
+
+function clampTimeout(value: number): number {
+  return Math.min(OPENAI_TIMEOUT_MAX, Math.max(OPENAI_TIMEOUT_MIN, value));
+}
+
 export function mountSettings(root: HTMLElement): void {
   root.replaceChildren();
   const el = h("div", "settings-root");
@@ -429,10 +436,10 @@ export function mountSettings(root: HTMLElement): void {
         ),
         settingRow(
           "请求超时",
-          "单位毫秒，范围 4000–120000",
-          numberInput(s.openAiTimeoutMs, 4000, 500, (v) => {
-            s.openAiTimeoutMs = Math.min(120000, v);
-          }, 120000),
+          "单位毫秒，范围 4000–60000",
+          numberInput(s.openAiTimeoutMs, OPENAI_TIMEOUT_MIN, 500, (v) => {
+            s.openAiTimeoutMs = Math.min(OPENAI_TIMEOUT_MAX, v);
+          }, OPENAI_TIMEOUT_MAX),
         ),
       );
 
@@ -508,6 +515,16 @@ export function mountSettings(root: HTMLElement): void {
     if (activeTab === "general") renderGeneral(draft);
     else if (activeTab === "hotkeys") renderHotkeys(draft);
     else renderTranslation(draft);
+
+    if (saving) {
+      body
+        .querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>(
+          "input, select, textarea, .hotkey-btn",
+        )
+        .forEach((control) => {
+          control.disabled = true;
+        });
+    }
   }
 
   async function init(): Promise<void> {
@@ -516,7 +533,7 @@ export function mountSettings(root: HTMLElement): void {
     renderBody();
     try {
       const [settings, appInfo] = await Promise.all([settingsGet(), settingsGetInfo()]);
-      draft = settings;
+      draft = { ...settings, openAiTimeoutMs: clampTimeout(settings.openAiTimeoutMs) };
       info = appInfo;
       loading = false;
     } catch (err) {
@@ -542,17 +559,18 @@ export function mountSettings(root: HTMLElement): void {
     }
     if (
       draft.translationProvider === "openai" &&
-      (draft.openAiTimeoutMs < 4000 || draft.openAiTimeoutMs > 120000)
+      (draft.openAiTimeoutMs < OPENAI_TIMEOUT_MIN || draft.openAiTimeoutMs > OPENAI_TIMEOUT_MAX)
     ) {
       setTab("translation");
-      toast("OpenAI 请求超时需在 4000–120000 毫秒之间", "error");
+      toast("OpenAI 请求超时需在 4000–60000 毫秒之间", "error");
       return;
     }
     saving = true;
-    updateSaveButton();
+    captureTarget = null;
+    renderBody();
     try {
       const saved = await settingsSave({ ...draft });
-      Object.assign(draft, saved);
+      Object.assign(draft, { ...saved, openAiTimeoutMs: clampTimeout(saved.openAiTimeoutMs) });
       toast("设置已保存", "success");
     } catch (err) {
       toast(`保存失败：${errorDetail(err)}`, "error");
@@ -602,7 +620,7 @@ export function mountSettings(root: HTMLElement): void {
   }
 
   window.addEventListener("keydown", (e) => {
-    if (!captureTarget || !draft) return;
+    if (!captureTarget || !draft || saving) return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -658,6 +676,15 @@ export function mountSettings(root: HTMLElement): void {
     hotkeyError = null;
     renderBody();
   });
+
+  const query = new URLSearchParams(window.location.search);
+  const initialTab = query.get("tab");
+  if (initialTab === "general" || initialTab === "hotkeys" || initialTab === "translation") {
+    setTab(initialTab);
+  }
+  if (query.get("autoCheckUpdate") === "1") {
+    pendingAutoCheckUpdate = true;
+  }
 
   renderBody();
   void init();

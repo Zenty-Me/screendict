@@ -114,6 +114,8 @@ export function mountInPlace(root: HTMLElement): void {
   let zoom = 1;
   let entries: BlockEntry[] = [];
   let fitRaf = 0;
+  let latestRequestId = 0;
+  let currentCropId: string | null = null;
 
   function hide(): void {
     void windowHide("inplace").catch((err) => toast(`关闭失败：${errorDetail(err)}`, "error"));
@@ -214,9 +216,14 @@ export function mountInPlace(root: HTMLElement): void {
   }
 
   function applyPayload(next: InPlacePayload): void {
-    const prevCropId = payload?.cropId;
-    if (next.cropId !== prevCropId) {
+    const isNewCrop = next.cropId !== "" && next.cropId !== currentCropId;
+    if (next.cropId !== currentCropId) {
       showOriginal = false;
+    }
+    if (isNewCrop) {
+      zoom = 1;
+      stage.scrollTo(0, 0);
+      currentCropId = next.cropId;
     }
     payload = next;
     if (next.loading) {
@@ -229,12 +236,20 @@ export function mountInPlace(root: HTMLElement): void {
     } else {
       hideError();
     }
-    if (next.cropUrl && (next.cropId !== prevCropId || img.getAttribute("src") !== next.cropUrl)) {
+    if (next.cropUrl && (isNewCrop || img.getAttribute("src") !== next.cropUrl)) {
       img.src = next.cropUrl;
     }
     applyZoom();
     renderBlocks();
     updateModeButtons();
+  }
+
+  function acceptPayload(next: InPlacePayload): void {
+    if (next.requestId > 0) {
+      if (next.requestId < latestRequestId) return;
+      latestRequestId = next.requestId;
+    }
+    applyPayload(next);
   }
 
   function toggleMode(): void {
@@ -317,7 +332,7 @@ export function mountInPlace(root: HTMLElement): void {
     try {
       await onInPlaceUpdated((p) => {
         receivedEvent = true;
-        applyPayload(p);
+        acceptPayload(p);
       });
     } catch (err) {
       showError(`监听翻译更新失败：${errorDetail(err)}`);
@@ -326,7 +341,7 @@ export function mountInPlace(root: HTMLElement): void {
     try {
       const p = await inplaceGetPayload();
       if (receivedEvent) return;
-      if (p) applyPayload(p);
+      if (p) acceptPayload(p);
       else showError("未获取到截图翻译数据");
     } catch (err) {
       if (!receivedEvent) showError(`获取截图翻译数据失败：${errorDetail(err)}`);

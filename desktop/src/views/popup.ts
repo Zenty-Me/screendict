@@ -51,6 +51,7 @@ export function mountPopup(root: HTMLElement): void {
   let retryToken = 0;
   let popupEventVersion = 0;
   let receivedEvent = false;
+  let latestRequestId = 0;
 
   const card = new LookupCard({
     retry: () => {
@@ -76,6 +77,15 @@ export function mountPopup(root: HTMLElement): void {
     updateSource(p);
     card.update(p);
     scheduleResize();
+  }
+
+  function acceptPayload(p: LookupPayload): boolean {
+    if (p.requestId > 0) {
+      if (p.requestId < latestRequestId) return false;
+      latestRequestId = p.requestId;
+    }
+    applyPayload(p);
+    return true;
   }
 
   function copyContent(): void {
@@ -108,6 +118,7 @@ export function mountPopup(root: HTMLElement): void {
         text: query,
         forceSentence: base.intent === "sentence",
         targetWindow: "popup",
+        expectedRequestId: latestRequestId > 0 ? latestRequestId : undefined,
       });
     } catch (err) {
       if (token !== retryToken || popupEventVersion !== eventVersion) return;
@@ -168,9 +179,9 @@ export function mountPopup(root: HTMLElement): void {
   void (async () => {
     try {
       await onPopupUpdated((p) => {
+        if (!acceptPayload(p)) return;
         receivedEvent = true;
         popupEventVersion++;
-        applyPayload(p);
       });
     } catch (err) {
       toast(`监听查询更新失败：${errorDetail(err)}`, "error");
@@ -179,7 +190,7 @@ export function mountPopup(root: HTMLElement): void {
     try {
       const p = await popupGetPayload();
       if (receivedEvent) return;
-      if (p) applyPayload(p);
+      if (p) acceptPayload(p);
       else {
         updateSource(null);
         card.update({

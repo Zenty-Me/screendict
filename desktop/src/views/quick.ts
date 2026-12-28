@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   lookupCancel,
   lookupText,
+  onQuickHidden,
   onQuickOpened,
   quickSavePosition,
   windowHide,
@@ -231,20 +232,12 @@ export function mountQuick(root: HTMLElement): void {
     }, 350);
   }
 
-  function clearInput(): void {
+  function closeQuick(): void {
+    resetResult();
     input.value = "";
     updateClearVisibility();
-    resetResult();
-    input.focus();
-  }
-
-  function handleEscape(): void {
-    if (input.value.length > 0) {
-      clearInput();
-    } else {
-      resetResult();
-      hide();
-    }
+    composing = false;
+    hide();
   }
 
   input.addEventListener("compositionstart", () => {
@@ -273,19 +266,18 @@ export function mountQuick(root: HTMLElement): void {
       void runLookup(text, e.shiftKey);
     } else if (e.key === "Escape") {
       e.preventDefault();
-      handleEscape();
+      closeQuick();
     }
   });
 
   clearBtn.addEventListener("click", () => {
-    resetResult();
-    hide();
+    closeQuick();
   });
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && document.activeElement !== input) {
       e.preventDefault();
-      handleEscape();
+      closeQuick();
     }
   });
 
@@ -299,6 +291,13 @@ export function mountQuick(root: HTMLElement): void {
     input.select();
   }).catch((err) => {
     toast(`监听快捷查词失败：${errorDetail(err)}`, "error");
+  });
+
+  void onQuickHidden(() => {
+    resetResult();
+    composing = false;
+  }).catch((err) => {
+    toast(`监听快捷查词隐藏失败：${errorDetail(err)}`, "error");
   });
 
   if (isTauri()) {

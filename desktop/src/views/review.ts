@@ -36,11 +36,17 @@ const ICON_REFRESH =
 
 type Tab = "review" | "vocab";
 
+interface RepracticeEntry {
+  addedAt: string;
+  item: VocabItem;
+  day: string;
+}
+
 interface UndoEntry {
   snapshot: GradeSnapshot;
   previousItems: VocabItem[];
   key: string;
-  wasGraded: boolean;
+  previousRepractice: RepracticeEntry | null;
 }
 
 function normalizeWordKey(raw: string): string {
@@ -139,7 +145,8 @@ export function mountReview(root: HTMLElement): void {
   let sessionSeq = 0;
   let busy = false;
   const undoStack: UndoEntry[] = [];
-  const gradedThisSession = new Set<string>();
+  const repractice = new Map<string, RepracticeEntry>();
+  let sessionDay = "";
 
   let vocabItems: VocabItem[] = [];
   let vocabLoading = false;
@@ -147,6 +154,18 @@ export function mountReview(root: HTMLElement): void {
   let vocabSeq = 0;
   let vocabSearchTimer: number | null = null;
   const deletingWords = new Set<string>();
+
+  function syncDay(day: string): void {
+    if (day === sessionDay) return;
+    sessionDay = day;
+    repractice.clear();
+    undoStack.length = 0;
+  }
+
+  function isActiveRepracticeCard(key: string, addedAt: string): boolean {
+    const entry = repractice.get(key);
+    return !!entry && entry.addedAt === addedAt && entry.day === sessionDay;
+  }
 
   function playAudio(word: string): void {
     const us = session?.usAudio ?? true;
@@ -333,6 +352,7 @@ export function mountReview(root: HTMLElement): void {
   }
 
   function applySession(next: ReviewSessionPayload, forceReset = false): void {
+    syncDay(next.usage.day);
     const nextWord = next.dueItems[0]?.word ?? "";
     if (forceReset || nextWord !== currentWord) {
       currentWord = nextWord;
@@ -376,6 +396,56 @@ export function mountReview(root: HTMLElement): void {
     }
   }
 
+  function applyRefreshedSession(next: ReviewSessionPayload, vocab: VocabItem[]): void {
+    syncDay(next.usage.day);
+    const vocabByKey = new Map<string, VocabItem>();
+    for (const item of vocab) {
+      vocabByKey.set(normalizeWordKey(item.word), item);
+    }
+    for (const [key, entry] of repractice) {
+      const fresh = vocabByKey.get(key);
+      if (!fresh || fresh.addedAt !== entry.addedAt) {
+        repractice.delete(key);
+        continue;
+      }
+      repractice.set(key, {
+        addedAt: entry.addedAt,
+        item: fresh,
+        day: sessionDay,
+      });
+    }
+    const queued = new Set(
+      next.dueItems.map((item) => `${normalizeWordKey(item.word)}\u0000${item.addedAt}`),
+    );
+    const extras: VocabItem[] = [];
+    for (const [key, entry] of repractice) {
+      if (!queued.has(`${key}\u0000${entry.addedAt}`)) {
+        extras.push(entry.item);
+      }
+    }
+    applySession({ ...next, dueItems: [...next.dueItems, ...extras] });
+  }
+
+  async function refreshSession(): Promise<void> {
+    undoStack.length = 0;
+    const seq = ++sessionSeq;
+    try {
+      const [next, vocab] = await Promise.all([reviewGetSession(), vocabList()]);
+      if (seq !== sessionSeq) return;
+      applyRefreshedSession(next, vocab);
+    } catch (err) {
+      if (seq !== sessionSeq) return;
+      const msg = errorDetail(err);
+      if (session) {
+        toast(`刷新复习计划失败：${msg}`, "error");
+      } else {
+        loadingSession = false;
+        sessionError = msg;
+        renderReview();
+      }
+    }
+  }
+
   function reveal(): void {
     if (!session || revealed || busy) return;
     const item = session.dueItems[0];
@@ -390,31 +460,48 @@ export function mountReview(root: HTMLElement): void {
     const item = session.dueItems[0];
     if (!item) return;
     const key = normalizeWordKey(item.word);
-    const wasGraded = gradedThisSession.has(key);
+    const activeRepractice = isActiveRepracticeCard(key, item.addedAt);
+    const previousRepractice = repractice.get(key) ?? null;
     busy = true;
     renderReview();
     try {
-      const receipt = await reviewGrade(item.word, q, !wasGraded);
+      const receipt = await reviewGrade(item.word, q, !activeRepractice);
+      const dayRolled = receipt.usage.day !== sessionDay;
+      if (dayRolled) syncDay(receipt.usage.day);
       undoStack.push({
         snapshot: receipt.before,
         previousItems: session.dueItems,
         key,
-        wasGraded,
+        previousRepractice:
+          dayRolled || !previousRepractice ? null : { ...previousRepractice },
       });
-      gradedThisSession.add(key);
+      if (q === 1) {
+        repractice.set(key, {
+          addedAt: item.addedAt,
+          item: receipt.after,
+          day: sessionDay,
+        });
+      } else {
+        repractice.delete(key);
+      }
       const remaining = session.dueItems.slice(1);
       if (q === 1) {
         remaining.splice(Math.min(2, remaining.length), 0, receipt.after);
       }
-      applySession(
-        {
-          ...session,
-          dueItems: remaining,
-          totalDue: wasGraded ? session.totalDue : Math.max(0, session.totalDue - 1),
-          usage: receipt.usage,
-        },
-        true,
-      );
+      let nextSession: ReviewSessionPayload = {
+        ...session,
+        dueItems: remaining,
+        totalDue: activeRepractice ? session.totalDue : Math.max(0, session.totalDue - 1),
+        usage: receipt.usage,
+      };
+      if (remaining.length === 0) {
+        try {
+          nextSession = await reviewGetSession();
+        } catch (err) {
+          toast(`刷新复习计划失败：${errorDetail(err)}`, "error");
+        }
+      }
+      applySession(nextSession, true);
     } catch (err) {
       toast(`评分失败：${errorDetail(err)}`, "error");
     } finally {
@@ -431,7 +518,11 @@ export function mountReview(root: HTMLElement): void {
     try {
       const next = await reviewUndo(entry.snapshot);
       undoStack.pop();
-      if (!entry.wasGraded) gradedThisSession.delete(entry.key);
+      if (entry.previousRepractice) {
+        repractice.set(entry.key, entry.previousRepractice);
+      } else {
+        repractice.delete(entry.key);
+      }
       applySession({ ...next, dueItems: entry.previousItems }, true);
     } catch (err) {
       toast(`撤销失败：${errorDetail(err)}`, "error");
@@ -449,10 +540,10 @@ export function mountReview(root: HTMLElement): void {
       if (ok) {
         toast(`已删除「${word}」`, "success");
         undoStack.length = 0;
-        gradedThisSession.delete(normalizeWordKey(word));
+        repractice.delete(normalizeWordKey(word));
         renderReview();
         void loadVocab(searchInput.value, false);
-        void loadSession(false);
+        void refreshSession();
       } else {
         toast("删除失败，请稍后重试", "error");
       }
@@ -620,7 +711,7 @@ export function mountReview(root: HTMLElement): void {
   void onReviewRefresh(() => {
     undoStack.length = 0;
     renderReview();
-    void loadSession(false);
+    void refreshSession();
     if (activeTab === "vocab") {
       void loadVocab(searchInput.value, false);
     }

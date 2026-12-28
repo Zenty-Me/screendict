@@ -144,7 +144,9 @@ export function mountSelection(root: HTMLElement): void {
   }
 
   function cancel(): void {
-    void selectionCancel().catch((err) => showError(`取消失败：${errorDetail(err)}`));
+    void selectionCancel(payload?.frameId).catch((err) =>
+      showError(`取消失败：${errorDetail(err)}`),
+    );
   }
 
   img.addEventListener("load", () => {

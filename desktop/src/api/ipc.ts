@@ -24,6 +24,7 @@ export interface LookupTextArgs {
   forceSentence: boolean;
   targetWindow: string;
   useCache?: boolean;
+  expectedRequestId?: number;
 }
 
 export function selectionGetPayload(): Promise<SelectionPayload | null> {
@@ -34,8 +35,8 @@ export function selectionSubmit(frameId: string, rect: Rect): Promise<void> {
   return invoke<void>("selection_submit", { frameId, rect });
 }
 
-export function selectionCancel(): Promise<void> {
-  return invoke<void>("selection_cancel");
+export function selectionCancel(frameId?: string): Promise<void> {
+  return invoke<void>("selection_cancel", { frameId });
 }
 
 export function popupGetPayload(): Promise<LookupPayload | null> {
@@ -169,6 +170,10 @@ export function onInPlaceUpdated(handler: (payload: InPlacePayload) => void): Pr
 
 export function onQuickOpened(handler: (payload: QuickOpenedEvent) => void): Promise<UnlistenFn> {
   return subscribe("quick:opened", handler);
+}
+
+export function onQuickHidden(handler: () => void): Promise<UnlistenFn> {
+  return subscribe<null>("quick:hidden", () => handler());
 }
 
 export function onReviewRefresh(handler: () => void): Promise<UnlistenFn> {
