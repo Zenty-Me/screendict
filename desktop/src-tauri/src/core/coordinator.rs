@@ -104,7 +104,7 @@ struct Flight {
 struct State {
     entries: HashMap<String, CacheEntry>,
     tick: u64,
-    active: Option<Arc<Flight>>,
+    active: HashMap<String, Arc<Flight>>,
     cancel_all_token: CancellationToken,
 }
 
@@ -487,14 +487,14 @@ fn commit_locked(inner: &Inner, flight: &Arc<Flight>, value: &Value) -> bool {
     }
     let active_matches = state
         .active
-        .as_ref()
+        .get(&flight.key)
         .is_some_and(|active| Arc::ptr_eq(active, flight));
     if !active_matches {
         return false;
     }
     add_to_cache_locked(inner, &mut state, &flight.key, cache_value);
     flight.completed.store(true, Ordering::SeqCst);
-    state.active = None;
+    state.active.remove(&flight.key);
     remember_stale(inner, flight, value);
     true
 }
@@ -581,10 +581,12 @@ async fn run_flight(inner: Arc<Inner>, flight: Arc<Flight>, request: Request) {
     {
         let mut state = lock_state(&inner);
         flight.completed.store(true, Ordering::SeqCst);
-        if let Some(active) = &state.active {
-            if Arc::ptr_eq(active, &flight) {
-                state.active = None;
-            }
+        if state
+            .active
+            .get(&flight.key)
+            .is_some_and(|active| Arc::ptr_eq(active, &flight))
+        {
+            state.active.remove(&flight.key);
         }
     }
     let _ = flight.tx.send(Some(outcome));
@@ -664,7 +666,7 @@ impl LookupCoordinator {
                 state: Mutex::new(State {
                     entries: HashMap::new(),
                     tick: 0,
-                    active: None,
+                    active: HashMap::new(),
                     cancel_all_token: CancellationToken::new(),
                 }),
             }),
@@ -688,18 +690,18 @@ impl LookupCoordinator {
     }
 
     pub fn cancel_all(&self) {
-        let (current, previous) = {
+        let (flights, previous) = {
             let mut state = lock_state(&self.inner);
             let previous = std::mem::replace(&mut state.cancel_all_token, CancellationToken::new());
-            let current = state.active.clone();
-            if let Some(flight) = &current {
+            let flights: Vec<Arc<Flight>> = state.active.values().cloned().collect();
+            for flight in &flights {
                 if !flight.completed.load(Ordering::SeqCst) {
                     flight.cancel_requested.store(true, Ordering::SeqCst);
                 }
             }
-            (current, previous)
+            (flights, previous)
         };
-        if let Some(flight) = current {
+        for flight in flights {
             if !flight.completed.load(Ordering::SeqCst) {
                 flight.token.cancel();
             }
@@ -876,17 +878,20 @@ impl LookupCoordinator {
                 return SharedOutcome::Completed(cached);
             }
 
-            let same = state.active.clone().filter(|active| {
-                active.kind == kind
-                    && active.key == key
-                    && !active.completed.load(Ordering::SeqCst)
-                    && !active.cancel_requested.load(Ordering::SeqCst)
-            });
+            let same = state
+                .active
+                .get(key)
+                .filter(|active| {
+                    active.kind == kind
+                        && !active.completed.load(Ordering::SeqCst)
+                        && !active.cancel_requested.load(Ordering::SeqCst)
+                })
+                .cloned();
             let flight = if let Some(same) = same {
                 same.subscribers.fetch_add(1, Ordering::SeqCst);
                 same
             } else {
-                if let Some(active) = state.active.take() {
+                if let Some(active) = state.active.remove(key) {
                     if !active.completed.load(Ordering::SeqCst) {
                         active.cancel_requested.store(true, Ordering::SeqCst);
                         active.token.cancel();
@@ -903,7 +908,7 @@ impl LookupCoordinator {
                     completed: AtomicBool::new(false),
                     cancel_requested: AtomicBool::new(false),
                 });
-                state.active = Some(flight.clone());
+                state.active.insert(key.to_string(), flight.clone());
                 let inner = self.inner.clone();
                 let task_flight = flight.clone();
                 tokio::spawn(async move {
@@ -1203,6 +1208,63 @@ mod tests {
         assert_eq!(provider.calls(), 1);
         assert_eq!(first.value.unwrap().word, "slow");
         assert_eq!(second.value.unwrap().word, "slow");
+    }
+
+    #[tokio::test]
+    async fn different_keys_run_concurrently_without_cancelling_each_other() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let provider = ScriptedWordProvider::delayed(release.clone(), started.clone());
+        let sentence = ScriptedSentenceProvider::new("", 4000, |_| {
+            LookupResult::ok(Vec::new(), "net", 0.0, 0.0)
+        });
+        let coordinator = LookupCoordinator::new(provider.clone(), sentence);
+        let c1 = coordinator.clone();
+        let first = tokio::spawn(async move {
+            c1.lookup_word("alpha", CancellationToken::new(), true).await
+        });
+        started.notified().await;
+        let c2 = coordinator.clone();
+        let second = tokio::spawn(async move {
+            c2.lookup_word("beta", CancellationToken::new(), true).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!first.is_finished(), "different-key lookup must not cancel first");
+        assert_eq!(provider.calls(), 2);
+        release.notify_waiters();
+        let first = first.await.unwrap();
+        let second = second.await.unwrap();
+        assert_eq!(first.error, ErrorCode::None);
+        assert_eq!(second.error, ErrorCode::None);
+        assert_eq!(provider.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_shared_waiter_keeps_flight_for_other_waiter() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let provider = ScriptedWordProvider::delayed(release.clone(), started.clone());
+        let sentence = ScriptedSentenceProvider::new("", 4000, |_| {
+            LookupResult::ok(Vec::new(), "net", 0.0, 0.0)
+        });
+        let coordinator = LookupCoordinator::new(provider.clone(), sentence);
+        let cmd1 = CancellationToken::new();
+        let first_cmd = cmd1.clone();
+        let c1 = coordinator.clone();
+        let first = tokio::spawn(async move { c1.lookup_word("shared", first_cmd, true).await });
+        started.notified().await;
+        let cmd2 = CancellationToken::new();
+        let c2 = coordinator.clone();
+        let second = tokio::spawn(async move { c2.lookup_word("shared", cmd2, true).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cmd1.cancel();
+        let first = first.await.unwrap();
+        assert_eq!(first.source, "cancelled");
+        release.notify_waiters();
+        let second = second.await.unwrap();
+        assert_eq!(second.error, ErrorCode::None);
+        assert_eq!(second.value.unwrap().word, "slow");
+        assert_eq!(provider.calls(), 1);
     }
 
     #[tokio::test]
@@ -1553,26 +1615,45 @@ mod tests {
         let cancelled = make_flight(&key, FlightKind::Word, true);
         {
             let mut state = lock_state(&coordinator.inner);
-            state.active = Some(cancelled.clone());
+            state.active.insert(key.clone(), cancelled.clone());
         }
         assert!(!commit_locked(&coordinator.inner, &cancelled, &value));
         assert!(!coordinator.is_cached("cat", false));
         assert!(!cache_path.exists());
 
         let superseded = make_flight(&key, FlightKind::Word, false);
-        let newer = make_flight("W:other", FlightKind::Word, false);
+        let newer = make_flight(&key, FlightKind::Word, false);
         {
             let mut state = lock_state(&coordinator.inner);
-            state.active = Some(newer);
+            state.active.insert(key.clone(), newer);
         }
         assert!(!commit_locked(&coordinator.inner, &superseded, &value));
         assert!(!coordinator.is_cached("cat", false));
         assert!(!cache_path.exists());
 
+        let unrelated = make_flight("W:other", FlightKind::Word, false);
+        {
+            let mut state = lock_state(&coordinator.inner);
+            state.active.insert(unrelated.key.clone(), unrelated);
+        }
+        let unblocked = make_flight("W:dog", FlightKind::Word, false);
+        {
+            let mut state = lock_state(&coordinator.inner);
+            state.active.insert(unblocked.key.clone(), unblocked.clone());
+        }
+        assert!(!commit_locked(&coordinator.inner, &superseded, &value));
+        assert!(!coordinator.is_cached("cat", false));
+        assert!(commit_locked(
+            &coordinator.inner,
+            &unblocked,
+            &Value::Word(word_entry("dog"))
+        ));
+        assert!(coordinator.is_cached("dog", false));
+
         let live = make_flight(&key, FlightKind::Word, false);
         {
             let mut state = lock_state(&coordinator.inner);
-            state.active = Some(live.clone());
+            state.active.insert(key.clone(), live.clone());
         }
         assert!(commit_locked(&coordinator.inner, &live, &value));
         assert!(coordinator.is_cached("cat", false));

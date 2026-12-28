@@ -33,6 +33,7 @@ pub struct CropState {
 #[derive(Clone)]
 pub struct CapturedFrameState {
     pub frame: CapturedFrame,
+    pub generation: u64,
     pub force_sentence: bool,
 }
 
@@ -304,6 +305,18 @@ impl AppState {
             == id
     }
 
+    pub fn take_capture_token_if_current(&self, id: u64) -> Option<CancellationToken> {
+        let channels = self
+            .request_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if channels.capture.current_id == id {
+            Some(channels.capture.token.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn is_latest_quick(&self, id: u64) -> bool {
         self.request_channels
             .lock()
@@ -341,6 +354,16 @@ impl AppState {
     }
 }
 
+pub(crate) fn selection_cancel_matches(
+    frame_id: Option<&str>,
+    active_frame_id: Option<&str>,
+) -> bool {
+    match frame_id {
+        None => true,
+        Some(id) => active_frame_id == Some(id),
+    }
+}
+
 pub fn parse_data_dir_arg() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -370,5 +393,34 @@ pub fn protocol_url(path: &str) -> String {
     #[cfg(not(windows))]
     {
         format!("screendict://localhost/{clean}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_generation_guards_newer_capture_and_cancel() {
+        let mut channels = RequestChannels::new();
+        let (gen_a, token_a) = channels.begin(true);
+        assert!(!token_a.is_cancelled());
+        assert_eq!(channels.capture.current_id, gen_a);
+
+        // A -> B: starting a newer capture invalidates A's generation and token.
+        let (gen_b, token_b) = channels.begin(true);
+        assert_ne!(gen_a, gen_b);
+        assert!(token_a.is_cancelled());
+        assert!(!token_b.is_cancelled());
+        assert_eq!(channels.capture.current_id, gen_b);
+        assert!(!selection_cancel_matches(Some("frame-a"), Some("frame-b")));
+        assert!(selection_cancel_matches(Some("frame-b"), Some("frame-b")));
+        assert!(selection_cancel_matches(None, Some("frame-b")));
+
+        // A -> Esc: cancelling the active frame bumps generation and cancels its token.
+        channels.cancel(RequestScope::Capture);
+        assert_ne!(channels.capture.current_id, gen_b);
+        assert!(token_b.is_cancelled());
+        assert!(selection_cancel_matches(Some("frame-b"), Some("frame-b")));
     }
 }

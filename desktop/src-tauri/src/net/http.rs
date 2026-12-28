@@ -50,14 +50,18 @@ fn build_client(no_proxy: bool, connect_timeout_ms: u64) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let previous_https = attempt
+            let previous_schemes: Vec<&str> = attempt
                 .previous()
-                .last()
-                .is_some_and(|url| url.scheme() == "https");
-            if previous_https && attempt.url().scheme() == "http" {
-                attempt.stop()
-            } else {
-                attempt.follow()
+                .iter()
+                .map(|url| url.scheme())
+                .collect();
+            match validate_redirect_hop(
+                &previous_schemes,
+                attempt.url(),
+                attempt.previous().len(),
+            ) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(reason),
             }
         }));
     if no_proxy {
@@ -250,17 +254,40 @@ fn elapsed_ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
 
-/// True for the loopback hosts that local model servers bind to.
-pub fn is_loopback_url(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-    match parsed.host() {
+fn is_loopback_host(host: Option<Host<&str>>) -> bool {
+    match host {
         Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
         None => false,
     }
+}
+
+/// True for the loopback hosts that local model servers bind to.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    is_loopback_host(parsed.host())
+}
+
+pub fn validate_redirect_hop(
+    prev_schemes: &[&str],
+    next: &Url,
+    hop_count: usize,
+) -> Result<(), &'static str> {
+    if hop_count >= 10 {
+        return Err("too many redirects");
+    }
+    if next.scheme() == "http" && !is_loopback_host(next.host()) {
+        return Err("redirect to non-loopback http blocked");
+    }
+    if prev_schemes.last().is_some_and(|scheme| *scheme == "https")
+        && next.scheme() == "http"
+    {
+        return Err("HTTPS to HTTP redirect blocked");
+    }
+    Ok(())
 }
 
 pub fn classify_status(status: u16) -> ErrorCode {
@@ -326,6 +353,22 @@ mod tests {
         assert!(!is_loopback_url("https://api.openai.com/v1/chat/completions"));
         assert!(!is_loopback_url("https://localhost.example.com/"));
         assert!(!is_loopback_url("not a url"));
+    }
+
+    #[test]
+    fn redirect_hop_policy_blocks_remote_http_downgrades_and_excess_hops() {
+        let loopback_http = Url::parse("http://127.0.0.1:8080/next").unwrap();
+        let remote_http = Url::parse("http://example.com/next").unwrap();
+        let remote_https = Url::parse("https://api.example.com/next").unwrap();
+
+        assert!(validate_redirect_hop(&["http"], &loopback_http, 1).is_ok());
+        assert!(validate_redirect_hop(&["http"], &remote_http, 1).is_err());
+        assert!(validate_redirect_hop(&["https"], &remote_https, 1).is_ok());
+        assert!(validate_redirect_hop(&["https"], &loopback_http, 1).is_err());
+        assert!(validate_redirect_hop(&["https"], &remote_http, 1).is_err());
+        assert!(validate_redirect_hop(&["http"], &loopback_http, 9).is_ok());
+        assert!(validate_redirect_hop(&["http"], &loopback_http, 10).is_err());
+        assert!(validate_redirect_hop(&["http"], &loopback_http, 11).is_err());
     }
 
     #[test]

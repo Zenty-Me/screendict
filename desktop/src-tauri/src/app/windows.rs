@@ -1,23 +1,29 @@
+use std::sync::Arc;
+
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::app::state::{protocol_url, AppState, CapturedFrameState};
-use crate::core::contracts::{CapturedFrame, SelectionPayload};
+use crate::core::contracts::{CapturedFrame, InPlacePayload, LookupPayload, SelectionPayload};
 use crate::platform::capture::{cursor_position, monitor_at_point, MonitorInfo};
 use crate::platform::window::{apply_no_activate, clamp_to_work_area, show_no_activate};
 
 fn run_on_main_thread_sync<R: Send + 'static>(
     app: &AppHandle,
-    f: impl FnOnce() -> R + Send + 'static,
+    f: impl FnOnce() -> Result<R, String> + Send + 'static,
 ) -> Result<R, String> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     app.run_on_main_thread(move || {
         let _ = tx.send(f());
     })
     .map_err(|e| format!("主线程调度失败: {e}"))?;
-    rx.recv().map_err(|e| format!("主线程任务失败: {e}"))
+    match rx.recv() {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(err),
+        Err(e) => Err(format!("主线程任务失败: {e}")),
+    }
 }
 
 fn hide_on_close(win: &WebviewWindow) {
@@ -83,7 +89,7 @@ pub fn ensure_popup_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         return Ok(win);
     }
     let handle = app.clone();
-    run_on_main_thread_sync(app, move || ensure_popup_window_main(&handle))?
+    run_on_main_thread_sync(app, move || ensure_popup_window_main(&handle))
 }
 
 fn ensure_inplace_window_main(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -117,7 +123,7 @@ pub fn ensure_inplace_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         return Ok(win);
     }
     let handle = app.clone();
-    run_on_main_thread_sync(app, move || ensure_inplace_window_main(&handle))?
+    run_on_main_thread_sync(app, move || ensure_inplace_window_main(&handle))
 }
 
 pub fn ensure_quick_window(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -144,6 +150,7 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
             let _ = win_for_blur.hide();
+            let _ = win_for_blur.emit("quick:hidden", ());
         }
     });
     Ok(win)
@@ -169,15 +176,19 @@ pub fn ensure_review_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     Ok(win)
 }
 
-pub fn ensure_settings_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+fn ensure_settings_window(
+    app: &AppHandle,
+    tab: &str,
+    auto_check_update: bool,
+) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("settings") {
         return Ok(win);
     }
-    let win = WebviewWindowBuilder::new(
-        app,
-        "settings",
-        WebviewUrl::App("index.html?view=settings".into()),
-    )
+    let url = format!(
+        "index.html?view=settings&tab={tab}&autoCheckUpdate={}",
+        if auto_check_update { "1" } else { "0" }
+    );
+    let win = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
     .title("ScreenDict 设置")
     .inner_size(640.0, 580.0)
     .min_inner_size(520.0, 460.0)
@@ -194,11 +205,14 @@ pub fn start_capture_flow(
     state: &AppState,
     force_sentence: bool,
 ) -> Result<(), String> {
-    state.cancel_capture();
+    let (capture_gen, _) = state.begin_capture_cancelable();
     // Hide any existing overlays so they do not appear inside the captured frame.
     for label in ["selection", "popup", "inplace", "quick"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
+            if label == "quick" {
+                let _ = w.emit("quick:hidden", ());
+            }
         }
     }
     let frame: CapturedFrame = crate::platform::capture::capture_cursor_monitor()?;
@@ -216,6 +230,7 @@ pub fn start_capture_flow(
         .write()
         .unwrap_or_else(|p| p.into_inner()) = Some(CapturedFrameState {
         frame,
+        generation: capture_gen,
         force_sentence,
     });
     *state
@@ -259,59 +274,121 @@ fn inplace_window_geometry(
     (x, y, w, h)
 }
 
-pub fn show_popup_at_anchor(app: &AppHandle, state: &AppState, anchor_x: i32, anchor_y: i32) {
+fn show_popup_window_main(
+    app: &AppHandle,
+    state: &AppState,
+    anchor_x: i32,
+    anchor_y: i32,
+) -> Result<(), String> {
     state.set_popup_anchor(anchor_x, anchor_y);
-    let app_handle = app.clone();
-    let result = run_on_main_thread_sync(app, move || {
-        let win = ensure_popup_window_main(&app_handle)?;
-        let monitor = monitor_at_point(anchor_x, anchor_y);
-        let size = win.outer_size().unwrap_or(PhysicalSize::new(380, 180));
-        let (x, y) = clamp_to_work_area(
-            anchor_x,
-            anchor_y,
-            size.width as i32,
-            size.height as i32,
-            &monitor,
-        );
-        win.set_position(PhysicalPosition::new(x, y))
-            .map_err(|e| format!("设置查词浮窗位置失败: {e}"))?;
-        show_no_activate(&win)?;
-        Ok::<(), String>(())
-    });
-    if let Err(err) = result {
-        eprintln!("[ScreenDict] show popup failed: {err}");
-    }
+    let win = ensure_popup_window_main(app)?;
+    let monitor = monitor_at_point(anchor_x, anchor_y);
+    let size = win.outer_size().unwrap_or(PhysicalSize::new(380, 180));
+    let (x, y) = clamp_to_work_area(
+        anchor_x,
+        anchor_y,
+        size.width as i32,
+        size.height as i32,
+        &monitor,
+    );
+    win.set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| format!("设置查词浮窗位置失败: {e}"))?;
+    show_no_activate(&win)?;
+    Ok(())
 }
 
-pub fn show_inplace_at_rect(
+fn show_inplace_window_main(
     app: &AppHandle,
     origin_x: i32,
     origin_y: i32,
     crop_width: u32,
     crop_height: u32,
     dpi_scale: f64,
+) -> Result<(), String> {
+    let win = ensure_inplace_window_main(app)?;
+    let monitor = monitor_at_point(origin_x, origin_y);
+    let (x, y, w, h) = inplace_window_geometry(
+        origin_x,
+        origin_y,
+        crop_width,
+        crop_height,
+        dpi_scale,
+        &monitor,
+    );
+    win.set_size(PhysicalSize::new(w as u32, h as u32))
+        .map_err(|e| format!("设置原位翻译窗口大小失败: {e}"))?;
+    win.set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| format!("设置原位翻译窗口位置失败: {e}"))?;
+    show_no_activate(&win)?;
+    Ok(())
+}
+
+pub fn publish_popup_if_latest(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    req_id: u64,
+    payload: LookupPayload,
+    show_anchor: Option<(i32, i32)>,
 ) {
     let app_handle = app.clone();
-    let result = run_on_main_thread_sync(app, move || {
-        let win = ensure_inplace_window_main(&app_handle)?;
-        let monitor = monitor_at_point(origin_x, origin_y);
-        let (x, y, w, h) = inplace_window_geometry(
-            origin_x,
-            origin_y,
-            crop_width,
-            crop_height,
-            dpi_scale,
-            &monitor,
-        );
-        win.set_size(PhysicalSize::new(w as u32, h as u32))
-            .map_err(|e| format!("设置原位翻译窗口大小失败: {e}"))?;
-        win.set_position(PhysicalPosition::new(x, y))
-            .map_err(|e| format!("设置原位翻译窗口位置失败: {e}"))?;
-        show_no_activate(&win)?;
-        Ok::<(), String>(())
+    let state_arc = state.clone();
+    let result = app.run_on_main_thread(move || {
+        if !state_arc.is_latest_capture(req_id) {
+            return;
+        }
+        *state_arc
+            .popup_payload
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        if let Some(win) = app_handle.get_webview_window("popup") {
+            let _ = win.emit("popup:updated", &payload);
+        }
+        if let Some((anchor_x, anchor_y)) = show_anchor {
+            if let Err(err) = show_popup_window_main(&app_handle, &state_arc, anchor_x, anchor_y) {
+                eprintln!("[ScreenDict] show popup failed: {err}");
+            }
+        }
     });
     if let Err(err) = result {
-        eprintln!("[ScreenDict] show inplace failed: {err}");
+        eprintln!("[ScreenDict] publish popup failed: {err}");
+    }
+}
+
+pub fn publish_inplace_if_latest(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    req_id: u64,
+    payload: InPlacePayload,
+    show_rect: Option<(i32, i32, u32, u32, f64)>,
+) {
+    let app_handle = app.clone();
+    let state_arc = state.clone();
+    let result = app.run_on_main_thread(move || {
+        if !state_arc.is_latest_capture(req_id) {
+            return;
+        }
+        *state_arc
+            .inplace_payload
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        if let Some(win) = app_handle.get_webview_window("inplace") {
+            let _ = win.emit("inplace:updated", &payload);
+        }
+        if let Some((origin_x, origin_y, crop_w, crop_h, dpi_scale)) = show_rect {
+            if let Err(err) = show_inplace_window_main(
+                &app_handle,
+                origin_x,
+                origin_y,
+                crop_w,
+                crop_h,
+                dpi_scale,
+            ) {
+                eprintln!("[ScreenDict] show inplace failed: {err}");
+            }
+        }
+    });
+    if let Err(err) = result {
+        eprintln!("[ScreenDict] publish inplace failed: {err}");
     }
 }
 
@@ -353,17 +430,24 @@ pub fn open_review_window(app: &AppHandle) {
     let _ = win.emit("review:refresh", ());
 }
 
-pub fn open_settings_window(app: &AppHandle, tab: &str, auto_check_update: bool) {
-    let Ok(win) = ensure_settings_window(app) else {
+pub fn open_settings_window_with_options(
+    app: &AppHandle,
+    tab: &str,
+    auto_check_update: bool,
+) {
+    let existed = app.get_webview_window("settings").is_some();
+    let Ok(win) = ensure_settings_window(app, tab, auto_check_update) else {
         return;
     };
     let _ = win.show();
     let _ = win.unminimize();
     let _ = win.set_focus();
-    let _ = win.emit(
-        "settings:tab",
-        serde_json::json!({ "tab": tab, "autoCheckUpdate": auto_check_update }),
-    );
+    if existed {
+        let _ = win.emit(
+            "settings:tab",
+            serde_json::json!({ "tab": tab, "autoCheckUpdate": auto_check_update }),
+        );
+    }
 }
 
 #[cfg(test)]

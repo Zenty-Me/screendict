@@ -1,15 +1,18 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::app::state::{protocol_url, AppState, CropState, RequestScope};
-use crate::app::{apply_hotkeys_for_settings, force_inplace_modifiers};
-use crate::app::windows::{show_inplace_at_rect, show_popup_at_anchor};
+use crate::app::state::{
+    protocol_url, selection_cancel_matches, AppState, CapturedFrameState, CropState,
+    RegisteredShortcuts, RequestScope,
+};
+use crate::app::{apply_hotkeys_for_settings, force_inplace_modifiers, restore_registered_shortcuts};
+use crate::app::windows::{publish_inplace_if_latest, publish_popup_if_latest};
 use crate::core::contracts::{
     AppInfo, AppSettings, AudioProvider, AudioUrlResult, DailyUsage, ErrorCode, GradePreviewResult,
     GradeReceipt, GradeSnapshot, InPlaceBlockView, InPlacePayload, LookupIntent, LookupPayload,
@@ -43,26 +46,6 @@ fn ensure_vocab_writable(state: &AppState) -> Result<(), String> {
     }
 }
 
-fn emit_popup(app: &AppHandle, state: &AppState, payload: LookupPayload) {
-    *state
-        .popup_payload
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
-    if let Some(win) = app.get_webview_window("popup") {
-        let _ = win.emit("popup:updated", &payload);
-    }
-}
-
-fn emit_inplace(app: &AppHandle, state: &AppState, payload: InPlacePayload) {
-    *state
-        .inplace_payload
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
-    if let Some(win) = app.get_webview_window("inplace") {
-        let _ = win.emit("inplace:updated", &payload);
-    }
-}
-
 #[tauri::command]
 pub fn selection_get_payload(state: State<'_, Arc<AppState>>) -> Option<SelectionPayload> {
     state
@@ -73,7 +56,40 @@ pub fn selection_get_payload(state: State<'_, Arc<AppState>>) -> Option<Selectio
 }
 
 #[tauri::command]
-pub fn selection_cancel(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub fn selection_cancel(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    frame_id: Option<String>,
+) -> Result<(), String> {
+    let (active_frame_id, has_current_frame) = {
+        let frames = state
+            .current_frame
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        match frames.as_ref() {
+            Some(active) if state.is_latest_capture(active.generation) => {
+                (Some(active.frame.id.clone()), true)
+            }
+            Some(_) => (None, true),
+            None => (None, false),
+        }
+    };
+    let matches_active = selection_cancel_matches(
+        frame_id.as_deref(),
+        active_frame_id.as_deref(),
+    );
+    let matches_inflight_crop = !has_current_frame
+        && frame_id.as_deref().is_some_and(|id| {
+            state
+                .selection_payload
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|payload| payload.frame_id == id)
+        });
+    if !matches_active && !matches_inflight_crop {
+        return Ok(());
+    }
     state.cancel_capture();
     if let Some(win) = app.get_webview_window("selection") {
         let _ = win.hide();
@@ -101,28 +117,51 @@ pub async fn selection_submit(
             .current_frame
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some(active) if active.frame.id == frame_id => guard.take(),
-            Some(_) => return Err("截图帧不匹配，请重新框选".to_string()),
-            None => return Err("截图已失效，请重新框选".to_string()),
+        if guard.is_none() {
+            return Err("截图已失效，请重新框选".to_string());
         }
+        if !guard
+            .as_ref()
+            .is_some_and(|active| active.frame.id == frame_id)
+        {
+            return Err("截图帧不匹配，请重新框选".to_string());
+        }
+        let is_latest = guard
+            .as_ref()
+            .is_some_and(|active| state.is_latest_capture(active.generation));
+        let active = guard.take();
+        if !is_latest {
+            return Err("截图已失效，请重新框选".to_string());
+        }
+        active
     };
     let Some(active) = active else {
         return Err("截图已失效，请重新框选".to_string());
     };
-    let crop = match crop_frame(&active.frame, rect) {
-        Ok(crop) => crop,
-        Err(err) => {
-            let mut guard = state
-                .current_frame
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            if guard.is_none() {
-                *guard = Some(active);
-            }
+    let frame_gen = active.generation;
+    let frame_snapshot = active.frame.clone();
+    let crop_result =
+        tauri::async_runtime::spawn_blocking(move || crop_frame(&frame_snapshot, rect)).await;
+    let crop = match crop_result {
+        Ok(Ok(crop)) => crop,
+        Ok(Err(err)) => {
+            restore_active_frame_if_latest(&state, active, frame_gen);
             return Err(err);
         }
+        Err(err) => {
+            restore_active_frame_if_latest(&state, active, frame_gen);
+            return Err(format!("选区裁剪失败: {err}"));
+        }
     };
+
+    // Atomically verify this is still the current capture generation and grab its token.
+    let Some(cancel) = state.take_capture_token_if_current(frame_gen) else {
+        return Ok(());
+    };
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+
     if let Some(win) = app.get_webview_window("selection") {
         let _ = win.hide();
     }
@@ -152,7 +191,7 @@ pub async fn selection_submit(
         .write()
         .unwrap_or_else(|p| p.into_inner()) = Some(crop_state);
 
-    let (req_id, cancel) = state.begin_capture_cancelable();
+    let req_id = frame_gen;
     let app_clone = app.clone();
     let state_arc = state.inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -175,6 +214,23 @@ pub async fn selection_submit(
         .await;
     });
     Ok(())
+}
+
+fn restore_active_frame_if_latest(
+    state: &AppState,
+    active: CapturedFrameState,
+    frame_gen: u64,
+) {
+    if !state.is_latest_capture(frame_gen) {
+        return;
+    }
+    let mut guard = state
+        .current_frame
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if guard.is_none() && state.is_latest_capture(frame_gen) {
+        *guard = Some(active);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -216,8 +272,7 @@ async fn run_ocr_and_translate(
             source: String::new(),
             us_audio: settings.us_audio,
         };
-        emit_popup(&app, &state, payload);
-        show_popup_at_anchor(&app, &state, anchor.0, anchor.1);
+        publish_popup_if_latest(&app, &state, req_id, payload, Some(anchor));
         return;
     }
 
@@ -249,8 +304,7 @@ async fn run_ocr_and_translate(
             source: String::new(),
             us_audio: settings.us_audio,
         };
-        emit_popup(&app, &state, payload);
-        show_popup_at_anchor(&app, &state, anchor.0, anchor.1);
+        publish_popup_if_latest(&app, &state, req_id, payload, Some(anchor));
         return;
     }
 
@@ -268,8 +322,7 @@ async fn run_ocr_and_translate(
             source: String::new(),
             us_audio: settings.us_audio,
         };
-        emit_popup(&app, &state, loading);
-        show_popup_at_anchor(&app, &state, anchor.0, anchor.1);
+        publish_popup_if_latest(&app, &state, req_id, loading, Some(anchor));
 
         let res = state
             .coordinator
@@ -299,7 +352,7 @@ async fn run_ocr_and_translate(
                 source: fallback.source,
                 us_audio: settings.us_audio,
             };
-            emit_popup(&app, &state, done);
+            publish_popup_if_latest(&app, &state, req_id, done, None);
             return;
         }
         let word = res.value;
@@ -323,7 +376,7 @@ async fn run_ocr_and_translate(
             source: res.source,
             us_audio: settings.us_audio,
         };
-        emit_popup(&app, &state, done);
+        publish_popup_if_latest(&app, &state, req_id, done, None);
         return;
     }
 
@@ -355,8 +408,13 @@ async fn run_ocr_and_translate(
         error_message: String::new(),
         source: String::new(),
     };
-    emit_inplace(&app, &state, loading);
-    show_inplace_at_rect(&app, origin_x, origin_y, crop_w, crop_h, dpi_scale);
+    publish_inplace_if_latest(
+        &app,
+        &state,
+        req_id,
+        loading,
+        Some((origin_x, origin_y, crop_w, crop_h, dpi_scale)),
+    );
 
     if blocks.is_empty() {
         let res = state
@@ -382,7 +440,7 @@ async fn run_ocr_and_translate(
             error_message: res.error.user_message_zh().to_string(),
             source: res.source,
         };
-        emit_inplace(&app, &state, done);
+        publish_inplace_if_latest(&app, &state, req_id, done, None);
         return;
     }
 
@@ -428,7 +486,7 @@ async fn run_ocr_and_translate(
         error_message: res.error.user_message_zh().to_string(),
         source: res.source,
     };
-    emit_inplace(&app, &state, done);
+    publish_inplace_if_latest(&app, &state, req_id, done, None);
 }
 
 #[tauri::command]
@@ -448,11 +506,19 @@ pub async fn lookup_text(
     force_sentence: bool,
     target_window: String,
     use_cache: Option<bool>,
+    expected_request_id: Option<u64>,
 ) -> Result<LookupPayload, String> {
     let settings = state.current_settings();
     let cleaned = clean_ocr_text(&text);
     let intent = classify(&cleaned, force_sentence);
     let use_capture_channel = target_window == "popup";
+    if use_capture_channel {
+        if let Some(expected) = expected_request_id {
+            if !state.is_latest_capture(expected) {
+                return Err("查词请求已过期，已忽略".to_string());
+            }
+        }
+    }
     let (req_id, cancel) = if use_capture_channel {
         state.begin_capture_cancelable()
     } else {
@@ -545,7 +611,7 @@ pub async fn lookup_text(
     if target_window == "popup" {
         let is_current = !cancel.is_cancelled() && state.is_latest_capture(req_id);
         if is_current {
-            emit_popup(&app, &state, payload.clone());
+            publish_popup_if_latest(&app, state.inner(), req_id, payload.clone(), None);
         }
     }
     Ok(payload)
@@ -778,7 +844,7 @@ fn build_review_session(state: &AppState) -> ReviewSessionPayload {
         due_items,
         total_vocab: state.store.count(),
         usage: DailyUsage {
-            day: now.format("%Y-%m-%d").to_string(),
+            day: Local::now().format("%Y-%m-%d").to_string(),
             new_used,
             review_used,
         },
@@ -832,9 +898,8 @@ pub fn settings_get(state: State<'_, Arc<AppState>>) -> AppSettings {
     state.current_settings()
 }
 
-#[tauri::command]
-fn restore_previous_hotkeys(app: &AppHandle, state: &AppState, prev: &AppSettings) {
-    if let Err(err) = apply_hotkeys_for_settings(app, state, prev) {
+fn rollback_hotkeys(app: &AppHandle, state: &AppState, previous: &RegisteredShortcuts) {
+    for err in restore_registered_shortcuts(app, state, previous) {
         eprintln!("[ScreenDict] 恢复旧快捷键失败: {err}");
     }
 }
@@ -879,31 +944,56 @@ pub fn settings_save(
         eprintln!("[ScreenDict] 强制原位翻译快捷键与快捷查词冲突，已跳过派生");
     }
 
-    apply_hotkeys_for_settings(&app, &state, &normalized)?;
-
     let startup_changed = prev.run_at_startup != normalized.run_at_startup;
     let startup_attempted = startup_changed || normalized.run_at_startup;
+    let exe = if startup_attempted {
+        Some(std::env::current_exe().map_err(|e| format!("获取程序路径失败: {e}"))?)
+    } else {
+        None
+    };
+
+    let hotkeys_changed = prev.hotkey_modifiers != normalized.hotkey_modifiers
+        || prev.hotkey_vk != normalized.hotkey_vk
+        || prev.quick_hotkey_modifiers != normalized.quick_hotkey_modifiers
+        || prev.quick_hotkey_vk != normalized.quick_hotkey_vk;
+    let previous_shortcuts = if hotkeys_changed {
+        let previous = state
+            .registered_shortcuts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        apply_hotkeys_for_settings(&app, &state, &normalized)?;
+        Some(previous)
+    } else {
+        None
+    };
+
     if startup_attempted {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("获取程序路径失败: {e}"))?;
+        let exe = exe
+            .as_ref()
+            .expect("current_exe resolved before startup registry update");
         if let Err(err) = set_run_at_startup(
             APP_NAME,
-            &exe,
+            exe,
             state.custom_data_dir.as_deref(),
             normalized.run_at_startup,
         ) {
-            restore_previous_hotkeys(&app, &state, &prev);
+            if let Some(previous) = &previous_shortcuts {
+                rollback_hotkeys(&app, &state, previous);
+            }
             return Err(err);
         }
     }
 
     if let Err(err) = state.settings_file.save(&normalized) {
-        restore_previous_hotkeys(&app, &state, &prev);
+        if let Some(previous) = &previous_shortcuts {
+            rollback_hotkeys(&app, &state, previous);
+        }
         if startup_changed {
-            if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe) = &exe {
                 let _ = set_run_at_startup(
                     APP_NAME,
-                    &exe,
+                    exe,
                     state.custom_data_dir.as_deref(),
                     prev.run_at_startup,
                 );
