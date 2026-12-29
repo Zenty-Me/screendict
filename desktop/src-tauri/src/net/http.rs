@@ -43,7 +43,125 @@ impl HttpResponseData {
 pub struct HttpTransport {
     default_client: reqwest::Client,
     no_proxy_client: reqwest::Client,
-    clients_by_connect_timeout: Mutex<HashMap<(bool, u64), reqwest::Client>>,
+    clients_by_connect_timeout: Mutex<ClientCache>,
+}
+
+struct ClientCache {
+    clients: HashMap<(bool, u64), reqwest::Client>,
+    last_proxy_sig: String,
+}
+
+impl ClientCache {
+    fn maybe_refresh_proxy(&mut self, current_sig: String) {
+        if current_sig == self.last_proxy_sig {
+            return;
+        }
+        self.clients.retain(|(no_proxy, _), _| *no_proxy);
+        self.last_proxy_sig = current_sig;
+    }
+}
+
+#[cfg(windows)]
+fn current_system_proxy_signature() -> String {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    const INTERNET_SETTINGS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+
+    fn to_wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+
+    fn query_string(key: HKEY, name: &str) -> Option<String> {
+        let wide_name = to_wide(name);
+        unsafe {
+            let mut value_type = REG_SZ;
+            let mut size = 0u32;
+            let status = RegQueryValueExW(
+                key,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut value_type),
+                None,
+                Some(&mut size),
+            );
+            if status != ERROR_SUCCESS
+                || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+                || size < 2
+            {
+                return None;
+            }
+            let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+            let status = RegQueryValueExW(
+                key,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some(buffer.as_mut_ptr() as *mut u8),
+                Some(&mut size),
+            );
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            buffer.truncate((size as usize).div_ceil(2).min(buffer.len()));
+            while buffer.last() == Some(&0) {
+                buffer.pop();
+            }
+            Some(String::from_utf16_lossy(&buffer))
+        }
+    }
+
+    fn query_dword(key: HKEY, name: &str) -> Option<u32> {
+        let wide_name = to_wide(name);
+        unsafe {
+            let mut value_type = REG_DWORD;
+            let mut data = 0u32;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let status = RegQueryValueExW(
+                key,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some((&mut data as *mut u32).cast::<u8>()),
+                Some(&mut size),
+            );
+            if status == ERROR_SUCCESS && value_type == REG_DWORD && size == 4 {
+                Some(data)
+            } else {
+                None
+            }
+        }
+    }
+
+    let subkey = to_wide(INTERNET_SETTINGS);
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return String::new();
+        }
+        let enable = query_dword(key, "ProxyEnable");
+        let server = query_string(key, "ProxyServer");
+        let override_list = query_string(key, "ProxyOverride");
+        let autoconfig = query_string(key, "AutoConfigURL");
+        let _ = RegCloseKey(key);
+        format!("{enable:?}|{server:?}|{override_list:?}|{autoconfig:?}")
+    }
+}
+
+#[cfg(not(windows))]
+fn current_system_proxy_signature() -> String {
+    String::new()
 }
 
 fn build_client(no_proxy: bool, connect_timeout_ms: u64) -> reqwest::Client {
@@ -77,7 +195,10 @@ impl HttpTransport {
         Self {
             default_client,
             no_proxy_client,
-            clients_by_connect_timeout: Mutex::new(HashMap::new()),
+            clients_by_connect_timeout: Mutex::new(ClientCache {
+                clients: HashMap::new(),
+                last_proxy_sig: current_system_proxy_signature(),
+            }),
         }
     }
 
@@ -91,11 +212,15 @@ impl HttpTransport {
 
     fn client_for(&self, url: &str, connect_timeout_ms: u64) -> reqwest::Client {
         let no_proxy = is_loopback_url(url);
-        let mut clients = self
+        let mut cache = self
             .clients_by_connect_timeout
             .lock()
             .expect("HTTP client cache poisoned");
-        clients
+        if !no_proxy {
+            cache.maybe_refresh_proxy(current_system_proxy_signature());
+        }
+        cache
+            .clients
             .entry((no_proxy, connect_timeout_ms))
             .or_insert_with(|| build_client(no_proxy, connect_timeout_ms))
             .clone()
@@ -379,6 +504,26 @@ mod tests {
         let remote = transport.client_for_url("https://api.openai.com/v1/chat/completions");
         assert!(std::ptr::eq(local, local_ip));
         assert!(!std::ptr::eq(local, remote));
+    }
+
+    #[test]
+    fn proxy_signature_change_evicts_only_proxied_clients() {
+        let mut cache = ClientCache {
+            clients: HashMap::from([
+                ((false, 2_000), build_client(false, 2_000)),
+                ((true, 2_000), build_client(true, 2_000)),
+            ]),
+            last_proxy_sig: "sig-a".to_string(),
+        };
+
+        cache.maybe_refresh_proxy("sig-a".to_string());
+        assert!(cache.clients.contains_key(&(false, 2_000)));
+        assert!(cache.clients.contains_key(&(true, 2_000)));
+
+        cache.maybe_refresh_proxy("sig-b".to_string());
+        assert!(!cache.clients.contains_key(&(false, 2_000)));
+        assert!(cache.clients.contains_key(&(true, 2_000)));
+        assert_eq!(cache.last_proxy_sig, "sig-b");
     }
 
     #[test]
