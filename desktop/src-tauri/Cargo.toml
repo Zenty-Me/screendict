@@ -1,6 +1,6 @@
 [package]
 name = "screendict"
-version = "2.0.1"
+version = "2.0.2"
 description = "ScreenDict desktop screen OCR dictionary and translator"
 authors = ["ScreenDict"]
 edition = "2021"
