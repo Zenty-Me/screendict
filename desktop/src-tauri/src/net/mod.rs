@@ -116,4 +116,48 @@ mod tests {
         let result = p.translate("hello", tokio_util::sync::CancellationToken::new()).await;
         assert_eq!(result.error, ErrorCode::ConfigInvalid);
     }
+
+    fn has_cjk(text: &str) -> bool {
+        text.chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
+
+    #[tokio::test]
+    #[ignore = "live network: hits translate.googleapis.com through the system proxy"]
+    async fn live_google_translate_uses_system_proxy() {
+        let provider = GoogleTranslateProvider::new(Arc::new(HttpTransport::new()));
+        let result = provider
+            .translate(
+                "The quick brown fox jumps over the lazy dog.",
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        eprintln!(
+            "google live: error={:?} net_ms={:.0} decode_ms={:.0} value={:?}",
+            result.error, result.net_ms, result.decode_ms, result.value
+        );
+        assert_eq!(result.error, ErrorCode::None);
+        let translated = result.value.expect("google returned no translation");
+        assert!(has_cjk(&translated), "unexpected translation: {translated}");
+    }
+
+    #[tokio::test]
+    #[ignore = "live network: hits dict.youdao.com through the system proxy"]
+    async fn live_youdao_sentence_uses_system_proxy() {
+        let provider = YoudaoSentenceProvider::new(Arc::new(HttpTransport::new()), None, None);
+        let result = provider
+            .translate(
+                "The quick brown fox jumps over the lazy dog.",
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        eprintln!(
+            "youdao live: error={:?} net_ms={:.0} decode_ms={:.0} value={:?}",
+            result.error, result.net_ms, result.decode_ms, result.value
+        );
+        assert_eq!(result.error, ErrorCode::None);
+        let translated = result.value.expect("youdao returned no translation");
+        assert!(!translated.trim().is_empty());
+        assert!(has_cjk(&translated), "unexpected translation: {translated}");
+    }
 }
