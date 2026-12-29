@@ -57,45 +57,40 @@ pub fn selection_get_payload(state: State<'_, Arc<AppState>>) -> Option<Selectio
         .clone()
 }
 
-#[tauri::command]
-pub fn selection_cancel(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    frame_id: Option<String>,
-) -> Result<(), String> {
-    let (active_frame_id, has_current_frame) = {
+fn selection_cancel_targets_uncommitted(
+    frame_id: Option<&str>,
+    active_frame_id: Option<&str>,
+    selection_payload_frame_id: Option<&str>,
+) -> bool {
+    let target_frame_id = active_frame_id.or(selection_payload_frame_id);
+    target_frame_id.is_some() && selection_cancel_matches(frame_id, target_frame_id)
+}
+
+fn cancel_uncommitted_selection(state: &AppState, frame_id: Option<&str>) -> bool {
+    let active_frame_id = {
         let frames = state
             .current_frame
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        match frames.as_ref() {
-            Some(active) if state.is_latest_capture(active.generation) => {
-                (Some(active.frame.id.clone()), true)
-            }
-            Some(_) => (None, true),
-            None => (None, false),
-        }
+        frames
+            .as_ref()
+            .filter(|active| state.is_latest_capture(active.generation))
+            .map(|active| active.frame.id.clone())
     };
-    let matches_active = selection_cancel_matches(
-        frame_id.as_deref(),
+    let selection_payload_frame_id = state
+        .selection_payload
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|payload| payload.frame_id.clone());
+    if !selection_cancel_targets_uncommitted(
+        frame_id,
         active_frame_id.as_deref(),
-    );
-    let matches_inflight_crop = !has_current_frame
-        && frame_id.as_deref().is_some_and(|id| {
-            state
-                .selection_payload
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                .is_some_and(|payload| payload.frame_id == id)
-        });
-    if !matches_active && !matches_inflight_crop {
-        return Ok(());
+        selection_payload_frame_id.as_deref(),
+    ) {
+        return false;
     }
     state.cancel_capture();
-    if let Some(win) = app.get_webview_window("selection") {
-        let _ = win.hide();
-    }
     *state
         .current_frame
         .write()
@@ -104,6 +99,20 @@ pub fn selection_cancel(
         .selection_payload
         .write()
         .unwrap_or_else(|p| p.into_inner()) = None;
+    true
+}
+
+#[tauri::command]
+pub fn selection_cancel(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    frame_id: Option<String>,
+) -> Result<(), String> {
+    if cancel_uncommitted_selection(state.inner(), frame_id.as_deref()) {
+        if let Some(win) = app.get_webview_window("selection") {
+            let _ = win.hide();
+        }
+    }
     Ok(())
 }
 
@@ -1206,4 +1215,49 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(trimmed, None::<&str>)
         .map_err(|e| format!("打开链接失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_selection_cancel_after_commit_keeps_capture_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::init(Some(dir.path().to_path_buf()));
+        let (gen, token) = state.begin_capture_cancelable();
+        *state.current_crop.write().unwrap() = Some(CropState {
+            id: "crop-1".to_string(),
+            bgra: Vec::new(),
+            png: Vec::new(),
+            width: 10,
+            height: 10,
+            origin_x: 0,
+            origin_y: 0,
+            dpi_scale: 1.0,
+            layout: None,
+            force_sentence: true,
+        });
+        // selection_submit took current_frame and commit_selection_crop_main
+        // cleared selection_payload; a delayed cancel must not cancel inplace work.
+        assert!(!cancel_uncommitted_selection(&state, Some("frame-a")));
+        assert!(!cancel_uncommitted_selection(&state, None));
+        assert!(state.is_latest_capture(gen));
+        assert!(!token.is_cancelled());
+
+        // An uncommitted selection_payload for the same frame still cancels.
+        *state.selection_payload.write().unwrap() = Some(SelectionPayload {
+            frame_id: "frame-a".to_string(),
+            frame_url: String::new(),
+            width: 10,
+            height: 10,
+            origin_x: 0,
+            origin_y: 0,
+            dpi_scale: 1.0,
+        });
+        assert!(cancel_uncommitted_selection(&state, Some("frame-a")));
+        assert!(!state.is_latest_capture(gen));
+        assert!(token.is_cancelled());
+        assert!(state.selection_payload.read().unwrap().is_none());
+    }
 }

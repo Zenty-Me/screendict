@@ -96,6 +96,7 @@ fn ensure_popup_window_main(app: &AppHandle) -> Result<WebviewWindow, String> {
     .resizable(false)
     .shadow(true)
     .visible(false)
+    .focused(false)
     .inner_size(380.0, 180.0)
     .build()
     .map_err(|e| format!("创建查词浮窗失败: {e}"))?;
@@ -130,6 +131,7 @@ fn ensure_inplace_window_main(app: &AppHandle) -> Result<WebviewWindow, String> 
     .resizable(true)
     .shadow(true)
     .visible(false)
+    .focused(false)
     .inner_size(480.0, 300.0)
     .min_inner_size(500.0, 160.0)
     .build()
@@ -294,6 +296,10 @@ pub fn commit_selection_crop_main(
         if let Some(win) = app_handle.get_webview_window("selection") {
             let _ = win.hide();
         }
+        *state_arc
+            .selection_payload
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         *state_arc
             .current_crop
             .write()
