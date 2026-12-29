@@ -119,6 +119,7 @@ export function mountInPlace(root: HTMLElement): void {
   let retryInFlight = false;
 
   function hide(): void {
+    retryInFlight = false;
     void windowHide("inplace", payload?.requestId).catch((err) =>
       toast(`关闭失败：${errorDetail(err)}`, "error"),
     );
@@ -280,6 +281,7 @@ export function mountInPlace(root: HTMLElement): void {
   }
 
   function reloadPayload(): void {
+    retryInFlight = false;
     hideError();
     void inplaceGetPayload()
       .then((p) => {
@@ -303,22 +305,19 @@ export function mountInPlace(root: HTMLElement): void {
     payload = { ...payload, loading: true };
     hideError();
     updateShimmer();
-    void inplaceRetry(targetReqId, targetCropId)
-      .catch((err) => {
-        if (
-          !payload ||
-          payload.requestId !== targetReqId ||
-          payload.cropId !== targetCropId
-        ) {
-          return;
-        }
-        payload = { ...payload, loading: false };
-        updateShimmer();
-        showError(`重试失败：${errorDetail(err)}`);
-      })
-      .finally(() => {
-        retryInFlight = false;
-      });
+    void inplaceRetry(targetReqId, targetCropId).catch((err) => {
+      if (
+        !payload ||
+        payload.requestId !== targetReqId ||
+        payload.cropId !== targetCropId
+      ) {
+        return;
+      }
+      retryInFlight = false;
+      payload = { ...payload, loading: false };
+      updateShimmer();
+      showError(`重试失败：${errorDetail(err)}`);
+    });
   }
 
   originalBtn.addEventListener("click", () => {

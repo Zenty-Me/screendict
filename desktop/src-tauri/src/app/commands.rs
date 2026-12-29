@@ -220,6 +220,10 @@ pub async fn selection_submit(
     Ok(())
 }
 
+fn should_lookup_word_popup(from_inplace: bool, force_sentence: bool, cleaned: &str) -> bool {
+    !from_inplace && !force_sentence && is_capture_dictionary_word(cleaned, false)
+}
+
 fn restore_active_frame_if_latest(
     state: &AppState,
     active: CapturedFrameState,
@@ -351,7 +355,7 @@ async fn run_ocr_and_translate(
         return;
     }
 
-    if !force_sentence && is_capture_dictionary_word(&cleaned, false) {
+    if should_lookup_word_popup(from_inplace, force_sentence, &cleaned) {
         let loading = LookupPayload {
             request_id: req_id,
             query: cleaned.clone(),
@@ -1220,6 +1224,14 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inplace_retry_never_takes_popup_word_branch() {
+        assert!(!should_lookup_word_popup(true, false, "apple"));
+        assert!(!should_lookup_word_popup(true, false, "hello world"));
+        assert!(should_lookup_word_popup(false, false, "apple"));
+        assert!(!should_lookup_word_popup(false, true, "apple"));
+    }
 
     #[test]
     fn stale_selection_cancel_after_commit_keeps_capture_generation() {
