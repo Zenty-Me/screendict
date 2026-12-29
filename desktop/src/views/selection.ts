@@ -14,7 +14,6 @@ export function mountSelection(root: HTMLElement): void {
   img.draggable = false;
   img.alt = "";
 
-  const crosshair = h("div", "selection-crosshair is-hidden");
   const dimTop = h("div", "selection-dim");
   const dimBottom = h("div", "selection-dim");
   const dimLeft = h("div", "selection-dim");
@@ -26,7 +25,6 @@ export function mountSelection(root: HTMLElement): void {
 
   el.append(
     img,
-    crosshair,
     dimTop,
     dimBottom,
     dimLeft,
@@ -141,7 +139,6 @@ export function mountSelection(root: HTMLElement): void {
     hint.classList.remove("is-hidden");
     clearError();
     resetSelection();
-    crosshair.classList.add("is-hidden");
     img.dataset.frameId = next.frameId;
     img.src = next.frameUrl;
     img.classList.remove("is-hidden");
@@ -168,7 +165,6 @@ export function mountSelection(root: HTMLElement): void {
     if (e.button !== 0 || submitting || !payload || !imageReady) return;
     e.preventDefault();
     dragging = true;
-    crosshair.classList.add("is-hidden");
     startX = e.clientX;
     startY = e.clientY;
     curX = e.clientX;
@@ -177,18 +173,10 @@ export function mountSelection(root: HTMLElement): void {
   });
 
   window.addEventListener("pointermove", (e) => {
-    if (!dragging && !submitting) {
-      crosshair.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
-      crosshair.classList.remove("is-hidden");
-    }
     if (!dragging) return;
     curX = e.clientX;
     curY = e.clientY;
     renderSelection();
-  });
-
-  window.addEventListener("pointerleave", () => {
-    crosshair.classList.add("is-hidden");
   });
 
   window.addEventListener("pointerup", (e) => {

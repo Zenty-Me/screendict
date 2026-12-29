@@ -787,39 +787,6 @@ body[data-view="selection"] {
   user-select: none;
 }
 
-.selection-crosshair {
-  position: absolute;
-  left: 0;
-  top: 0;
-  z-index: 5;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-  will-change: transform;
-}
-
-.selection-crosshair::before,
-.selection-crosshair::after {
-  content: "";
-  position: absolute;
-  background: rgba(255, 255, 255, 0.85);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
-}
-
-.selection-crosshair::before {
-  left: 0;
-  top: -18px;
-  width: 1px;
-  height: 36px;
-}
-
-.selection-crosshair::after {
-  left: -18px;
-  top: 0;
-  width: 36px;
-  height: 1px;
-}
-
 .selection-dim {
   position: absolute;
   z-index: 2;
