@@ -13,7 +13,7 @@ use crate::app::state::{protocol_url, AppState, CapturedFrameState, CropState};
 use crate::core::contracts::{CapturedFrame, InPlacePayload, LookupPayload, SelectionPayload};
 use crate::platform::capture::{cursor_position, monitor_at_point, MonitorInfo};
 use crate::platform::window::{
-    activate_window, apply_no_activate, clamp_to_work_area, show_no_activate,
+    activate_window, apply_no_activate, clamp_to_work_area, hide_no_activate, show_no_activate,
 };
 
 static QUICK_OPENED_AT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -34,12 +34,26 @@ fn run_on_main_thread_sync<R: Send + 'static>(
     }
 }
 
+fn hides_without_tao(label: &str) -> bool {
+    matches!(label, "popup" | "inplace")
+}
+
+/// `popup` and `inplace` are shown via raw Win32 `ShowWindow`, so they must be hidden the same
+/// way; tao's `hide()` is a no-op for them because its cached visibility is still false.
+pub fn hide_window(win: &WebviewWindow) -> Result<(), String> {
+    if hides_without_tao(win.label()) {
+        hide_no_activate(win)
+    } else {
+        win.hide().map_err(|e| e.to_string())
+    }
+}
+
 fn hide_on_close(win: &WebviewWindow) {
     let w = win.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
-            let _ = w.hide();
+            let _ = hide_window(&w);
         }
     });
 }
@@ -222,7 +236,7 @@ pub fn start_capture_flow(
     // Hide any existing overlays so they do not appear inside the captured frame.
     for label in ["selection", "popup", "inplace", "quick"] {
         if let Some(w) = app.get_webview_window(label) {
-            let _ = w.hide();
+            let _ = hide_window(&w);
             if label == "quick" {
                 let _ = w.emit("quick:hidden", ());
             }
@@ -557,5 +571,15 @@ mod tests {
         let (x, y, w, h) = inplace_window_geometry(500, 500, 300, 120, 2.0, &m);
         assert_eq!((x, y), (468, 380));
         assert_eq!((w, h), (1000, 320));
+    }
+
+    #[test]
+    fn raw_shown_windows_bypass_tao_hide() {
+        assert!(hides_without_tao("popup"));
+        assert!(hides_without_tao("inplace"));
+        assert!(!hides_without_tao("selection"));
+        assert!(!hides_without_tao("quick"));
+        assert!(!hides_without_tao("review"));
+        assert!(!hides_without_tao("settings"));
     }
 }

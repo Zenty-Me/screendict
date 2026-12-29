@@ -13,7 +13,7 @@ use crate::app::state::{
 };
 use crate::app::{apply_hotkeys_for_settings, force_inplace_modifiers, restore_registered_shortcuts};
 use crate::app::windows::{
-    commit_selection_crop_main, publish_inplace_if_latest, publish_popup_if_latest,
+    commit_selection_crop_main, hide_window, publish_inplace_if_latest, publish_popup_if_latest,
 };
 use crate::core::contracts::{
     AppInfo, AppSettings, AudioProvider, AudioUrlResult, DailyUsage, ErrorCode, GradePreviewResult,
@@ -675,7 +675,7 @@ pub fn window_hide(
         }
     }
     if let Some(win) = app.get_webview_window(&label) {
-        win.hide().map_err(|e| e.to_string())?;
+        hide_window(&win)?;
     }
     Ok(())
 }
@@ -777,10 +777,10 @@ pub async fn inplace_retry(
         return Err("没有可重试的截图翻译".to_string());
     };
     if crop.id != crop_id {
-        return Ok(());
+        return Err("截图已失效，请重新框选".to_string());
     }
     let Some((req_id, cancel)) = state.begin_capture_if_current(expected_request_id) else {
-        return Ok(());
+        return Err("翻译请求已过期，请重试".to_string());
     };
     let app_clone = app.clone();
     let state_arc = state.inner().clone();

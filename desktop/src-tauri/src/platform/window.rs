@@ -196,6 +196,25 @@ pub fn show_no_activate(window: &WebviewWindow) -> Result<(), String> {
     window.show().map_err(|e| e.to_string())
 }
 
+/// Counterpart to `show_no_activate`: windows shown through raw Win32 never update tao's
+/// cached visibility flag, so `WebviewWindow::hide()` sees no change and does nothing.
+#[cfg(windows)]
+pub fn hide_no_activate(window: &WebviewWindow) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+    let raw = window.hwnd().map_err(|e| format!("window has no HWND: {e}"))?;
+    unsafe {
+        let _ = ShowWindow(HWND(raw.0), SW_HIDE);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn hide_no_activate(window: &WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
