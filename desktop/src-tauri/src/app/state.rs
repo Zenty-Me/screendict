@@ -150,6 +150,7 @@ pub struct AppState {
     pub settings_write_lock: Arc<Mutex<()>>,
     pub settings_read_only: AtomicBool,
     pub vocab_read_only: AtomicBool,
+    pub update_in_progress: AtomicBool,
     pub vocab_load_error: Mutex<String>,
     pub quick_open_seq: AtomicU64,
     pub quick_auto_repositioning: Mutex<Option<Instant>>,
@@ -231,6 +232,7 @@ impl AppState {
             settings_write_lock,
             settings_read_only: AtomicBool::new(settings_read_only),
             vocab_read_only: AtomicBool::new(vocab_read_only),
+            update_in_progress: AtomicBool::new(false),
             vocab_load_error: Mutex::new(vocab_load_error),
             quick_open_seq: AtomicU64::new(0),
             quick_auto_repositioning: Mutex::new(None),
@@ -426,20 +428,29 @@ pub(crate) fn selection_cancel_matches(
 }
 
 pub fn parse_data_dir_arg() -> Option<PathBuf> {
-    let mut args = std::env::args_os().skip(1);
+    parse_data_dir_args(std::env::args_os().skip(1))
+}
+
+fn parse_data_dir_args<I>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
-        if s == "--data-dir" {
-            if let Some(val) = args.next() {
-                let p = PathBuf::from(val);
-                if !p.as_os_str().is_empty() {
-                    return Some(p);
-                }
-            }
+        let candidate = if s == "--data-dir" {
+            args.next().map(PathBuf::from)
         } else if let Some(rest) = s.strip_prefix("--data-dir=") {
-            if !rest.is_empty() {
-                return Some(PathBuf::from(rest));
+            if rest.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(rest))
             }
+        } else {
+            None
+        };
+        if let Some(path) = candidate.filter(|path| !path.as_os_str().is_empty()) {
+            return Some(std::path::absolute(&path).unwrap_or(path));
         }
     }
     None
@@ -460,6 +471,31 @@ pub fn protocol_url(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_dir_arg_is_absolutized() {
+        use std::ffi::OsString;
+
+        let relative = parse_data_dir_args(vec![
+            OsString::from("--data-dir"),
+            OsString::from("relative-data"),
+        ])
+        .unwrap();
+        assert!(relative.is_absolute());
+        assert!(relative.ends_with("relative-data"));
+
+        let equals = parse_data_dir_args(vec![OsString::from("--data-dir=relative-data")]).unwrap();
+        assert!(equals.is_absolute());
+        assert!(equals.ends_with("relative-data"));
+
+        let absolute = std::path::absolute("abs-data").unwrap();
+        let parsed = parse_data_dir_args(vec![
+            OsString::from("--data-dir"),
+            absolute.as_os_str().to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(parsed, absolute);
+    }
 
     #[test]
     fn capture_generation_guards_newer_capture_and_cancel() {

@@ -186,6 +186,7 @@ export interface UpdateCheckResult {
   hasUpdate: boolean;
   releaseUrl: string;
   releaseNotes: string;
+  canAutoUpdate: boolean;
 }
 
 export interface QuickOpenedEvent {

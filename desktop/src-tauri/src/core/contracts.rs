@@ -331,6 +331,7 @@ pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
     pub has_update: bool,
+    pub can_auto_update: bool,
     pub release_url: String,
     pub release_notes: String,
 }

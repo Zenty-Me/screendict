@@ -15,7 +15,7 @@ pub use fallback::FallbackSentenceProvider;
 pub use google_translate::GoogleTranslateProvider;
 pub use http::HttpTransport;
 pub use openai::{test_connection, OpenAiSentenceProvider};
-pub use updater::{check_for_update, parse_latest_release, parse_version};
+pub use updater::{check_for_update, download_update, parse_latest_release, parse_version};
 pub use youdao_audio::YoudaoAudioProvider;
 pub use youdao_sentence::{GetUserId, SetUserId, YoudaoSentenceProvider};
 pub use youdao_word::YoudaoWordProvider;

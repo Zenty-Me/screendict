@@ -2,8 +2,8 @@
 
 ## Directory Layout
 - `desktop/src-tauri/src/core/`: Pure logic, schema v1 JSON persistence (`settings.json`, `vocab.json`, `lookup-cache.json`), SM-2 scheduling, text rules, paragraph layout grouping, and `LookupCoordinator` (LRU 200 + 24h stale cache + flight deduplication/cancellation). Must NOT depend on Tauri, reqwest, or platform UI.
-- `desktop/src-tauri/src/net/`: Shared `reqwest` HTTP client (loopback bypasses proxy), Youdao dictionary/webtranslate/audio, Google Translate gtx, Google->Youdao fallback with cooldown, OpenAI-compatible sentence/paragraph translator (with `<think>` stripping), and GitHub Releases update checker.
-- `desktop/src-tauri/src/platform/`: Windows native capture (cursor monitor BGRA + PNG encode), WinRT OCR (`Windows.Media.Ocr`), Win32 non-activating window helper (`WS_EX_NOACTIVATE` / `WM_MOUSEACTIVATE`), monitor geometry/cursor helpers, HKCU Run startup registration, VK/modifier <-> Tauri shortcut conversion, plus clean compile stubs on non-Windows targets.
+- `desktop/src-tauri/src/net/`: Shared `reqwest` HTTP client (loopback bypasses proxy), Youdao dictionary/webtranslate/audio, Google Translate gtx, Google->Youdao fallback with cooldown, OpenAI-compatible sentence/paragraph translator (with `<think>` stripping), and GitHub Releases update checker plus bounded asset download and SHA-256 verification.
+- `desktop/src-tauri/src/platform/`: Windows native capture (cursor monitor BGRA + PNG encode), WinRT OCR (`Windows.Media.Ocr`), Win32 non-activating window helper (`WS_EX_NOACTIVATE` / `WM_MOUSEACTIVATE`), monitor geometry/cursor helpers, HKCU Run startup registration, VK/modifier <-> Tauri shortcut conversion, self-update staging/swap/relaunch, plus clean compile stubs on non-Windows targets.
 - `desktop/src-tauri/src/app/`: Tauri v2 application wiring: tray icon/menu, global shortcuts, single-instance guard, `screendict` custom URI protocol (`/frame/{id}`, `/crop/{id}`, `/audio/{key}`), multi-window lifecycle, and IPC command handlers.
 - `desktop/src/`: Vite + Vanilla TypeScript + CSS frontend, routed via `?view=selection|popup|inplace|quick|review|settings`, sharing one `LookupCard` component.
 
@@ -36,6 +36,7 @@ All Rust IPC types live in `src/core/contracts.rs` (`#[serde(rename_all = "camel
 - `settings_get_info()` -> `AppInfo`
 - `settings_test_openai({ baseUrl, apiKey, model, timeoutMs })` -> `OpenAiTestResult`
 - `update_check()` -> `UpdateCheckResult`
+- `update_install()` -> `void`
 - `open_external_url({ url })` -> `void`
 
 ### Events (`listen`)

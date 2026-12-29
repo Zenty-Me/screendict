@@ -131,7 +131,7 @@ ScreenDict is **not a fully offline translator**. Local vs. network boundaries a
 - **Local storage & caches**:
   - Settings, vocabulary, 24-hour lookup cache, and logs are stored in `%APPDATA%\screendict\` (see [Data Directory & Configuration (Chinese)](docs/configuration.md)).
   - Pronunciation MP3 files are cached in `%TEMP%\screendict\`.
-- **No accounts or telemetry**: No user accounts, no cloud sync, no telemetry, no self-hosted server, and no auto-updater. Because Youdao endpoints are unofficial, rate limits or upstream changes may occur; a 24-hour local cache is available as fallback during network errors.
+- **No accounts or telemetry**: No user accounts, no cloud sync, no telemetry, no self-hosted server, and no background silent auto-updates; updates are only checked manually in Settings, where the app downloads, verifies, and installs them. Because Youdao endpoints are unofficial, rate limits or upstream changes may occur; a 24-hour local cache is available as fallback during network errors.
 
 ## FAQ
 

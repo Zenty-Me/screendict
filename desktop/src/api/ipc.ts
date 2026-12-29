@@ -161,6 +161,10 @@ export function updateCheck(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("update_check");
 }
 
+export function updateInstall(): Promise<void> {
+  return invoke<void>("update_install");
+}
+
 export function openExternalUrl(url: string): Promise<void> {
   return invoke<void>("open_external_url", { url });
 }

@@ -196,6 +196,88 @@ pub fn get_backup_path(target_exe: &Path) -> PathBuf {
     PathBuf::from(format!("{}.bak", target_exe.to_string_lossy()))
 }
 
+fn stage_write_error(error: &std::io::Error) -> String {
+    format!("写入更新文件失败，请检查安装目录写入权限后重试: {error}")
+}
+
+/// Writes verified update bytes to the adjacent `.update.exe` path and flushes them to disk.
+/// The partial staged file is removed if writing fails.
+pub fn stage_update_exe(target_exe: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+
+    let staged = get_staged_path(target_exe);
+    let mut file = fs::File::create(&staged).map_err(|error| stage_write_error(&error))?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&staged);
+        return Err(stage_write_error(&error));
+    }
+    Ok(staged)
+}
+
+fn build_apply_update_command(
+    staged_exe: &Path,
+    target_exe: &Path,
+    pid: u32,
+    data_dir: Option<&Path>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(staged_exe);
+    command
+        .arg("--apply-update")
+        .arg(pid.to_string())
+        .arg(target_exe);
+    if let Some(dir) = data_dir {
+        command.arg("--data-dir").arg(dir);
+    }
+    command.arg("--updated-from").arg(env!("CARGO_PKG_VERSION"));
+    if let Some(parent) = staged_exe.parent() {
+        command.current_dir(parent);
+    }
+    command
+}
+
+/// Launches the staged updater and removes the staged file when spawning fails.
+pub fn launch_staged_update(
+    staged_exe: &Path,
+    target_exe: &Path,
+    pid: u32,
+    data_dir: Option<&Path>,
+) -> Result<(), String> {
+    match build_apply_update_command(staged_exe, target_exe, pid, data_dir).spawn() {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(staged_exe);
+            Err(format!(
+                "启动更新程序失败，请检查安装目录写入权限后重试: {error}"
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_update_error_dialog(message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+    };
+
+    let title: Vec<u16> = "ScreenDict 更新".encode_utf16().chain(Some(0)).collect();
+    let body: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_update_error_dialog(message: &str) {
+    eprintln!("ScreenDict update failed: {message}");
+}
+
 fn run_apply_update(
     apply: &ApplyUpdateArgs,
     data_dir: Option<&Path>,
@@ -213,10 +295,14 @@ fn run_apply_update(
 
     if let Err(error) = wait_for_old_process(apply.pid, &target_exe, WAIT_OLD_PROCESS_MS) {
         eprintln!("self-update aborted: {error}");
+        show_update_error_dialog(&format!(
+            "自动更新中止：旧版本进程未能在 {} 秒内退出。\n请手动关闭 ScreenDict 后重新检查更新。\n详细信息：{error}",
+            WAIT_OLD_PROCESS_MS / 1000
+        ));
         return 1;
     }
 
-    swap_and_launch(
+    match swap_and_launch(
         &current_exe,
         &target_exe,
         data_dir,
@@ -224,7 +310,13 @@ fn run_apply_update(
         SWAP_RETRY_ATTEMPTS,
         SWAP_RETRY_DELAY_MS,
         launch_target,
-    )
+    ) {
+        Ok(()) => 0,
+        Err(message) => {
+            show_update_error_dialog(&message);
+            1
+        }
+    }
 }
 
 fn swap_and_launch<F>(
@@ -235,20 +327,40 @@ fn swap_and_launch<F>(
     retry_attempts: u32,
     retry_delay_ms: u64,
     launch: F,
-) -> i32
+) -> Result<(), String>
 where
     F: Fn(&Path, Option<&Path>, Option<&str>, bool) -> bool,
 {
+    let parent = target_exe
+        .parent()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+
     if let Err(error) = try_swap_files(staged_exe, target_exe, retry_attempts, retry_delay_ms) {
         eprintln!("self-update swap failed: {error}");
-        if error.rollback_ok && target_exe.is_file() {
-            let _ = launch(target_exe, data_dir, None, false);
-        }
-        return 1;
+        let relaunched = error.rollback_ok
+            && target_exe.is_file()
+            && launch(target_exe, data_dir, None, true);
+        return Err(if relaunched {
+            format!(
+                "自动更新替换文件失败，已保留原版本并重新启动。\n安装目录：{parent}\n原因：{}",
+                error.message
+            )
+        } else if error.rollback_ok && target_exe.is_file() {
+            format!(
+                "自动更新替换文件失败，已保留原版本，但重新启动失败，请手动启动 ScreenDict。\n安装目录：{parent}\n原因：{}",
+                error.message
+            )
+        } else {
+            format!(
+                "自动更新替换文件失败，且未能恢复原版本，请前往 GitHub 发布页手动下载覆盖安装。\n安装目录：{parent}\n原因：{}",
+                error.message
+            )
+        });
     }
 
     if launch(target_exe, data_dir, updated_from, true) {
-        return 0;
+        return Ok(());
     }
 
     eprintln!("self-update launch failed after swap; rolling back");
@@ -265,9 +377,25 @@ where
         false
     };
     if rollback_ok && target_exe.is_file() {
-        let _ = launch(target_exe, data_dir, None, false);
+        let relaunched = launch(target_exe, data_dir, None, true);
+        return Err(if relaunched {
+            format!(
+                "自动更新启动新版本失败，已恢复原版本并重新启动。\n安装目录：{parent}"
+            )
+        } else {
+            format!(
+                "自动更新启动新版本失败，已恢复原版本，但重新启动失败，请手动启动 ScreenDict。\n安装目录：{parent}"
+            )
+        });
     }
-    1
+    let backup_hint = if backup_path.is_file() {
+        format!("旧版本备份位于：{}", backup_path.display())
+    } else {
+        "未找到旧版本备份，请前往 GitHub 发布页手动下载安装。".to_string()
+    };
+    Err(format!(
+        "自动更新启动新版本失败，且自动回滚失败。\n安装目录：{parent}\n{backup_hint}"
+    ))
 }
 
 fn build_launch_command(
@@ -808,6 +936,74 @@ mod tests {
     }
 
     #[test]
+    fn stage_update_writes_adjacent_staged_exe_and_cleans_up_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+
+        let staged = stage_update_exe(&target, b"new-binary").unwrap();
+        assert_eq!(staged, get_staged_path(&target));
+        assert_eq!(fs::read(&staged).unwrap(), b"new-binary");
+
+        let missing_dir_target = dir.path().join("missing").join("ScreenDict.exe");
+        let error = stage_update_exe(&missing_dir_target, b"new").unwrap_err();
+        assert!(error.contains("写入更新文件失败"));
+        assert!(!get_staged_path(&missing_dir_target).exists());
+    }
+
+    #[test]
+    fn apply_update_command_forwards_exact_args() {
+        let staged = Path::new(r"C:\Apps\ScreenDict.update.exe");
+        let target = Path::new(r"C:\Apps\ScreenDict.exe");
+
+        let command =
+            build_apply_update_command(staged, target, 4242, Some(Path::new(r"C:\Data")));
+        assert_eq!(command.get_program(), staged.as_os_str());
+        let command_args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            command_args,
+            vec![
+                "--apply-update",
+                "4242",
+                r"C:\Apps\ScreenDict.exe",
+                "--data-dir",
+                r"C:\Data",
+                "--updated-from",
+                env!("CARGO_PKG_VERSION"),
+            ]
+        );
+
+        let without_data = build_apply_update_command(staged, target, 7, None);
+        let args: Vec<String> = without_data
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--apply-update",
+                "7",
+                r"C:\Apps\ScreenDict.exe",
+                "--updated-from",
+                env!("CARGO_PKG_VERSION"),
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_failure_removes_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+        let staged = stage_update_exe(&target, b"not an executable").unwrap();
+
+        let error = launch_staged_update(&staged, &target, std::process::id(), None).unwrap_err();
+        assert!(error.contains("启动更新程序失败"));
+        assert!(!staged.exists());
+    }
+
+    #[test]
     fn staged_and_backup_paths_follow_legacy_naming() {
         assert_eq!(
             get_staged_path(Path::new(r"C:\Apps\ScreenDict.exe")),
@@ -951,7 +1147,7 @@ mod tests {
         fs::write(&staged, b"new").unwrap();
 
         let launches = RefCell::new(Vec::<(PathBuf, Vec<u8>, Option<PathBuf>, Option<String>, bool)>::new());
-        let exit_code = swap_and_launch(
+        let error = swap_and_launch(
             &staged,
             &target,
             Some(Path::new(r"C:\Data")),
@@ -969,9 +1165,10 @@ mod tests {
                 ));
                 content == b"old"
             },
-        );
+        )
+        .unwrap_err();
 
-        assert_eq!(exit_code, 1);
+        assert!(error.contains("已恢复原版本并重新启动"), "{error}");
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert!(!backup.exists());
         let launches = launches.into_inner();
@@ -983,7 +1180,39 @@ mod tests {
         assert_eq!(launches[1].1, b"old");
         assert_eq!(launches[1].2, Some(PathBuf::from(r"C:\Data")));
         assert_eq!(launches[1].3, None);
-        assert!(!launches[1].4);
+        assert!(launches[1].4);
+    }
+
+    #[test]
+    fn swap_failure_returns_error_and_relaunches_old_binary_with_cleanup() {
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+        let staged = dir.path().join("ScreenDict.update.exe");
+        fs::write(&target, b"old").unwrap();
+
+        let launches = RefCell::new(Vec::<(PathBuf, bool)>::new());
+        let error = swap_and_launch(
+            &staged,
+            &target,
+            None,
+            None,
+            1,
+            0,
+            |exe, _, _, cleanup_update| {
+                launches.borrow_mut().push((exe.to_path_buf(), cleanup_update));
+                true
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.contains("已保留原版本并重新启动"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let launches = launches.into_inner();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].0, target);
+        assert!(launches[0].1);
     }
 
     #[test]
@@ -995,7 +1224,7 @@ mod tests {
         fs::write(&target, b"old").unwrap();
         fs::write(&staged, b"new").unwrap();
 
-        let exit_code = swap_and_launch(
+        let result = swap_and_launch(
             &staged,
             &target,
             None,
@@ -1005,7 +1234,7 @@ mod tests {
             |exe, _, _, cleanup_update| fs::read(exe).ok().as_deref() == Some(b"new") && cleanup_update,
         );
 
-        assert_eq!(exit_code, 0);
+        assert!(result.is_ok());
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert_eq!(fs::read(&backup).unwrap(), b"old");
     }

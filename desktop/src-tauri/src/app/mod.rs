@@ -373,6 +373,12 @@ fn ok_bytes(mime: &str, bytes: Vec<u8>) -> Response<Vec<u8>> {
 
 pub fn run() {
     let custom_data_dir = parse_data_dir_arg();
+    let updated_from = crate::platform::self_update::parse_startup_args(
+        std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned()),
+    )
+    .updated_from;
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -413,6 +419,7 @@ pub fn run() {
             commands::settings_get_info,
             commands::settings_test_openai,
             commands::update_check,
+            commands::update_install,
             commands::open_external_url,
         ])
         .setup(move |app| {
@@ -439,6 +446,16 @@ pub fn run() {
             let state = Arc::new(AppState::init(custom_data_dir));
             app.manage(state.clone());
             setup_tray(handle)?;
+            if let Some(previous) = updated_from {
+                if let Some(tray) = handle.tray_by_id("main-tray") {
+                    let tooltip = format!(
+                        "ScreenDict v{}（已从 v{} 更新）",
+                        env!("CARGO_PKG_VERSION"),
+                        previous.trim()
+                    );
+                    let _ = tray.set_tooltip(Some(tooltip));
+                }
+            }
             crate::platform::self_update::maybe_spawn_update_cleanup();
             let settings = state.current_settings();
             if let Err(err) = register_hotkeys(handle, &state, &settings) {

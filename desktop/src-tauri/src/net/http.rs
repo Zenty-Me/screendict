@@ -37,6 +37,13 @@ impl HttpResponseData {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedDownloadError {
+    TooLarge,
+    RedirectBlocked,
+    Request(ErrorCode),
+}
+
 /// Shared HTTP transport with two pooled reqwest clients:
 /// the default client honors the system proxy, while loopback hosts always bypass it so local
 /// Ollama / LM Studio keep working when a system proxy is enabled.
@@ -186,6 +193,34 @@ fn build_client(no_proxy: bool, connect_timeout_ms: u64) -> reqwest::Client {
         builder = builder.no_proxy();
     }
     builder.build().expect("failed to build HTTP client")
+}
+
+fn build_update_download_client(
+    connect_timeout_ms: u64,
+    allow_redirect_url: fn(&str) -> bool,
+) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(connect_timeout_ms))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            let previous_schemes: Vec<&str> = attempt
+                .previous()
+                .iter()
+                .map(|url| url.scheme())
+                .collect();
+            if let Err(reason) = validate_redirect_hop(
+                &previous_schemes,
+                attempt.url(),
+                attempt.previous().len(),
+            ) {
+                return attempt.error(reason);
+            }
+            if !allow_redirect_url(attempt.url().as_str()) {
+                return attempt.error("redirect to disallowed update host");
+            }
+            attempt.follow()
+        }))
+        .build()
+        .expect("failed to build HTTP client")
 }
 
 impl HttpTransport {
@@ -367,6 +402,122 @@ impl HttpTransport {
         )
         .await
     }
+
+    /// Streams a GET response with a hard body limit and redirect-host allowlist.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_bounded(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        connect_timeout_ms: u64,
+        total_timeout_ms: u64,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+        allow_redirect_url: fn(&str) -> bool,
+    ) -> Result<HttpResponseData, BoundedDownloadError> {
+        let started = Instant::now();
+        if cancel.is_cancelled() {
+            return Err(BoundedDownloadError::Request(ErrorCode::Timeout));
+        }
+
+        let connect = if connect_timeout_ms == 0 {
+            DEFAULT_CONNECT_TIMEOUT_MS
+        } else {
+            connect_timeout_ms
+        };
+        let total = if total_timeout_ms == 0 {
+            DEFAULT_TOTAL_TIMEOUT_MS
+        } else {
+            total_timeout_ms
+        };
+        let connect = connect.min(total);
+
+        let client = build_update_download_client(connect, allow_redirect_url);
+        let mut builder = client
+            .request(Method::GET, url)
+            .timeout(Duration::from_millis(total));
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
+            .build()
+            .map_err(|_| BoundedDownloadError::Request(ErrorCode::Network))?;
+
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(BoundedDownloadError::Request(ErrorCode::Timeout));
+            }
+            result = client.execute(request) => result,
+        };
+        let mut response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                if err.is_redirect() {
+                    return Err(BoundedDownloadError::RedirectBlocked);
+                }
+                let error = classify_reqwest_error(&err, started.elapsed(), total);
+                return Err(BoundedDownloadError::Request(error));
+            }
+        };
+
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes as u64)
+        {
+            return Err(BoundedDownloadError::TooLarge);
+        }
+
+        let mut body = Vec::new();
+        loop {
+            let chunk_future = response.chunk();
+            tokio::pin!(chunk_future);
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(BoundedDownloadError::Request(ErrorCode::Timeout));
+                }
+                result = &mut chunk_future => result,
+            };
+            match chunk {
+                Ok(Some(bytes)) => {
+                    if !append_bounded_body(&mut body, &bytes, max_bytes) {
+                        return Err(BoundedDownloadError::TooLarge);
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let error = classify_reqwest_error(&err, started.elapsed(), total);
+                    return Err(BoundedDownloadError::Request(error));
+                }
+            }
+        }
+
+        Ok(HttpResponseData {
+            status,
+            content_type,
+            body,
+            error: classify_status(status),
+            net_ms: elapsed_ms(started),
+        })
+    }
+}
+
+fn append_bounded_body(body: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+    match body.len().checked_add(chunk.len()) {
+        Some(total) if total <= max_bytes => {
+            body.extend_from_slice(chunk);
+            true
+        }
+        _ => false,
+    }
 }
 
 impl Default for HttpTransport {
@@ -465,6 +616,10 @@ pub fn sha256_hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +693,15 @@ mod tests {
         assert_eq!(classify_status(500), ErrorCode::Network);
         assert_eq!(classify_status(503), ErrorCode::Network);
         assert_eq!(classify_status(302), ErrorCode::HttpRejected);
+    }
+
+    #[test]
+    fn bounded_body_append_enforces_limit() {
+        let mut body = Vec::new();
+        assert!(append_bounded_body(&mut body, b"ab", 4));
+        assert!(append_bounded_body(&mut body, b"cd", 4));
+        assert!(!append_bounded_body(&mut body, b"e", 4));
+        assert_eq!(body, b"abcd");
     }
 
     #[test]

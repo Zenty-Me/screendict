@@ -6,6 +6,7 @@ import {
   settingsSave,
   settingsTestOpenAi,
   updateCheck,
+  updateInstall,
 } from "../api/ipc";
 import {
   chordFromEvent,
@@ -102,6 +103,9 @@ export function mountSettings(root: HTMLElement): void {
   let pendingAutoCheckUpdate = false;
   let updateResult: UpdateCheckResult | null = null;
   let updateError: string | null = null;
+  let installingUpdate = false;
+  let updateStatus: string | null = null;
+  let installError: string | null = null;
 
   function updateSaveButton(): void {
     saveBtn.disabled = loading || saving || !draft;
@@ -263,12 +267,12 @@ export function mountSettings(root: HTMLElement): void {
     const updateText = h("div", "setting-text");
     updateText.append(
       h("div", "setting-label", "检查更新"),
-      h("div", "setting-desc", "从 GitHub Releases 获取最新版本信息"),
+      h("div", "setting-desc", "从 GitHub Releases 检查、校验并安装新版本"),
     );
     const updateControl = h("div", "setting-control update-control");
     const checkBtn = h("button", "btn btn-secondary btn-sm");
     checkBtn.type = "button";
-    checkBtn.disabled = checkingUpdate;
+    checkBtn.disabled = checkingUpdate || installingUpdate;
     checkBtn.append(iconSvg(ICON_REFRESH, 14), h("span", "", checkingUpdate ? "检查中…" : "检查更新"));
     checkBtn.addEventListener("click", () => void checkUpdate());
     updateControl.appendChild(checkBtn);
@@ -287,15 +291,49 @@ export function mountSettings(root: HTMLElement): void {
       if (updateResult.releaseNotes.trim()) {
         box.appendChild(h("div", "update-notes", updateResult.releaseNotes));
       }
-      if (updateResult.hasUpdate && updateResult.releaseUrl) {
-        const dlBtn = h("button", "btn btn-primary btn-sm", "前往 GitHub 下载");
-        dlBtn.type = "button";
-        dlBtn.addEventListener("click", () => {
-          void openExternalUrl(updateResult!.releaseUrl).catch((err) => {
-            toast(`打开链接失败：${errorDetail(err)}`, "error");
+      if (updateResult.hasUpdate) {
+        const actions = h("div", "update-actions");
+        if (updateResult.canAutoUpdate) {
+          const installBtn = h(
+            "button",
+            "btn btn-primary btn-sm",
+            installingUpdate ? "正在更新…" : "立即更新",
+          );
+          installBtn.type = "button";
+          installBtn.disabled = installingUpdate || checkingUpdate;
+          installBtn.addEventListener("click", () => void installUpdate());
+          actions.appendChild(installBtn);
+        }
+        if (updateResult.releaseUrl) {
+          const dlBtn = h(
+            "button",
+            `btn ${updateResult.canAutoUpdate ? "btn-secondary" : "btn-primary"} btn-sm`,
+            "前往 GitHub 下载",
+          );
+          dlBtn.type = "button";
+          dlBtn.addEventListener("click", () => {
+            void openExternalUrl(updateResult!.releaseUrl).catch((err) => {
+              toast(`打开链接失败：${errorDetail(err)}`, "error");
+            });
           });
-        });
-        box.appendChild(dlBtn);
+          actions.appendChild(dlBtn);
+        }
+        if (actions.childElementCount > 0) box.appendChild(actions);
+        if (!updateResult.canAutoUpdate) {
+          box.appendChild(
+            h(
+              "div",
+              "update-hint",
+              "此版本未提供自动更新校验信息，请前往 GitHub 手动下载安装。",
+            ),
+          );
+        }
+        if (updateStatus) {
+          box.appendChild(h("div", "update-status", updateStatus));
+        }
+        if (installError) {
+          box.appendChild(h("div", "update-error", `更新失败：${installError}`));
+        }
       }
       aboutRows.push(box);
     }
@@ -632,10 +670,12 @@ export function mountSettings(root: HTMLElement): void {
   }
 
   async function checkUpdate(): Promise<void> {
-    if (checkingUpdate) return;
+    if (checkingUpdate || installingUpdate) return;
     checkingUpdate = true;
     updateError = null;
     updateResult = null;
+    installError = null;
+    updateStatus = null;
     renderBody();
     try {
       updateResult = await updateCheck();
@@ -643,6 +683,24 @@ export function mountSettings(root: HTMLElement): void {
       updateError = errorDetail(err);
     }
     checkingUpdate = false;
+    renderBody();
+  }
+
+  async function installUpdate(): Promise<void> {
+    if (installingUpdate) return;
+    installingUpdate = true;
+    installError = null;
+    updateStatus = "正在下载并安装更新，完成后将自动重启…";
+    renderBody();
+    try {
+      await updateInstall();
+      updateStatus = "更新已下载，正在重启…";
+      installingUpdate = false;
+    } catch (err) {
+      installingUpdate = false;
+      updateStatus = null;
+      installError = errorDetail(err);
+    }
     renderBody();
   }
 

@@ -23,9 +23,10 @@ use crate::core::contracts::{
 use crate::core::paragraph_layout::group_paragraphs;
 use crate::core::review_schedule;
 use crate::core::text_rules::{classify, clean_ocr_text, is_capture_dictionary_word, normalize_word_key};
-use crate::net::{check_for_update, test_connection};
+use crate::net::{check_for_update, download_update, test_connection};
 use crate::platform::capture::{crop_frame, monitor_at_point};
 use crate::platform::hotkey::MOD_SHIFT;
+use crate::platform::self_update::{launch_staged_update, stage_update_exe};
 use crate::platform::startup::set_run_at_startup;
 use crate::platform::window::clamp_to_work_area;
 
@@ -1208,6 +1209,52 @@ pub async fn update_check(state: State<'_, Arc<AppState>>) -> Result<UpdateCheck
     check_for_update(&state.http, env!("CARGO_PKG_VERSION"), CancellationToken::new())
         .await
         .map_err(|code| code.user_message_zh().to_string())
+}
+
+#[tauri::command]
+pub async fn update_install(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if state.update_in_progress.swap(true, Ordering::SeqCst) {
+        return Err("正在更新中，请稍候".to_string());
+    }
+    match install_update(&app, state.inner()).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            state.update_in_progress.store(false, Ordering::SeqCst);
+            Err(error)
+        }
+    }
+}
+
+async fn install_update(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
+    let http = state.http.clone();
+    let custom_data_dir = state.custom_data_dir.clone();
+    let bytes = download_update(&http, env!("CARGO_PKG_VERSION"), CancellationToken::new()).await?;
+
+    let current_exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {e}"))?;
+    let target_exe = std::path::absolute(&current_exe).unwrap_or(current_exe);
+    let staged = stage_update_exe(&target_exe, &bytes)?;
+    launch_staged_update(
+        &staged,
+        &target_exe,
+        std::process::id(),
+        custom_data_dir.as_deref(),
+    )?;
+
+    let app_handle = app.clone();
+    let scheduled = std::thread::Builder::new()
+        .name("screendict-update-exit".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            app_handle.exit(0);
+        })
+        .is_ok();
+    if !scheduled {
+        app.exit(0);
+    }
+    Ok(())
 }
 
 #[tauri::command]
