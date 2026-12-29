@@ -4,5 +4,6 @@
 pub mod capture;
 pub mod hotkey;
 pub mod ocr;
+pub mod self_update;
 pub mod startup;
 pub mod window;

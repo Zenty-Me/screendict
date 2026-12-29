@@ -78,8 +78,10 @@ impl GoogleTranslateProvider {
             decode_ms: 0.0,
         };
 
+        // The legacy gtx client is currently throttled with HTTP 429; dict-chrome-ex returns the
+        // same gtx response shape.
         let url = format!(
-            "{}/translate_a/single?client=gtx&sl=auto&tl={}&dt=t",
+            "{}/translate_a/single?client=dict-chrome-ex&sl=auto&tl={}&dt=t",
             self.base_url,
             encode_component(target_lang)
         );
