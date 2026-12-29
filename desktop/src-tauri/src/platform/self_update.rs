@@ -24,8 +24,8 @@ pub struct StartupArgs {
     pub updated_from: Option<String>,
 }
 
-/// Handles legacy v1.3.10 `--apply-update` handoff and otherwise schedules cleanup of stale
-/// update artifacts. Returns an exit code only for `--apply-update` invocations.
+/// Handles legacy v1.3.10 `--apply-update` handoff. Returns an exit code only for
+/// `--apply-update` invocations; normal startup never deletes update artifacts.
 pub fn run_startup() -> Option<i32> {
     let parsed = parse_startup_args(
         std::env::args_os()
@@ -42,10 +42,30 @@ pub fn run_startup() -> Option<i32> {
             parsed.updated_from.as_deref(),
         ));
     }
+    None
+}
+
+/// Spawns the deferred update-artifact cleanup only when launched with `--cleanup-update`,
+/// which the updater passes after a successful swap and the app invokes after init succeeds.
+pub fn maybe_spawn_update_cleanup() {
+    if !cleanup_requested(std::env::args_os().skip(1)) {
+        return;
+    }
     if let Ok(current_exe) = std::env::current_exe() {
         spawn_cleanup(current_exe);
     }
-    None
+}
+
+fn cleanup_requested<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter().any(|arg| {
+        arg.as_ref()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("--cleanup-update")
+    })
 }
 
 pub fn parse_startup_args<I>(args: I) -> StartupArgs
@@ -89,7 +109,7 @@ where
                     }
                 }
             }
-            // Accepted for legacy parity; normal startup always cleans up artifacts.
+            // Cleanup is gated separately in maybe_spawn_update_cleanup().
             "--cleanup-update" => {}
             _ => {
                 if lower.starts_with("--data-dir=") {
@@ -116,19 +136,22 @@ fn next_value(argv: &[String], index: &mut usize) -> Option<String> {
 /// Ensures `--apply-update` can only overwrite `target_exe` from its own adjacent
 /// `<exe_without_ext>.update.exe` helper.
 pub fn is_valid_apply_target(current_exe: &Path, target_exe: &Path) -> bool {
-    let Some(current) = normalized_absolute(current_exe) else {
-        return false;
-    };
     let Some(target) = normalized_absolute(target_exe) else {
         return false;
     };
-    if !target.to_string_lossy().to_ascii_lowercase().ends_with(".exe") {
+    let Some(current_key) = normalize_path_key(current_exe) else {
+        return false;
+    };
+    let Some(target_key) = normalize_path_key(&target) else {
+        return false;
+    };
+    if !target_key.ends_with(".exe") {
         return false;
     }
-    let expected_staged = get_staged_path(&target);
-    current
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&expected_staged.to_string_lossy())
+    let Some(expected_staged_key) = normalize_path_key(&get_staged_path(&target)) else {
+        return false;
+    };
+    current_key == expected_staged_key
 }
 
 fn normalized_absolute(path: &Path) -> Option<PathBuf> {
@@ -136,6 +159,28 @@ fn normalized_absolute(path: &Path) -> Option<PathBuf> {
         return None;
     }
     std::path::absolute(path).ok()
+}
+
+fn normalize_path_key(path: &Path) -> Option<String> {
+    let absolute = normalized_absolute(path)?;
+    let mut text = absolute.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        const VERBATIM_UNC_PREFIX: &str = r"\\?\UNC\";
+        const VERBATIM_PREFIX: &str = r"\\?\";
+        if text
+            .get(..VERBATIM_UNC_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VERBATIM_UNC_PREFIX))
+        {
+            text = format!("\\\\{}", &text[VERBATIM_UNC_PREFIX.len()..]);
+        } else if text
+            .get(..VERBATIM_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VERBATIM_PREFIX))
+        {
+            text = text[VERBATIM_PREFIX.len()..].to_string();
+        }
+    }
+    Some(text.to_ascii_lowercase())
 }
 
 pub fn get_staged_path(target_exe: &Path) -> PathBuf {
@@ -166,37 +211,71 @@ fn run_apply_update(
         return 2;
     };
 
-    let process_name = target_exe
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    wait_for_old_process(apply.pid, &process_name, WAIT_OLD_PROCESS_MS);
+    if let Err(error) = wait_for_old_process(apply.pid, &target_exe, WAIT_OLD_PROCESS_MS) {
+        eprintln!("self-update aborted: {error}");
+        return 1;
+    }
 
-    if let Err(error) = try_swap_files(
+    swap_and_launch(
         &current_exe,
         &target_exe,
+        data_dir,
+        updated_from,
         SWAP_RETRY_ATTEMPTS,
         SWAP_RETRY_DELAY_MS,
-    ) {
+        launch_target,
+    )
+}
+
+fn swap_and_launch<F>(
+    staged_exe: &Path,
+    target_exe: &Path,
+    data_dir: Option<&Path>,
+    updated_from: Option<&str>,
+    retry_attempts: u32,
+    retry_delay_ms: u64,
+    launch: F,
+) -> i32
+where
+    F: Fn(&Path, Option<&Path>, Option<&str>, bool) -> bool,
+{
+    if let Err(error) = try_swap_files(staged_exe, target_exe, retry_attempts, retry_delay_ms) {
         eprintln!("self-update swap failed: {error}");
-        if target_exe.is_file() {
-            let _ = launch_target(&target_exe, data_dir, None);
+        if error.rollback_ok && target_exe.is_file() {
+            let _ = launch(target_exe, data_dir, None, false);
         }
         return 1;
     }
 
-    if launch_target(&target_exe, data_dir, updated_from) {
-        0
-    } else {
-        1
+    if launch(target_exe, data_dir, updated_from, true) {
+        return 0;
     }
+
+    eprintln!("self-update launch failed after swap; rolling back");
+    let backup_path = get_backup_path(target_exe);
+    let rollback_ok = if backup_path.is_file() {
+        restore_backup_to_target(
+            target_exe,
+            &backup_path,
+            ROLLBACK_RETRY_ATTEMPTS,
+            ROLLBACK_RETRY_DELAY_MS,
+        )
+    } else {
+        let _ = fs::remove_file(target_exe);
+        false
+    };
+    if rollback_ok && target_exe.is_file() {
+        let _ = launch(target_exe, data_dir, None, false);
+    }
+    1
 }
 
-fn launch_target(
+fn build_launch_command(
     target_exe: &Path,
     data_dir: Option<&Path>,
     updated_from: Option<&str>,
-) -> bool {
+    cleanup_update: bool,
+) -> std::process::Command {
     let mut command = std::process::Command::new(target_exe);
     if let Some(dir) = data_dir {
         command.arg("--data-dir").arg(dir);
@@ -204,30 +283,47 @@ fn launch_target(
     if let Some(version) = updated_from.filter(|value| !value.trim().is_empty()) {
         command.arg("--updated-from").arg(version);
     }
+    if cleanup_update {
+        command.arg("--cleanup-update");
+    }
     if let Some(parent) = target_exe.parent() {
         command.current_dir(parent);
     }
-    command.spawn().is_ok()
+    command
+}
+
+fn launch_target(
+    target_exe: &Path,
+    data_dir: Option<&Path>,
+    updated_from: Option<&str>,
+    cleanup_update: bool,
+) -> bool {
+    build_launch_command(target_exe, data_dir, updated_from, cleanup_update)
+        .spawn()
+        .is_ok()
 }
 
 #[cfg(windows)]
-fn wait_for_old_process(pid: u32, expected_process_name: &str, timeout_ms: u64) {
-    use windows::Win32::Foundation::CloseHandle;
+fn wait_for_old_process(pid: u32, target_exe: &Path, timeout_ms: u64) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
 
-    if pid == 0 || expected_process_name.is_empty() {
-        return;
+    if pid == 0 {
+        return Ok(());
     }
+    let Some(expected_key) = normalize_path_key(target_exe) else {
+        return Ok(());
+    };
     unsafe {
         let Ok(handle) = OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
             false,
             pid,
         ) else {
-            return;
+            return Ok(());
         };
         let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
@@ -238,37 +334,132 @@ fn wait_for_old_process(pid: u32, expected_process_name: &str, timeout_ms: u64) 
             &mut len,
         )
         .is_ok()
-            && Path::new(&String::from_utf16_lossy(&buffer[..len as usize]))
-                .file_stem()
-                .is_some_and(|stem| {
-                    stem.to_string_lossy().eq_ignore_ascii_case(expected_process_name)
-                });
-        if matches {
-            let _ = WaitForSingleObject(handle, timeout_ms as u32);
+            && normalize_path_key(Path::new(&String::from_utf16_lossy(
+                &buffer[..len as usize],
+            )))
+            .is_some_and(|key| key == expected_key);
+        if !matches {
+            let _ = CloseHandle(handle);
+            return Ok(());
         }
+        let wait = WaitForSingleObject(handle, timeout_ms as u32);
         let _ = CloseHandle(handle);
+        if wait == WAIT_OBJECT_0 {
+            Ok(())
+        } else if wait == WAIT_TIMEOUT {
+            Err(format!(
+                "old process {pid} is still running after waiting {timeout_ms} ms"
+            ))
+        } else {
+            Err(format!(
+                "failed to wait for old process {pid}: WaitForSingleObject returned {}",
+                wait.0
+            ))
+        }
     }
 }
 
 #[cfg(not(windows))]
-fn wait_for_old_process(pid: u32, expected_process_name: &str, timeout_ms: u64) {
-    let _ = (pid, expected_process_name, timeout_ms);
+fn wait_for_old_process(pid: u32, target_exe: &Path, timeout_ms: u64) -> Result<(), String> {
+    let _ = (pid, target_exe, timeout_ms);
+    Ok(())
 }
 
-/// Moves `target_exe` to `target_exe.bak` and copies `staged_exe` to `target_exe`, rolling the
-/// target back if the copy fails.
+#[derive(Debug)]
+pub struct SwapError {
+    pub message: String,
+    pub rollback_ok: bool,
+}
+
+impl std::fmt::Display for SwapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (rollback {})",
+            self.message,
+            if self.rollback_ok { "ok" } else { "failed" }
+        )
+    }
+}
+
+fn get_temp_new_path(target_exe: &Path) -> PathBuf {
+    PathBuf::from(format!(
+        "{}.{}.new",
+        target_exe.to_string_lossy(),
+        std::process::id()
+    ))
+}
+
+fn restore_backup_to_target(
+    target_exe: &Path,
+    backup_path: &Path,
+    retry_attempts: u32,
+    retry_delay_ms: u64,
+) -> bool {
+    if !backup_path.is_file() {
+        return false;
+    }
+    let attempts = retry_attempts.max(1);
+    for attempt in 0..attempts {
+        let _ = fs::remove_file(target_exe);
+        if fs::rename(backup_path, target_exe).is_ok() {
+            return target_exe.is_file();
+        }
+        if attempt + 1 < attempts && retry_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(retry_delay_ms));
+        }
+    }
+    false
+}
+
+fn swap_failure(
+    target_exe: &Path,
+    backup_path: &Path,
+    moved_to_backup: bool,
+    message: String,
+) -> SwapError {
+    let needs_restore = moved_to_backup || (!target_exe.exists() && backup_path.is_file());
+    let rollback_ok = if needs_restore {
+        restore_backup_to_target(
+            target_exe,
+            backup_path,
+            ROLLBACK_RETRY_ATTEMPTS,
+            ROLLBACK_RETRY_DELAY_MS,
+        )
+    } else {
+        target_exe.is_file()
+    };
+    SwapError {
+        message,
+        rollback_ok,
+    }
+}
+
+/// Copies `staged_exe` to a same-directory temp file, moves `target_exe` to `target_exe.bak`,
+/// then commits the staged copy and rolls back on failure.
 pub fn try_swap_files(
     staged_exe: &Path,
     target_exe: &Path,
     retry_attempts: u32,
     retry_delay_ms: u64,
-) -> Result<(), String> {
+) -> Result<(), SwapError> {
     let backup_path = get_backup_path(target_exe);
+    let temp_new = get_temp_new_path(target_exe);
+
+    if let Err(error) = fs::copy(staged_exe, &temp_new) {
+        let _ = fs::remove_file(&temp_new);
+        return Err(swap_failure(
+            target_exe,
+            &backup_path,
+            false,
+            format!("failed to stage update copy: {error}"),
+        ));
+    }
+
     let mut moved_to_backup = false;
     let mut last_move_error: Option<std::io::Error> = None;
-
-    let _ = fs::remove_file(&backup_path);
-    for _ in 0..retry_attempts.max(1) {
+    let attempts = retry_attempts.max(1);
+    for attempt in 0..attempts {
         if target_exe.exists() {
             let _ = fs::remove_file(&backup_path);
             match fs::rename(target_exe, &backup_path) {
@@ -279,34 +470,37 @@ pub fn try_swap_files(
                 }
                 Err(error) => {
                     last_move_error = Some(error);
-                    std::thread::sleep(Duration::from_millis(retry_delay_ms));
-                    continue;
+                    if attempt + 1 < attempts && retry_delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(retry_delay_ms));
+                    }
                 }
             }
+        } else {
+            last_move_error = None;
+            break;
         }
-        last_move_error = None;
-        break;
     }
 
     if let Some(error) = last_move_error {
-        return Err(format!("failed to move target executable to backup: {error}"));
+        let _ = fs::remove_file(&temp_new);
+        return Err(swap_failure(
+            target_exe,
+            &backup_path,
+            moved_to_backup,
+            format!("failed to move target executable to backup: {error}"),
+        ));
     }
 
-    match fs::copy(staged_exe, target_exe) {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            if moved_to_backup && backup_path.exists() {
-                for _ in 0..ROLLBACK_RETRY_ATTEMPTS {
-                    let _ = fs::remove_file(target_exe);
-                    if fs::rename(&backup_path, target_exe).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(ROLLBACK_RETRY_DELAY_MS));
-                }
-            }
-            Err(format!("failed to copy staged executable: {error}"))
-        }
+    if let Err(error) = fs::rename(&temp_new, target_exe) {
+        let _ = fs::remove_file(&temp_new);
+        return Err(swap_failure(
+            target_exe,
+            &backup_path,
+            moved_to_backup,
+            format!("failed to move staged executable into place: {error}"),
+        ));
     }
+    Ok(())
 }
 
 fn try_delete_if_exists(path: &Path) -> bool {
@@ -408,6 +602,56 @@ mod tests {
         assert_eq!(parsed.apply_update.as_ref().map(|a| a.pid), Some(7));
         assert_eq!(parsed.data_dir, Some(PathBuf::from(r"C:\Data")));
         assert_eq!(parsed.updated_from.as_deref(), Some("1.3.10"));
+    }
+
+    #[test]
+    fn cleanup_requires_explicit_flag() {
+        assert!(!cleanup_requested(args(&[])));
+        assert!(!cleanup_requested(args(&[
+            "--data-dir",
+            r"C:\Data",
+            "--updated-from",
+            "1.3.10",
+        ])));
+        assert!(cleanup_requested(args(&["--cleanup-update"])));
+        assert!(cleanup_requested(args(&["--CLEANUP-UPDATE"])));
+    }
+
+    #[test]
+    fn launch_command_forwards_data_dir_updated_from_and_cleanup_flag() {
+        let target = Path::new(r"C:\Apps\ScreenDict.exe");
+        let command = build_launch_command(
+            target,
+            Some(Path::new(r"C:\Data")),
+            Some("1.3.10"),
+            true,
+        );
+        let command_args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            command_args,
+            vec![
+                "--data-dir",
+                r"C:\Data",
+                "--updated-from",
+                "1.3.10",
+                "--cleanup-update",
+            ]
+        );
+
+        let rollback_command = build_launch_command(
+            target,
+            Some(Path::new(r"C:\Data")),
+            None,
+            false,
+        );
+        let rollback_args: Vec<String> = rollback_command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rollback_args, vec!["--data-dir", r"C:\Data"]);
     }
 
     #[test]
@@ -527,6 +771,42 @@ mod tests {
         assert!(is_valid_apply_target(&staged, &via_parent));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn apply_target_normalizes_verbatim_drive_paths() {
+        let target = Path::new(r"C:\Apps\ScreenDict.exe");
+        let verbatim_target = Path::new(r"\\?\C:\Apps\ScreenDict.exe");
+        let verbatim_staged = Path::new(r"\\?\C:\Apps\ScreenDict.update.exe");
+
+        assert!(is_valid_apply_target(verbatim_staged, target));
+        assert!(is_valid_apply_target(
+            Path::new(r"C:\Apps\ScreenDict.update.exe"),
+            verbatim_target
+        ));
+        assert!(!is_valid_apply_target(
+            Path::new(r"\\?\C:\Other\ScreenDict.update.exe"),
+            target
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_target_normalizes_verbatim_unc_paths() {
+        let target = Path::new(r"\\server\share\Apps\ScreenDict.exe");
+        let verbatim_target = Path::new(r"\\?\UNC\server\share\Apps\ScreenDict.exe");
+        let verbatim_staged = Path::new(r"\\?\UNC\server\share\Apps\ScreenDict.update.exe");
+
+        assert!(is_valid_apply_target(verbatim_staged, target));
+        assert!(is_valid_apply_target(
+            Path::new(r"\\server\share\Apps\ScreenDict.update.exe"),
+            verbatim_target
+        ));
+        assert!(!is_valid_apply_target(
+            Path::new(r"\\?\UNC\server\share\Other\ScreenDict.update.exe"),
+            target
+        ));
+    }
+
     #[test]
     fn staged_and_backup_paths_follow_legacy_naming() {
         assert_eq!(
@@ -590,9 +870,9 @@ mod tests {
         let backup = get_backup_path(&target);
         fs::write(&target, b"old").unwrap();
 
-        let result = try_swap_files(&staged, &target, 2, 0);
+        let error = try_swap_files(&staged, &target, 2, 0).unwrap_err();
 
-        assert!(result.is_err());
+        assert!(error.rollback_ok);
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert!(!backup.exists());
     }
@@ -605,9 +885,129 @@ mod tests {
         fs::write(&target, b"old").unwrap();
         fs::create_dir(&staged).unwrap();
 
-        assert!(try_swap_files(&staged, &target, 1, 0).is_err());
+        let error = try_swap_files(&staged, &target, 1, 0).unwrap_err();
+        assert!(error.rollback_ok);
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert!(staged.is_dir());
+    }
+
+    #[test]
+    fn swap_restores_existing_backup_when_target_is_missing_and_copy_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+        let staged = dir.path().join("ScreenDict.update.exe");
+        let backup = get_backup_path(&target);
+        fs::write(&backup, b"old-backup").unwrap();
+
+        let error = try_swap_files(&staged, &target, 1, 0).unwrap_err();
+
+        assert!(error.rollback_ok);
+        assert_eq!(fs::read(&target).unwrap(), b"old-backup");
+        assert!(!backup.exists());
+        assert!(!get_temp_new_path(&target).exists());
+    }
+
+    #[test]
+    fn swap_reports_rollback_failure_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+        let staged = dir.path().join("ScreenDict.update.exe");
+        let backup = get_backup_path(&target);
+        fs::write(&staged, b"new").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("occupied"), b"block").unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("occupied"), b"old").unwrap();
+
+        let error = try_swap_files(&staged, &target, 1, 0).unwrap_err();
+
+        assert!(!error.rollback_ok);
+        assert_eq!(fs::read(backup.join("occupied")).unwrap(), b"old");
+        assert!(!get_temp_new_path(&target).exists());
+    }
+
+    #[test]
+    fn restore_backup_reports_failure_while_target_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+        let backup = get_backup_path(&target);
+        fs::write(&backup, b"old").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("busy"), b"block").unwrap();
+
+        assert!(!restore_backup_to_target(&target, &backup, 2, 0));
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+    }
+
+    #[test]
+    fn launch_failure_after_swap_rolls_back_and_relaunches_old_binary() {
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+        let staged = dir.path().join("ScreenDict.update.exe");
+        let backup = get_backup_path(&target);
+        fs::write(&target, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+
+        let launches = RefCell::new(Vec::<(PathBuf, Vec<u8>, Option<PathBuf>, Option<String>, bool)>::new());
+        let exit_code = swap_and_launch(
+            &staged,
+            &target,
+            Some(Path::new(r"C:\Data")),
+            Some("1.3.10"),
+            1,
+            0,
+            |exe, data_dir, updated_from, cleanup_update| {
+                let content = fs::read(exe).unwrap_or_default();
+                launches.borrow_mut().push((
+                    exe.to_path_buf(),
+                    content.clone(),
+                    data_dir.map(Path::to_path_buf),
+                    updated_from.map(str::to_string),
+                    cleanup_update,
+                ));
+                content == b"old"
+            },
+        );
+
+        assert_eq!(exit_code, 1);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!backup.exists());
+        let launches = launches.into_inner();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].1, b"new");
+        assert_eq!(launches[0].2, Some(PathBuf::from(r"C:\Data")));
+        assert_eq!(launches[0].3.as_deref(), Some("1.3.10"));
+        assert!(launches[0].4);
+        assert_eq!(launches[1].1, b"old");
+        assert_eq!(launches[1].2, Some(PathBuf::from(r"C:\Data")));
+        assert_eq!(launches[1].3, None);
+        assert!(!launches[1].4);
+    }
+
+    #[test]
+    fn successful_launch_keeps_backup_for_deferred_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
+        let staged = dir.path().join("ScreenDict.update.exe");
+        let backup = get_backup_path(&target);
+        fs::write(&target, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+
+        let exit_code = swap_and_launch(
+            &staged,
+            &target,
+            None,
+            Some("1.3.10"),
+            1,
+            0,
+            |exe, _, _, cleanup_update| fs::read(exe).ok().as_deref() == Some(b"new") && cleanup_update,
+        );
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
     }
 
     #[test]
@@ -661,8 +1061,30 @@ mod tests {
 
     #[test]
     fn wait_for_old_process_returns_fast_for_missing_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ScreenDict.exe");
         let started = std::time::Instant::now();
-        wait_for_old_process(u32::MAX, "ScreenDict", 5_000);
+        assert!(wait_for_old_process(u32::MAX, &target, 5_000).is_ok());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_old_process_matches_full_path_and_aborts_on_timeout() {
+        let current_pid = std::process::id();
+        let current_exe = std::env::current_exe().unwrap();
+        let other_exe = current_exe
+            .parent()
+            .unwrap()
+            .join("ScreenDict-other-test.exe");
+
+        let started = std::time::Instant::now();
+        assert!(wait_for_old_process(current_pid, &other_exe, 5_000).is_ok());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let started = std::time::Instant::now();
+        let error = wait_for_old_process(current_pid, &current_exe, 50).unwrap_err();
+        assert!(error.contains("still running"));
+        assert!(started.elapsed() >= Duration::from_millis(40));
     }
 }

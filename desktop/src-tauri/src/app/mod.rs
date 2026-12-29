@@ -439,6 +439,7 @@ pub fn run() {
             let state = Arc::new(AppState::init(custom_data_dir));
             app.manage(state.clone());
             setup_tray(handle)?;
+            crate::platform::self_update::maybe_spawn_update_cleanup();
             let settings = state.current_settings();
             if let Err(err) = register_hotkeys(handle, &state, &settings) {
                 eprintln!("[ScreenDict] initial hotkey registration warning: {err}");
